@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     streams::buffered_stream::CHANNEL_SIZE, ActiveProviderManager, ActiveUserConnectionParams, ActiveUserManager,
-    ConnectionKind, ConnectionManager, ConnectionRejectionReason, EventManager, ManagedProviderHandle,
+    ConnectionKind, ConnectionManager, ConnectionRejectionReason, EventManager, HistoryDecision, ManagedProviderHandle,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
@@ -135,6 +135,7 @@ async fn register_user(
             stream_channel: &channel,
             user_agent: Cow::Borrowed("test"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .ok_or("user stream missing")?;

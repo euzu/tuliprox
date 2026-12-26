@@ -1,6 +1,6 @@
 use super::{
     test_adaptive_channel, test_channel, ActiveUserConnectionParams, ActiveUserManager, AdaptiveExpiryKey,
-    CreateUserSessionParams, DEFAULT_ACTIVE_SOCKET_TTL_SECS, USER_CON_TTL, USER_GC_TTL,
+    CreateUserSessionParams, HistoryDecision, DEFAULT_ACTIVE_SOCKET_TTL_SECS, USER_CON_TTL, USER_GC_TTL,
 };
 use crate::{
     active_provider_manager::ConnectionKind, connection_manager::CleanupEvent, stream::DIRECT_BODY_IDLE_TIMEOUT_SECS,
@@ -67,6 +67,7 @@ async fn recently_evicted_session_guard_survives_ttl_while_protected_addr_is_sti
             stream_channel: &test_adaptive_channel(2018),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-guard-session"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -129,6 +130,7 @@ async fn test_preserved_adaptive_stream_is_pruned_after_session_ttl() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(6001) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-expire"),
+            history: HistoryDecision::default(),
         })
         .await;
     let released = manager.release_connection(&addr).await;
@@ -199,6 +201,7 @@ async fn test_due_adaptive_expiry_removal_promotes_soft_stream() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(6002) },
             user_agent: Cow::Borrowed("ua-normal"),
             session_token: Some("tok-expire-normal"),
+            history: HistoryDecision::default(),
         })
         .await;
     manager
@@ -216,6 +219,7 @@ async fn test_due_adaptive_expiry_removal_promotes_soft_stream() {
             stream_channel: &test_channel(6003),
             user_agent: Cow::Borrowed("ua-soft"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -284,6 +288,7 @@ async fn test_repeated_preserve_for_same_adaptive_session_keeps_single_current_e
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(7001) },
             user_agent: Cow::Borrowed("ua-a"),
             session_token: Some("tok-reuse"),
+            history: HistoryDecision::default(),
         })
         .await;
     let released = manager.release_connection(&addr_a).await;
@@ -305,6 +310,7 @@ async fn test_repeated_preserve_for_same_adaptive_session_keeps_single_current_e
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveDash, ..test_channel(7002) },
             user_agent: Cow::Borrowed("ua-b"),
             session_token: Some("tok-reuse"),
+            history: HistoryDecision::default(),
         })
         .await;
     let released = manager.release_connection(&addr_b).await;
@@ -362,6 +368,7 @@ async fn test_due_adaptive_expiry_reschedules_when_session_timestamp_changes() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(8003) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-reschedule"),
+            history: HistoryDecision::default(),
         })
         .await;
     let released = manager.release_connection(&addr).await;
@@ -440,6 +447,7 @@ async fn test_due_adaptive_expiry_removes_stale_index_when_preserved_stream_miss
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(8004) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-stale"),
+            history: HistoryDecision::default(),
         })
         .await;
     let released = manager.release_connection(&addr).await;
@@ -506,6 +514,7 @@ async fn test_due_adaptive_expiry_does_not_block_on_full_cleanup_channel() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(8004) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-full-channel"),
+            history: HistoryDecision::default(),
         })
         .await;
     let released = manager.release_connection(&addr).await;
@@ -606,6 +615,7 @@ async fn named_socket_registration_exposes_expiry_deadline() {
             stream_channel: &test_adaptive_channel(9201),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-stale-deadline"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stale stream should register");
@@ -624,6 +634,7 @@ async fn named_socket_registration_exposes_expiry_deadline() {
             stream_channel: &test_adaptive_channel(9202),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-fresh-deadline"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("fresh stream should register");
@@ -690,6 +701,7 @@ async fn socket_expiry_deadline_extends_direct_body_streams_to_the_idle_timeout(
             stream_channel: &channel,
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: Some("tok-vod-expiry"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("vod stream should be created");
@@ -768,6 +780,7 @@ async fn socket_expiry_deadline_keeps_hls_session_ttl_for_adaptive_streams() {
             stream_channel: &test_adaptive_channel(8891),
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: Some("tok-hls-expiry"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("hls stream should be created");
@@ -814,6 +827,7 @@ async fn gc_keeps_active_ts_streams_even_when_user_timestamp_is_stale() {
             stream_channel: &test_channel(9001),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("ts stream should register");

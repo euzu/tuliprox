@@ -1,4 +1,6 @@
-use super::{test_adaptive_channel, ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams};
+use super::{
+    test_adaptive_channel, ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams, HistoryDecision,
+};
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
 use shared::utils::Internable;
@@ -35,6 +37,7 @@ async fn affine_request_claims_keep_playback_until_oldest_body_finishes() {
                 stream_channel: &test_adaptive_channel(3004),
                 user_agent: Cow::Borrowed("ua"),
                 session_token: Some("tok-live-shared-addr"),
+                history: HistoryDecision::default(),
             })
             .await;
     }
@@ -77,6 +80,7 @@ async fn affine_request_claims_keep_playback_until_newest_body_finishes() {
                 stream_channel: &test_adaptive_channel(3005),
                 user_agent: Cow::Borrowed("ua"),
                 session_token: Some("tok-affine-cleanup-order"),
+                history: HistoryDecision::default(),
             })
             .await
             .expect("affine request should register");
@@ -146,6 +150,7 @@ async fn register_shared_segment(
             stream_channel: channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some(session_token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("shared segment request should register");

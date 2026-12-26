@@ -1801,7 +1801,7 @@ subsonic:
 
 ## 12. Web Player (`web_player`)
 
-Configures concurrency limits for the web player page. When the section is omitted, the defaults apply. Users also need
+Configures the limits of the web player page and which positions are stored. When the section is omitted, the defaults apply. Users also need
 `player_features.web_player: true` (see [api-proxy](./api-proxy.md)).
 
 Proxy users sign in to the Web UI with their own name and password and land in the player. Administrators open it from
@@ -1857,12 +1857,19 @@ to the first and last programme of a channel, and `Enter` or `Space` opens the s
 web_player:
   max_streams: 10
   max_conversions: 2
+  # progress_filter: Group ~ "Movies|Series"
 ```
 
-| Parameter         | Type | Default | Technical Impact                                                                          |
-|:------------------|:-----|:--------|:------------------------------------------------------------------------------------------|
-| `max_streams`     | Int  | `10`    | Maximum concurrent web player streams in total. Must be at least 1 (`0` is rejected).     |
-| `max_conversions` | Int  | `2`     | Maximum concurrent web player streams using ffmpeg, such as MKV films. `0` disables it.   |
+| Parameter         | Type   | Default | Technical Impact                                                                        |
+|:------------------|:-------|:--------|:----------------------------------------------------------------------------------------|
+| `max_streams`     | Int    | `10`    | Maximum concurrent web player streams in total. Must be at least 1 (`0` is rejected).   |
+| `max_conversions` | Int    | `2`     | Maximum concurrent web player streams using ffmpeg, such as MKV films. `0` disables it. |
+| `progress_filter` | String | empty   | Positions are stored for matching titles only. Empty stores them for every title.       |
+
+`progress_filter` uses the usual filter syntax, templates included, without plugin calls. It applies to every player that
+reports positions, not only to the web player. An episode is judged by its series. A recording is judged by its title
+(`Title`), the name of its channel (`Name`) and its group. Positions stored before the filter was set stay until the user
+deletes them or they expire.
 
 ---
 

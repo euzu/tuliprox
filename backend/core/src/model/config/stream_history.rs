@@ -1,6 +1,7 @@
 use crate::model::macros;
 use shared::{
     defaults::{default_stream_history_batch_size, default_stream_history_retention_days},
+    foundation::Filter,
     model::StreamHistoryConfigDto,
 };
 
@@ -10,6 +11,10 @@ pub struct StreamHistoryConfig {
     pub stream_history_batch_size: usize,
     pub stream_history_retention_days: u16,
     pub stream_history_directory: String,
+    /// The text of `stream_history.filter`, compiled again whenever the templates change.
+    pub filter_text: Option<String>,
+    /// Set by [`crate::model::Config::set_filters`]. `None` records every stream.
+    pub filter: Option<Filter>,
 }
 
 macros::from_impl!(StreamHistoryConfig);
@@ -21,6 +26,8 @@ impl From<&StreamHistoryConfigDto> for StreamHistoryConfig {
             stream_history_batch_size: dto.stream_history_batch_size,
             stream_history_retention_days: dto.stream_history_retention_days,
             stream_history_directory: dto.stream_history_directory.clone(),
+            filter_text: dto.filter.clone(),
+            filter: None,
         }
     }
 }
@@ -32,6 +39,7 @@ impl From<&StreamHistoryConfig> for StreamHistoryConfigDto {
             stream_history_batch_size: instance.stream_history_batch_size,
             stream_history_retention_days: instance.stream_history_retention_days,
             stream_history_directory: instance.stream_history_directory.clone(),
+            filter: instance.filter_text.clone(),
         }
     }
 }
@@ -43,6 +51,8 @@ impl Default for StreamHistoryConfig {
             stream_history_batch_size: default_stream_history_batch_size(),
             stream_history_retention_days: default_stream_history_retention_days(),
             stream_history_directory: String::new(),
+            filter_text: None,
+            filter: None,
         }
     }
 }

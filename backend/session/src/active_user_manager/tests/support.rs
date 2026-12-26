@@ -1,6 +1,6 @@
 use super::{
-    ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams, PlaybackLifecycle, SessionIdentity,
-    UserConnectionCounts, UserConnectionData, UserSession,
+    ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams, HistoryDecision, PlaybackLifecycle,
+    SessionIdentity, UserConnectionCounts, UserConnectionData, UserSession,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -236,6 +236,7 @@ pub(in crate::active_user_manager::tests) async fn commit_and_preserve_adaptive_
             stream_channel: &test_adaptive_channel(stream_uid),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some(session_token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("adaptive session stream should bind");

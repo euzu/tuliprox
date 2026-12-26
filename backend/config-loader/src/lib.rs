@@ -1019,6 +1019,11 @@ pub async fn read_initial_app_config(
     // radio and TV also know the ones from template.yml and the mapping files.
     sources.templates.clone_from(&prepared_templates);
     let mut config: Config = Config::from(config_dto);
+    if resolve_env {
+        // The main config was prepared before the templates were read, a broken filter refuses the load here.
+        let filters = config.compile_filters(prepared_templates.as_deref())?;
+        config.set_filters(filters);
+    }
     config.prepare(config_path, paths.home_path.as_str())?;
     paths.storage_path.clone_from(&config.storage_dir);
     config.update_runtime();
@@ -4852,6 +4857,88 @@ plans:
             .collect();
         names.sort();
         assert_eq!(names, ["file_group", "inline_group", "mapping_group"]);
+    }
+
+    async fn history_filter_paths(config_dir: &Path, filter_yaml: &str) -> ConfigPaths {
+        tokio::fs::create_dir_all(config_dir).await.expect("config dir");
+        tokio::fs::write(
+            config_dir.join("config.yml"),
+            format!(
+                "storage_dir: data\napi:\n  host: 0.0.0.0\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  stream_history:\n    stream_history_enabled: true\n{filter_yaml}"
+            ),
+        )
+        .await
+        .expect("config file");
+        tokio::fs::write(
+            config_dir.join("source.yml"),
+            "templates:\n  - name: news_group\n    value: News\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        output:\n          - type: m3u\n",
+        )
+        .await
+        .expect("source file");
+        ConfigPaths {
+            home_path: config_dir.to_string_lossy().into_owned(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: String::new(),
+            config_file_path: config_dir.join("config.yml").to_string_lossy().into_owned(),
+            sources_file_path: config_dir.join("source.yml").to_string_lossy().into_owned(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: config_dir.join("api-proxy.yml").to_string_lossy().into_owned(),
+            custom_stream_response_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_compiles_stream_history_filter_with_templates() {
+        let dir = tempdir().expect("temp dir");
+        let mut paths = history_filter_paths(dir.path(), "    filter: 'Group = \"!news_group!\"'\n").await;
+        let app_config = super::read_initial_app_config(&mut paths, true, true, false).await.expect("app config");
+        let config = app_config.config.load();
+        let stream_history = config
+            .reverse_proxy
+            .as_ref()
+            .and_then(|reverse_proxy| reverse_proxy.stream_history.as_ref())
+            .expect("stream history config");
+        assert!(stream_history.filter.is_some(), "the templated filter must compile at load");
+    }
+
+    #[tokio::test]
+    async fn startup_compiles_the_progress_filter_and_refuses_a_broken_one() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = |filter: &str| format!("web_player:\n  progress_filter: '{filter}'\n");
+        let mut paths = history_filter_paths(dir.path(), &yaml("Group = \"!news_group!\"")).await;
+        let app_config = super::read_initial_app_config(&mut paths, true, true, false).await.expect("app config");
+        let config = app_config.config.load();
+        assert!(config.web_player.as_ref().is_some_and(|player| player.progress_filter.is_some()));
+
+        for broken in ["Group = ", "plugin.my-plugin.is_match()"] {
+            let mut paths = history_filter_paths(dir.path(), &yaml(broken)).await;
+            let err = super::read_initial_app_config(&mut paths, true, true, false).await.expect_err("refused");
+            assert!(err.to_string().contains("web_player.progress_filter"), "unexpected error: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_broken_stream_history_filter() {
+        let dir = tempdir().expect("temp dir");
+        let mut paths = history_filter_paths(dir.path(), "    filter: 'Group = '\n").await;
+        let err = super::read_initial_app_config(&mut paths, true, true, false)
+            .await
+            .expect_err("a broken history filter must refuse the config");
+        assert!(err.to_string().contains("stream_history.filter"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_plugin_term_in_the_stream_history_filter() {
+        let dir = tempdir().expect("temp dir");
+        let mut paths = history_filter_paths(dir.path(), "    filter: 'plugin.my-plugin.is_match()'\n").await;
+        let err = super::read_initial_app_config(&mut paths, true, true, false)
+            .await
+            .expect_err("a plugin term must refuse the config");
+        assert!(err.to_string().contains("plugin.my-plugin.is_match()"), "unexpected error: {err}");
     }
 
     const TOLERANT_READ_SOURCE_YAML: &str = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n";

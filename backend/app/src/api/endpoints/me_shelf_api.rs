@@ -1629,6 +1629,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_wanted_titles_get_a_position() {
+        for cached in [false, true] {
+            let users = vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![user_dto("alice", false, true, None, None)],
+            }];
+            let target = make_target("main", 1, vec![xtream_output()], cached);
+            let env = setup_env(vec![target.clone()], users);
+            let mut cfg = (*env.app_state.app_config.config.load_full()).clone();
+            let movie =
+                |id, group| xtream_item(id, XtreamCluster::Video, PlaylistItemType::Video, group, "Movie", "", None);
+            store_xtream(&cfg, "main", XtreamCluster::Video, vec![movie(20, "Cinema"), movie(21, "Kids")]);
+            store_xtream(&cfg, "main", XtreamCluster::Series, vec![series_with_episodes(200, &[(201, 1, 1)])]);
+            let record = |id, item_type, parent| {
+                VirtualIdRecord::new(id, VirtualId::new(id), item_type, VirtualId::new(parent), UUIDType::default())
+            };
+            store_id_mapping(
+                &cfg,
+                "main",
+                vec![
+                    record(20, PlaylistItemType::Video, 0),
+                    record(21, PlaylistItemType::Video, 0),
+                    record(200, PlaylistItemType::SeriesInfo, 0),
+                    record(201, PlaylistItemType::Series, 200),
+                ],
+            );
+            if cached {
+                load_target_into_memory_cache(&env.app_state.app_config, &env.app_state.playlists, &target).await;
+            }
+            let app = router(&env.app_state);
+            let alice = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+
+            // Which reports leave a record, for the group that is wanted.
+            for (group, stored) in [
+                ("Cinema", [true, false, false, false, true]),
+                ("Drama", [false, false, true, true, true]),
+                ("", [true; 5]),
+            ] {
+                cfg.web_player = Some(tuliprox_core::model::WebPlayerConfig {
+                    progress_filter_text: (!group.is_empty()).then(|| format!("Group = \"{group}\"")),
+                    ..Default::default()
+                });
+                let filters = cfg.compile_filters(None).unwrap();
+                cfg.set_filters(filters);
+                env.app_state.app_config.config.store(Arc::new(cfg.clone()));
+                let reports = [
+                    ("movie/20", ""),
+                    ("movie/21", ""),
+                    ("episode/201", ""),
+                    ("episode/201", r#","series_id":200"#),
+                    ("movie/999", ""),
+                ];
+                for ((title, series), stored) in reports.into_iter().zip(stored) {
+                    let uri = format!("/api/v1/me/progress/{title}");
+                    let request = Request::builder()
+                        .method(Method::PUT)
+                        .uri(&uri)
+                        .header("Authorization", format!("Bearer {alice}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(format!(r#"{{"position_secs":60{series}}}"#)))
+                        .unwrap();
+                    let context = format!("{group:?} {title}{series} cached={cached}");
+                    let answer = app.clone().oneshot(request).await.unwrap();
+                    assert_eq!(answer.status(), StatusCode::NO_CONTENT, "{context}");
+                    let (status, _, _) = call(&app, Method::GET, &uri, &alice).await;
+                    assert_eq!(status, if stored { StatusCode::OK } else { StatusCode::NOT_FOUND }, "{context}");
+                    call(&app, Method::DELETE, &uri, &alice).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_series_goes_on_with_the_next_episode_without_the_web_player() { series_goes_on(false).await; }
 
     #[tokio::test]

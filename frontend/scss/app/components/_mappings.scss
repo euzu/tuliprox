@@ -62,7 +62,7 @@
     min-width: 0;
     font-family: size.$mono-font;
     font-size: var(--font-size-sm);
-    text-align: left;
+    text-align: start;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
@@ -127,7 +127,7 @@
     background-color: transparent;
     color: var(--text-color);
     font: inherit;
-    text-align: left;
+    text-align: start;
     cursor: pointer;
 
     &:hover {
@@ -267,10 +267,11 @@
 
   &__gutter {
     flex: none;
-    padding: var(--padding-small) var(--gap-micro) var(--padding-small) var(--padding-small);
+    padding-block: var(--padding-small);
+    padding-inline: var(--padding-small) var(--gap-micro);
     overflow: hidden;
-    border-right: 1px solid var(--border-color);
-    text-align: right;
+    border-inline-end: 1px solid var(--border-color);
+    text-align: end;
     user-select: none;
   }
 
@@ -313,7 +314,8 @@
 
   &__colors {
     position: absolute;
-    inset: 0 auto auto 0;
+    inset-block-start: 0;
+    inset-inline-start: 0;
     min-width: 100%;
     pointer-events: none;
     // Bold or italic text would run away from the cursor of the textarea.

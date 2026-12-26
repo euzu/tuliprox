@@ -111,7 +111,11 @@ fn create_test_app_config() -> AppConfig {
     }
 }
 
-fn create_test_connection_manager() -> Arc<ConnectionManager> {
+fn create_test_connection_manager() -> Arc<ConnectionManager> { create_test_connection_manager_with_history(None) }
+
+fn create_test_connection_manager_with_history(
+    history_config: Option<&tuliprox_core::model::StreamHistoryConfig>,
+) -> Arc<ConnectionManager> {
     let app_cfg = create_test_app_config();
     let event_manager = Arc::new(EventManager::new());
     let provider_manager = Arc::new(ActiveProviderManager::new(&app_cfg, &event_manager));
@@ -122,7 +126,7 @@ fn create_test_connection_manager() -> Arc<ConnectionManager> {
     let config = app_cfg.config.load();
     let user_manager = Arc::new(ActiveUserManager::new(&config, &geo_ip, &event_manager));
 
-    Arc::new(ConnectionManager::new(&user_manager, &provider_manager, &shared_manager, &event_manager, None))
+    Arc::new(ConnectionManager::new(&user_manager, &provider_manager, &shared_manager, &event_manager, history_config))
 }
 
 fn create_test_proxy_user(username: &str) -> ProxyUserCredentials {
@@ -135,6 +139,7 @@ fn create_test_proxy_user(username: &str) -> ProxyUserCredentials {
 }
 
 mod admission;
+mod history_filter;
 mod http;
 mod lifecycle;
 mod playlist;

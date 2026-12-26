@@ -10,7 +10,7 @@ use shared::{
 use std::{borrow::Cow, net::SocketAddr, sync::Arc};
 use tuliprox_session::{
     admission::{evaluate_remaining_strategies_after_grace, get_effective_admission_strategies},
-    GraceResolutionContext,
+    GraceResolutionContext, HistoryDecision,
 };
 
 #[tokio::test]
@@ -145,6 +145,7 @@ async fn evaluate_remaining_strategies_evicts_after_used_grace() {
             stream_channel: &create_test_live_channel("http://provider.example/live/1.ts"),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-counted"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -322,6 +323,7 @@ async fn evaluate_remaining_strategies_skips_no_match_and_uses_later_eviction() 
             stream_channel: &create_test_live_channel("http://provider.example/live/1.ts"),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-counted"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -544,6 +546,7 @@ async fn evaluate_remaining_strategies_does_not_retry_used_prefix() {
             stream_channel: &create_test_live_channel("http://provider.example/live/1.ts"),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-counted"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -718,6 +721,7 @@ async fn evaluate_remaining_strategies_later_grace_uses_original_kind_not_contex
             stream_channel: &create_test_live_channel("http://provider.example/live/1.ts"),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-counted-grace"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");

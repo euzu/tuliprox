@@ -947,7 +947,8 @@
       "STREAM_HISTORY_ENABLED": "Enables persistent stream lifecycle telemetry. Tuliprox records successful connects, disconnects, and startup failures into daily history files.",
       "STREAM_HISTORY_BATCH_SIZE": "Number of history records buffered before a writer block is flushed to disk. Higher values reduce write frequency, lower values make records visible sooner.",
       "STREAM_HISTORY_RETENTION_DAYS": "How many UTC day partitions of stream history are kept before old files are pruned.",
-      "STREAM_HISTORY_DIRECTORY": "Directory used for stream history files. Relative paths are resolved against storage_dir."
+      "STREAM_HISTORY_DIRECTORY": "Directory used for stream history files. Relative paths are resolved against storage_dir.",
+      "STREAM_HISTORY_FILTER": "Filter expression limiting which streams are written to the stream history and counted in QoS. Leave empty to record all streams. Plugin calls are not allowed."
     },
     "QOS_AGGREGATION_CONFIG": {
       "ENABLED": "Enables the background QoS aggregation worker. It only has an effect when stream history is enabled.",
@@ -1326,6 +1327,7 @@
       "MAX_TRANSCODES": "How many ffmpeg transcodes may run at the same time. Must be at least 1."
     },
     "WEB_PLAYER_CONFIG": {
+      "PROGRESS_FILTER": "Positions are stored for movies, series and recordings that match this filter only. An episode is judged by its series. Leave empty to store all of them. Plugin calls are not allowed.",
       "MAX_STREAMS": "How many web player streams may run at the same time in total. Must be at least 1.",
       "MAX_CONVERSIONS": "How many running web player streams may use ffmpeg conversion at the same time. 0 disables conversion."
     },
@@ -2535,7 +2537,9 @@
     "STREAM_HISTORY_RUNTIME_ABORTS": "Runtime Aborts",
     "STREAM_HISTORY_FIRST_BYTE": "First Byte",
     "STREAM_HISTORY_QOS_DETAIL": "QoS Detail",
+    "PROGRESS_FILTER": "Filter for stored positions",
     "STREAM_HISTORY_RETENTION_DAYS": "Retention days",
+    "STREAM_HISTORY_FILTER": "Stream history filter",
     "STREAM_HISTORY_SCORE": "Score",
     "STREAM_HISTORY_SESSIONS": "Sessions",
     "STREAM_HISTORY_SUMMARY": "Summary",

@@ -1,6 +1,6 @@
 use super::{
     session_identity, test_adaptive_channel, test_channel, test_user_credentials, ActiveUserConnectionParams,
-    ActiveUserManager, CreateUserSessionParams, PendingProviderReason, PendingProviderWakeSource,
+    ActiveUserManager, CreateUserSessionParams, HistoryDecision, PendingProviderReason, PendingProviderWakeSource,
     PlaceholderCleanupGuard, PlaybackLifecycle,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
@@ -168,6 +168,7 @@ async fn test_grant_grace_succeeds_at_and_above_limit_without_prior_grace() {
             stream_channel: &test_channel(1010),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-limit"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -189,6 +190,7 @@ async fn test_grant_grace_succeeds_at_and_above_limit_without_prior_grace() {
             stream_channel: &test_channel(1011),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-over-1"),
+            history: HistoryDecision::default(),
         })
         .await;
     manager.add_connection(&"127.0.0.1:55013".parse().unwrap()).await;
@@ -209,6 +211,7 @@ async fn test_grant_grace_succeeds_at_and_above_limit_without_prior_grace() {
             stream_channel: &test_channel(1012),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-over-2"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -241,6 +244,7 @@ async fn eviction_candidates_include_charged_stream_with_uncounted_session() {
             stream_channel: &test_channel(1034),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("missing-session"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -304,6 +308,7 @@ async fn eviction_candidates_include_other_ips_for_user_wide_rules() {
             stream_channel: &test_channel(1041),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-41"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -322,6 +327,7 @@ async fn eviction_candidates_include_other_ips_for_user_wide_rules() {
             stream_channel: &test_channel(1042),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-42"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -357,6 +363,7 @@ async fn test_grace_at_limit_remains_active_until_connections_drop_below_limit()
             stream_channel: &test_channel(2017),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-grace"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -442,6 +449,7 @@ async fn origin_policy_refresh_promotes_counted_soft_session_when_hard_slot_is_a
             stream_channel: &test_adaptive_channel(9210),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-normal"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("normal stream should bind");
@@ -471,6 +479,7 @@ async fn origin_policy_refresh_promotes_counted_soft_session_when_hard_slot_is_a
             stream_channel: &test_adaptive_channel(9211),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-soft"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("soft stream should bind");
@@ -562,6 +571,7 @@ async fn origin_policy_refresh_returns_none_for_pending_grace_without_available_
             stream_channel: &test_adaptive_channel(9301),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-active"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("active stream should bind the only normal slot");
@@ -733,6 +743,7 @@ async fn connection_admission_for_session_evaluates_admission_for_uncounted_sess
             stream_channel: &test_adaptive_channel(6001),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-uncounted"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("first stream");
@@ -761,6 +772,7 @@ async fn connection_admission_for_session_evaluates_admission_for_uncounted_sess
             stream_channel: &test_channel(6002),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-second"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("second stream");

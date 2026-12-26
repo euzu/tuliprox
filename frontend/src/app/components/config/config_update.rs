@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn update_config_web_player_default_form_clears_block() {
         let mut config = ConfigDto {
-            web_player: Some(WebPlayerConfigDto { max_streams: 20, max_conversions: 0 }),
+            web_player: Some(WebPlayerConfigDto { max_streams: 20, max_conversions: 0, progress_filter: None }),
             ..ConfigDto::default()
         };
 
@@ -413,14 +413,14 @@ mod tests {
 
     #[test]
     fn update_config_web_player_changed_and_validated() {
-        let web_player = WebPlayerConfigDto { max_streams: 12, max_conversions: 0 };
+        let web_player = WebPlayerConfigDto { max_streams: 12, max_conversions: 0, progress_filter: None };
         let mut config = ConfigDto::default();
         config.api.host = "127.0.0.1".to_string();
 
         assert!(apply_and_prepare_config(&mut config, vec![ConfigForm::WebPlayer(true, web_player.clone())]).is_ok());
         assert_eq!(config.web_player, Some(web_player));
 
-        let invalid = WebPlayerConfigDto { max_streams: 0, max_conversions: 2 };
+        let invalid = WebPlayerConfigDto { max_streams: 0, max_conversions: 2, progress_filter: None };
         let err = apply_and_prepare_config(&mut config, vec![ConfigForm::WebPlayer(true, invalid)])
             .expect_err("zero max_streams must be refused");
         assert!(err.to_string().contains("max_streams"), "{err}");

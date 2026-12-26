@@ -25,6 +25,10 @@ pub struct StreamHistoryConfigDto {
     pub stream_history_retention_days: u16,
     #[serde(default, skip_serializing_if = "is_blank_stream_history_directory")]
     pub stream_history_directory: String,
+    /// Only streams matching this filter are written to the stream history.
+    /// `None` (or blank text) records every stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
 }
 
 impl Default for StreamHistoryConfigDto {
@@ -34,6 +38,7 @@ impl Default for StreamHistoryConfigDto {
             stream_history_batch_size: default_stream_history_batch_size(),
             stream_history_retention_days: default_stream_history_retention_days(),
             stream_history_directory: String::new(),
+            filter: None,
         }
     }
 }
@@ -44,9 +49,11 @@ impl StreamHistoryConfigDto {
             && self.stream_history_batch_size == default_stream_history_batch_size()
             && self.stream_history_retention_days == default_stream_history_retention_days()
             && self.stream_history_directory.trim().is_empty()
+            && self.filter.as_ref().is_none_or(|filter| filter.trim().is_empty())
     }
 
     pub(crate) fn prepare(&mut self, storage_dir: &str) -> Result<(), TuliproxError> {
+        self.filter = self.filter.take().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
         if !self.stream_history_enabled {
             return Ok(());
         }
@@ -79,5 +86,29 @@ impl StreamHistoryConfigDto {
         };
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filter_is_trimmed_and_blank_text_means_none() {
+        for (written, expected) in
+            [(None, None), (Some("   "), None), (Some("  Group = \"News\" "), Some("Group = \"News\""))]
+        {
+            let mut dto = StreamHistoryConfigDto { filter: written.map(str::to_string), ..Default::default() };
+            dto.prepare("").expect("prepares");
+            assert_eq!(dto.filter.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn filter_only_block_is_not_empty() {
+        let dto = StreamHistoryConfigDto { filter: Some("Group = \"News\"".to_string()), ..Default::default() };
+        assert!(!dto.is_empty());
+        let blank = StreamHistoryConfigDto { filter: Some("  ".to_string()), ..Default::default() };
+        assert!(blank.is_empty());
     }
 }

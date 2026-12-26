@@ -696,6 +696,12 @@ async fn setup_complete_inner(
         return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
     }
 
+    // The server would refuse to start with a filter that does not compile.
+    if let Err(err) = crate::model::Config::from(&req.app_config.config).compile_filters(prepared_templates.as_deref())
+    {
+        return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
+    }
+
     let mut api_proxy = req.app_config.api_proxy.clone().unwrap_or_default();
     if api_proxy.server.is_empty() {
         api_proxy.server.push(create_default_api_proxy_server());
@@ -1071,6 +1077,52 @@ mod tests {
             .ok_or_else(|| std::io::Error::other("setup response is missing error field"))?;
 
         assert_eq!(error_message, "Permission denied while accessing requested resource");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_complete_rejects_a_filter_that_does_not_compile() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+        let config_file_path = temp_dir.path().join("config.yml");
+        let state = Arc::new(SetupModeState {
+            draft: Arc::new(RwLock::new(AppConfigDto::default())),
+            home_path: temp_dir.path().to_string_lossy().to_string(),
+            output_dir: temp_dir.path().to_path_buf(),
+            config_file_path: config_file_path.clone(),
+            source_file_path: temp_dir.path().join("source.yml"),
+            api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
+            user_file_path: temp_dir.path().join("user.txt"),
+            web_dir: PathBuf::from(temp_dir.path()),
+            missing_files: Arc::new(vec![]),
+            completed: AtomicBool::new(false),
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+        });
+
+        let mut app_config = AppConfigDto::default();
+        app_config.config.web_player = Some(shared::model::WebPlayerConfigDto {
+            progress_filter: Some("Group = \"!MISSING!\"".to_string()),
+            ..Default::default()
+        });
+        let req = SetupCompleteRequestDto {
+            app_config,
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        };
+        let response = setup_complete_inner(state, req).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&body)?;
+        let error_message = payload
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| std::io::Error::other("setup response is missing error field"))?;
+        assert!(error_message.contains("progress_filter"), "{error_message}");
+        assert!(!config_file_path.exists(), "the invalid config must not be written");
 
         Ok(())
     }

@@ -11,7 +11,7 @@ use shared::{
     utils::Internable,
 };
 use std::{net::SocketAddr, sync::Arc};
-use tuliprox_session::ResolvedIdentity;
+use tuliprox_session::{HistoryDecision, ResolvedIdentity};
 
 fn tp_identity(id: &str) -> ResolvedIdentity { ResolvedIdentity::Tp(id.to_string()) }
 
@@ -92,6 +92,7 @@ async fn socket_bound_playback_sessions_enforce_hard_limits_per_socket() {
             stream_channel: &create_test_live_channel("http://provider-1.example/vod/5001.ts"),
             user_agent: std::borrow::Cow::Borrowed("ua"),
             session_token: Some(&first_token),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -156,6 +157,7 @@ async fn socket_bound_playback_sessions_still_allow_soft_slots() {
             stream_channel: &create_test_live_channel("http://provider-1.example/vod/6001.ts"),
             user_agent: std::borrow::Cow::Borrowed("ua"),
             session_token: Some(&first_token),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -197,6 +199,7 @@ async fn socket_bound_playback_sessions_still_allow_soft_slots() {
             stream_channel: &create_test_live_channel("http://provider-1.example/vod/6002.ts"),
             user_agent: std::borrow::Cow::Borrowed("ua"),
             session_token: Some(&second_token),
+            history: HistoryDecision::default(),
         })
         .await;
 

@@ -6,11 +6,11 @@ use crate::{
                 config_view_context::ConfigViewContext,
                 use_emit_config_form,
             },
-            Card,
+            Card, FilterInput,
         },
         context::ConfigContext,
     },
-    config_field, edit_field_number_u16, generate_form_reducer,
+    config_field, config_field_child, config_field_optional, edit_field_number_u16, generate_form_reducer,
     i18n::use_translation,
     use_default_form_reducer,
 };
@@ -19,6 +19,8 @@ use yew::prelude::*;
 
 const LABEL_MAX_STREAMS: &str = "LABEL.MAX_STREAMS";
 const LABEL_MAX_CONVERSIONS: &str = "LABEL.MAX_CONVERSIONS";
+const LABEL_PROGRESS_FILTER: &str = "LABEL.PROGRESS_FILTER";
+const HELP_PROGRESS_FILTER: &str = "WEB_PLAYER_CONFIG.PROGRESS_FILTER";
 
 generate_form_reducer!(
     state: WebPlayerConfigFormState { form: WebPlayerConfigDto },
@@ -26,6 +28,7 @@ generate_form_reducer!(
     fields {
         MaxStreams => max_streams: u16,
         MaxConversions => max_conversions: u16,
+        ProgressFilter => progress_filter: Option<String>,
     }
 );
 
@@ -54,6 +57,7 @@ pub fn WebPlayerConfigView() -> Html {
             <Card class="tp__config-view__card">
                 { config_field!(form_state.form, translate.t(LABEL_MAX_STREAMS), max_streams) }
                 { config_field!(form_state.form, translate.t(LABEL_MAX_CONVERSIONS), max_conversions) }
+                { config_field_optional!(form_state.form, translate.t(LABEL_PROGRESS_FILTER), progress_filter, HELP_PROGRESS_FILTER) }
             </Card>
         }
     };
@@ -63,6 +67,12 @@ pub fn WebPlayerConfigView() -> Html {
             <Card class="tp__config-view__card">
                 { edit_field_number_u16!(form_state, translate.t(LABEL_MAX_STREAMS), max_streams, WebPlayerConfigFormAction::MaxStreams) }
                 { edit_field_number_u16!(form_state, translate.t(LABEL_MAX_CONVERSIONS), max_conversions, WebPlayerConfigFormAction::MaxConversions) }
+                { config_field_child!(translate.t(LABEL_PROGRESS_FILTER), HELP_PROGRESS_FILTER, HELP_PROGRESS_FILTER, {
+                    let state = form_state.clone();
+                    html! { <FilterInput filter={state.form.progress_filter.clone()} on_change={Callback::from(move |value: Option<String>| {
+                        state.dispatch(WebPlayerConfigFormAction::ProgressFilter(value.filter(|filter| !filter.trim().is_empty())));
+                    })} /> }
+                }) }
             </Card>
         }
     };

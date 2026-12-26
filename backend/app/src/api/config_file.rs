@@ -22,7 +22,10 @@ use std::{
 };
 #[cfg(test)]
 use tuliprox_core::model::ApiProxyConfig;
-use tuliprox_core::{model::FailoverOverrides, utils::FailoverSource};
+use tuliprox_core::{
+    model::{ConfigFilters, FailoverOverrides},
+    utils::FailoverSource,
+};
 use tuliprox_repository::{load_failover_snapshot, reload_failover_snapshot};
 
 /// One lock for the main config save, the sources save and the
@@ -55,6 +58,8 @@ struct PreparedSourcesReload {
     mapping: Option<PreparedMappingsReload>,
     sources_file: String,
     templates: Option<Vec<PatternTemplate>>,
+    /// The filters of the main config, compiled with `templates`.
+    filters: ConfigFilters,
     loaded_revisions: Vec<(PathBuf, blake3::Hash)>,
 }
 
@@ -197,7 +202,7 @@ impl ConfigFile {
 
     /// Load and merge global templates using explicitly-provided config/paths.
     /// Used in the prepare phase when the new config has not yet been applied to `app_state`.
-    async fn load_prepared_global_templates_with_config(
+    pub(in crate::api) async fn load_prepared_global_templates_with_config(
         paths: &ConfigPaths,
         config: &Config,
     ) -> Result<Option<Vec<PatternTemplate>>, TuliproxError> {
@@ -273,6 +278,16 @@ impl ConfigFile {
         Ok(())
     }
 
+    fn apply_filters(app_state: &Arc<AppState>, filters: ConfigFilters) {
+        let live = app_state.app_config.config.load_full();
+        if live.has_filters() {
+            app_state.connection_manager.set_history_filter(filters.history.clone());
+            let mut config = (*live).clone();
+            config.set_filters(filters);
+            app_state.app_config.config.store(Arc::new(config));
+        }
+    }
+
     fn load_mapping_with_templates(
         app_state: &Arc<AppState>,
         prepared_templates: Option<&[PatternTemplate]>,
@@ -334,6 +349,7 @@ impl ConfigFile {
         // The live sources carry the merged templates, not only the inline ones
         // of source.yml that the DTO conversion brought along.
         sources.templates.clone_from(&prepared_templates);
+        let filters = config.compile_filters(prepared_templates.as_deref())?;
         let prepared_mapping = Self::prepare_mapping_reload(paths, prepared_templates.as_deref())?;
         // Attached before the sources go live, so no playlist run sees a target without its mappings.
         if let Some(prepared_mapping) = &prepared_mapping {
@@ -344,6 +360,7 @@ impl ConfigFile {
             mapping: prepared_mapping,
             sources_file,
             templates: prepared_templates,
+            filters,
             loaded_revisions,
         })
     }
@@ -361,6 +378,7 @@ impl ConfigFile {
             .await?;
         Self::apply_mapping_reload(app_state, prepared.mapping);
         Self::apply_user_filter_templates(app_state, prepared.templates)?;
+        Self::apply_filters(app_state, prepared.filters);
         for (path, revision) in prepared.loaded_revisions {
             app_state.app_config.file_locks.record_loaded_revision(&path, revision).await;
         }
@@ -514,6 +532,13 @@ impl ConfigFile {
         let mut effective_paths = paths.as_ref().clone();
         effective_paths.mapping_file_path = Some(next_mapping_path.clone());
         effective_paths.template_file_path = Some(next_template_path.clone());
+
+        // A broken filter refuses this reload and the running config stays in place.
+        if config.has_filters() {
+            let templates = Self::load_prepared_global_templates_with_config(&effective_paths, &config).await?;
+            let filters = config.compile_filters(templates.as_deref())?;
+            config.set_filters(filters);
+        }
 
         // Load and validate dependent data without changing live state.
         let follow_up: PreparedFollowUp = if template_changed || mapping_changed {
@@ -1044,6 +1069,63 @@ mod tests {
                 .unwrap_or_default();
             assert!(filter.contains(group), "{template} must be applied, the filter is {filter}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_history_filter_follows_its_text_and_the_templates() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        let config_yml = dir.path().join("config.yml");
+        let sources_yml = dir.path().join("source.yml");
+        let template = |name: &str, group: &str| {
+            std::fs::write(dir.path().join(name), format!("templates:\n  - name: WANTED\n    value: '{group}'\n"))
+        };
+        template("template_a.yml", "Sport")?;
+        template("template_b.yml", "News")?;
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: input_a\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - input_a\n    targets:\n      - name: Main\n        output:\n          - type: m3u\n",
+        )?;
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        app_state.app_config.paths.store(Arc::new(paths));
+        let write_config = |template: &str, filter: &str| {
+            std::fs::write(
+                &config_yml,
+                format!(
+                    "{MINIMAL_CONFIG}storage_dir: {}\ntemplate_path: {template}\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  stream_history:\n    stream_history_enabled: true\n    filter: '{filter}'\nweb_player:\n  progress_filter: '{filter}'\n",
+                    storage.display()
+                ),
+            )
+        };
+        let live = || {
+            let config = app_state.app_config.config.load_full();
+            let history = config.reverse_proxy.as_ref().and_then(|proxy| proxy.stream_history.as_ref());
+            let configured = history.and_then(|history| history.filter.as_ref()).map(ToString::to_string);
+            let running = app_state.connection_manager.history_filter().map(|filter| filter.to_string());
+            assert_eq!(configured, running, "running streams use what is configured");
+            let progress = config.web_player.as_ref().and_then(|player| player.progress_filter.as_ref());
+            assert_eq!(progress.map(ToString::to_string), running, "both filters follow the config and the templates");
+            running.unwrap_or_default()
+        };
+
+        write_config("template_a.yml", "Group = \"!WANTED!\"")?;
+        ConfigFile::Config.reload(&config_yml, &app_state).await?;
+        assert!(live().contains("Sport"), "{}", live());
+
+        write_config("template_b.yml", "Group = \"!WANTED!\"")?;
+        ConfigFile::Config.reload(&config_yml, &app_state).await?;
+        assert!(live().contains("News"), "the new template file counts: {}", live());
+
+        template("template_b.yml", "Movies")?;
+        ConfigFile::Template.reload(&dir.path().join("template_b.yml"), &app_state).await?;
+        assert!(live().contains("Movies"), "a changed template reaches the filter: {}", live());
+
+        write_config("template_b.yml", "Group = ")?;
+        assert!(ConfigFile::Config.reload(&config_yml, &app_state).await.is_err());
+        assert!(live().contains("Movies"), "a broken filter leaves the running one: {}", live());
         Ok(())
     }
 

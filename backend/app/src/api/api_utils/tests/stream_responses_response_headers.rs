@@ -38,6 +38,7 @@ use tokio::{
 };
 use tower::ServiceExt;
 use tuliprox_core::utils::response_compression::should_compress_response;
+use tuliprox_session::HistoryDecision;
 
 #[test]
 fn test_is_seek_request() {
@@ -375,6 +376,7 @@ async fn stream_response_preserves_soft_kind_for_shared_reuse() {
             stream_channel: &normal_channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("normal-session"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("normal stream should register");

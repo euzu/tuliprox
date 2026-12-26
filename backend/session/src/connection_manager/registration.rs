@@ -1,9 +1,10 @@
 use super::{
-    history::emit_connect_record, socket::SocketActivityEvent, ConnectionHistoryMode, ConnectionManager,
-    ConnectionParams, ConnectionRejectionReason, OwnedRequestCleanup, RegisteredPlaybackRequest,
-    SharedCleanupCapability, CLEANUP_ADMISSION_TIMEOUT,
+    history::{decide_history_record, emit_connect_record},
+    socket::SocketActivityEvent,
+    ConnectionHistoryMode, ConnectionManager, ConnectionParams, ConnectionRejectionReason, OwnedRequestCleanup,
+    RegisteredPlaybackRequest, SharedCleanupCapability, CLEANUP_ADMISSION_TIMEOUT,
 };
-use crate::{uses_direct_body_idle_timeout, ActiveUserConnectionParams};
+use crate::{uses_direct_body_idle_timeout, ActiveUserConnectionParams, HistoryDecision};
 use log::warn;
 use shared::{
     model::{CustomVideoStreamType, StreamInfo},
@@ -157,6 +158,15 @@ impl ConnectionManager {
             permit: rollback_permit,
             finished: false,
         };
+        // The answer is stored on the stream, so a config reload cannot part a disconnect from its connect.
+        let history = HistoryDecision {
+            record: decide_history_record(
+                self.history_writer.load().is_some(),
+                self.history_filter.load().as_deref(),
+                update.stream_channel,
+            ),
+            is_connect: history_mode == ConnectionHistoryMode::EmitConnect,
+        };
         if let Some(stream_info) = self
             .user_manager
             .update_connection_with_session_registration(
@@ -174,6 +184,7 @@ impl ConnectionManager {
                     stream_channel: update.stream_channel,
                     user_agent: update.user_agent,
                     session_token: update.session_token,
+                    history,
                 },
                 session_registration,
             )

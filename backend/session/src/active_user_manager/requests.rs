@@ -88,6 +88,7 @@ impl ActiveUserManager {
             stream_channel,
             user_agent,
             session_token,
+            history,
         } = update;
         let is_free_join = self.is_free_subscriber(uid).await;
         let (stream_info, divergence_snapshot, connection_count_changed) = {
@@ -180,6 +181,8 @@ impl ActiveUserManager {
                     stream_info.client_ip.clone_from(&client_ip);
                     stream_info.country_code = self.lookup_country(&client_ip);
                     stream_info.channel = stream_channel.clone();
+                    // A connect that was written once needs its disconnect, whatever the filter says by now.
+                    stream_info.record_history |= history.is_connect && history.record;
                     stream_info.provider = provider.clone();
                     stream_info.user_agent.clone_from(&user_agent_string);
 
@@ -238,6 +241,7 @@ impl ActiveUserManager {
                     country_code,
                     session_token,
                 });
+                stream_info.record_history = history.record;
 
                 if let Some(token) = session_token {
                     if let Some(session) = connection_data.sessions.iter().find(|s| s.token == token) {

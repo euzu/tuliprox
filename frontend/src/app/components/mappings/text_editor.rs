@@ -2,8 +2,8 @@ use super::highlight::{filter_tokens, tokens, TokenKind};
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent, ResizeObserver};
 use yew::{
-    classes, component, html, use_effect_with, use_mut_ref, use_node_ref, use_state_eq, Callback, Html, NodeRef,
-    Properties, TargetCast,
+    classes, component, html, use_effect_with, use_memo, use_mut_ref, use_node_ref, use_state_eq, Callback, Html,
+    NodeRef, Properties, TargetCast,
 };
 
 /// Only a window of lines around the visible ones is coloured. The window moves in steps, so
@@ -394,14 +394,25 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
         html! {}
     };
     let filter_highlight = props.filter_highlight;
+    let colored_lines = use_memo(
+        (props.value.clone(), window.first, window.lines, filter_highlight),
+        |(value, first, limit, filter_highlight)| {
+            value
+                .split('\n')
+                .skip(*first)
+                .take(*limit)
+                .map(|line| colored_line(line, *filter_highlight))
+                .collect::<Vec<Html>>()
+        },
+    );
     html! {
         <div class={classes!("tp__mappings-editor", props.class.clone(), props.disabled.then_some("tp__mappings-editor--disabled"),
-            wrap_lines.then_some("tp__mappings-editor--wrap"))}>
+            wrap_lines.then_some("tp__mappings-editor--wrap"))} dir="ltr">
             { gutter_html }
             <div class="tp__mappings-editor__code">
             <pre class="tp__mappings-editor__colors" ref={colors_ref} dir="ltr" aria-hidden="true">
                 <div style={format!("height:{}px", window.offset)}></div>
-                { for props.value.split('\n').skip(window.first).take(window.lines).map(|line| colored_line(line, filter_highlight)) }
+                { for colored_lines.iter().cloned() }
             </pre>
             <textarea
                 class="tp__mappings-editor__textarea"
