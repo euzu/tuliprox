@@ -679,21 +679,7 @@ fn map_items_with_mappings_at_stage(
 }
 
 pub(crate) fn group_mapped_items(items: Vec<PlaylistItem>) -> Vec<PlaylistGroup> {
-    let mut groups: IndexMap<CategoryKey, PlaylistGroup> = IndexMap::new();
-    let mut group_id = 0;
-    for channel in items {
-        let group_title = channel.header.group.clone();
-        let cluster = channel.header.xtream_cluster;
-        groups
-            .entry((cluster, group_title.clone()))
-            .or_insert_with(|| {
-                group_id += 1;
-                PlaylistGroup { id: group_id, title: group_title, channels: Vec::new(), xtream_cluster: cluster }
-            })
-            .channels
-            .push(channel);
-    }
-    groups.into_values().collect()
+    group_items(items, GroupingPolicy::ExactSequential)
 }
 
 pub(crate) fn map_playlist_counter(target: &ConfigTarget, playlist: &mut [PlaylistGroup]) {
@@ -758,12 +744,56 @@ impl ManagedStageItems {
     pub(crate) fn is_empty(&self) -> bool { self.before.is_empty() && self.after.is_empty() }
 }
 
+/// Drops the items the processing filter rejects and counts them in `outcome`.
+fn filter_items<D: PluginCallDecisions>(
+    items: &mut Vec<PlaylistItem>,
+    target: &ConfigTarget,
+    decisions: &D,
+    mut catchup_loss: Option<&mut CatchupLossTracker>,
+    outcome: &mut FilterOutcome,
+) {
+    let mut index = 0;
+    items.retain(|item| {
+        let provider = ValueProvider { pli: item, match_as_ascii: false };
+        let keep =
+            target.filter.processing.as_ref().is_none_or(|filter| filter.filter_with(&provider, decisions, index));
+        index += 1;
+        if !keep {
+            if let Some(tracker) = catchup_loss.as_deref_mut() {
+                if tracker.counts(item) {
+                    tracker.record_loss_item(item, "filter", "removed_by_filter");
+                }
+            }
+        }
+        outcome.record(keep)
+    });
+}
+
+/// Items read and filtered at once when the filter can run while reading.
+const FILTER_CHUNK_ITEMS: usize = 4096;
+
+/// Whether the filter decides on each item alone and is the first thing to see the items. Rejected
+/// items then never have to be in memory together.
+fn filters_while_reading<P: PluginHost>(
+    target: &ConfigTarget,
+    pipe: &[TransformStage],
+    plugins: &P,
+    managed: &ManagedStageItems,
+) -> bool {
+    pipe.first() == Some(&TransformStage::Filter)
+        && target.filter.processing.as_ref().is_some_and(|filter| filter.plugin_calls().next().is_none())
+        && managed.before.is_empty()
+        && !plugins.wants(PluginHook::BeforeFilter, &target.name)
+}
+
 pub(crate) struct TransformBuffer<'a> {
     pub(crate) items: Vec<PlaylistItem>,
     pub(crate) grouping: GroupingPolicy,
     pub(crate) managed: ManagedStageItems,
     pub(crate) locked: Option<&'a HashMap<UUIDType, Arc<ItemOverride>>>,
     pub(crate) catchup_loss: Option<&'a mut CatchupLossTracker>,
+    /// Set when the items already passed the filter while they were read.
+    pub(crate) prefiltered: Option<FilterOutcome>,
 }
 
 impl<'a> TransformBuffer<'a> {
@@ -774,6 +804,7 @@ impl<'a> TransformBuffer<'a> {
             locked,
             managed: ManagedStageItems::default(),
             catchup_loss: None,
+            prefiltered: None,
         }
     }
 
@@ -791,22 +822,11 @@ impl<'a> TransformBuffer<'a> {
         decisions: &D,
     ) -> FilterOutcome {
         let mut outcome = FilterOutcome::default();
-        let mut index = 0;
-        let mut catchup_loss = self.catchup_loss.as_deref_mut();
-        self.items.retain(|item| {
-            let provider = ValueProvider { pli: item, match_as_ascii: false };
-            let keep =
-                target.filter.processing.as_ref().is_none_or(|filter| filter.filter_with(&provider, decisions, index));
-            index += 1;
-            if !keep {
-                if let Some(tracker) = catchup_loss.as_deref_mut() {
-                    if tracker.counts(item) {
-                        tracker.record_loss_item(item, "filter", "removed_by_filter");
-                    }
-                }
-            }
-            outcome.record(keep)
-        });
+        if let Some(prefiltered) = self.prefiltered.take() {
+            outcome = prefiltered;
+        } else {
+            filter_items(&mut self.items, target, decisions, self.catchup_loss.as_deref_mut(), &mut outcome);
+        }
         self.normalize_filter_grouping();
         outcome
     }
@@ -883,17 +903,17 @@ impl<'a> TransformBuffer<'a> {
         moved
     }
 
+    /// Brings the items of each group together, groups in order of their first item. Items move
+    /// within the buffer, because a second buffer would double the memory of a large playlist.
     pub(crate) fn reorder_for_grouping(&mut self) {
-        let mut buckets: IndexMap<CategoryKey, Vec<PlaylistItem>> = IndexMap::new();
-        for item in std::mem::take(&mut self.items) {
-            let title = item.header.group.clone();
-            let key_title = match self.grouping {
-                GroupingPolicy::NormalizedCategory => shared::utils::deunicode_string(&title).to_lowercase().intern(),
-                GroupingPolicy::ExactCategory | GroupingPolicy::ExactSequential => title,
-            };
-            buckets.entry((item.header.xtream_cluster, key_title)).or_default().push(item);
+        let mut groups = GroupPositions::new(self.grouping);
+        let positions: Vec<usize> = self.items.iter().map(|item| groups.position(item)).collect();
+        if positions.is_sorted() {
+            return;
         }
-        self.items = buckets.into_values().flatten().collect();
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        order.sort_by_key(|&index| positions[index]);
+        apply_order(&mut self.items, order);
     }
 
     pub(crate) fn into_groups(self) -> Vec<PlaylistGroup> { group_items(self.items, self.grouping) }
@@ -924,32 +944,71 @@ impl<'a> TransformBuffer<'a> {
     }
 }
 
-pub(crate) fn group_items(items: Vec<PlaylistItem>, policy: GroupingPolicy) -> Vec<PlaylistGroup> {
-    let mut groups: IndexMap<CategoryKey, PlaylistGroup> = IndexMap::new();
-    let mut next_group_id = 0;
-    for item in items {
-        let title = item.header.group.clone();
+/// Numbers the groups of a playlist in order of their first item. Titles repeat for every item of a
+/// group, so each spelling is normalized once.
+struct GroupPositions {
+    policy: GroupingPolicy,
+    by_title: HashMap<CategoryKey, usize>,
+    by_key: HashMap<CategoryKey, usize>,
+}
+
+impl GroupPositions {
+    fn new(policy: GroupingPolicy) -> Self { Self { policy, by_title: HashMap::new(), by_key: HashMap::new() } }
+
+    fn position(&mut self, item: &PlaylistItem) -> usize {
         let cluster = item.header.xtream_cluster;
-        let key_title = match policy {
-            GroupingPolicy::NormalizedCategory => shared::utils::deunicode_string(&title).to_lowercase().intern(),
+        let title = (cluster, Arc::clone(&item.header.group));
+        if let Some(position) = self.by_title.get(&title) {
+            return *position;
+        }
+        let key = match self.policy {
+            GroupingPolicy::NormalizedCategory => {
+                (cluster, shared::utils::deunicode_string(&title.1).to_lowercase().intern())
+            }
             GroupingPolicy::ExactCategory | GroupingPolicy::ExactSequential => title.clone(),
         };
-        groups
-            .entry((cluster, key_title))
-            .or_insert_with(|| {
-                let id = match policy {
-                    GroupingPolicy::ExactSequential => {
-                        next_group_id += 1;
-                        next_group_id
-                    }
-                    GroupingPolicy::NormalizedCategory | GroupingPolicy::ExactCategory => item.header.category_id,
-                };
-                PlaylistGroup { id, title, channels: Vec::new(), xtream_cluster: cluster }
-            })
-            .channels
-            .push(item);
+        let next = self.by_key.len();
+        let position = *self.by_key.entry(key).or_insert(next);
+        self.by_title.insert(title, position);
+        position
     }
-    groups.into_values().collect()
+}
+
+/// Moves `items[order[n]]` to position `n`. `order` must be a permutation of all indexes.
+fn apply_order<T>(items: &mut [T], mut order: Vec<usize>) {
+    for start in 0..order.len() {
+        let mut current = start;
+        loop {
+            let source = std::mem::replace(&mut order[current], current);
+            if source == start {
+                break;
+            }
+            items.swap(current, source);
+            current = source;
+        }
+    }
+}
+
+pub(crate) fn group_items(items: Vec<PlaylistItem>, policy: GroupingPolicy) -> Vec<PlaylistGroup> {
+    let mut positions = GroupPositions::new(policy);
+    let mut groups: Vec<PlaylistGroup> = Vec::new();
+    for item in items {
+        let position = positions.position(&item);
+        if position == groups.len() {
+            let id = match policy {
+                GroupingPolicy::ExactSequential => u32::try_from(position + 1).unwrap_or(u32::MAX),
+                GroupingPolicy::NormalizedCategory | GroupingPolicy::ExactCategory => item.header.category_id,
+            };
+            groups.push(PlaylistGroup {
+                id,
+                title: Arc::clone(&item.header.group),
+                channels: Vec::new(),
+                xtream_cluster: item.header.xtream_cluster,
+            });
+        }
+        groups[position].channels.push(item);
+    }
+    groups
 }
 
 fn apply_stage(
@@ -999,6 +1058,7 @@ pub(crate) async fn execute_pipeline_on_items<P: PluginHost>(
     execute_pipeline_on_items_with_loss_tracker(items, target, input, pipe, plugins, locked, None).await
 }
 
+#[cfg(test)]
 /// Runs the target's transform stages over one input's items, awaiting plugin
 /// stage hooks between them.
 ///
@@ -1088,7 +1148,7 @@ const fn stage_hook_pair(stage: TransformStage) -> (PluginHook, PluginHook) {
 
 /// The stage pipeline for already-grouped items, such as resolved series
 /// episodes. Deliberately hook-free and synchronous: stage hooks fire once per
-/// input in [`execute_pipeline_on_items_with_loss_tracker`], not again for every episode list.
+/// input in [`execute_pipe_with_insertions_and_loss_tracker`], not again for every episode list.
 pub(crate) fn execute_pipeline_on_groups(
     groups: Vec<PlaylistGroup>,
     target: &ConfigTarget,
@@ -1376,19 +1436,23 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
     let mut rejected = 0usize;
     let mut duplicates_removed = 0usize;
 
-    let mut items: Vec<PlaylistItem> = source.into_items().collect();
-    let total_items = items.len();
+    let has_overrides = overrides.is_some_and(|set| set.has_overrides_for(fpl.input.name.as_ref()));
+    // Overrides look at all items of the input together.
+    let filter_while_reading = !has_overrides && filters_while_reading(target, pipe, plugins, &managed);
+    let chunk_items = if filter_while_reading { FILTER_CHUNK_ITEMS } else { usize::MAX };
+    let mut source_items = source.into_items();
+    let mut chunk: Vec<PlaylistItem> = source_items.by_ref().take(chunk_items).collect();
+    let mut total_items = chunk.len();
 
     let managed_total = managed.before.len() + managed.after.len();
     // An override can switch the catch-up of a channel off, so remember which ones had it.
-    let had_catchup_before_overrides: Vec<bool> =
-        if catchup_loss.is_some() && overrides.is_some_and(|set| set.has_overrides_for(fpl.input.name.as_ref())) {
-            items.iter().map(live_item_has_catchup).collect()
-        } else {
-            Vec::new()
-        };
+    let had_catchup_before_overrides: Vec<bool> = if catchup_loss.is_some() && has_overrides {
+        chunk.iter().map(live_item_has_catchup).collect()
+    } else {
+        Vec::new()
+    };
     let (applied_count, ambiguous_count, hidden_uuids, hidden_carried_items) =
-        apply_input_overrides(&mut items, &mut managed, overrides, fpl.input.name.as_ref());
+        apply_input_overrides(&mut chunk, &mut managed, overrides, fpl.input.name.as_ref());
     if let Some(tracker) = catchup_loss.as_deref_mut() {
         tracker.begin_input(hidden_uuids.clone());
     }
@@ -1405,54 +1469,78 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
     // below instead of being gated a second time here.
 
     let mut had_catchup_before_overrides = had_catchup_before_overrides.into_iter();
-    items.retain_mut(|item| {
-        let had_before = had_catchup_before_overrides.next().unwrap_or(false);
-        let had_catchup = catchup_loss.is_some() && live_item_has_catchup(item);
-        if had_catchup {
-            if let Some(tracker) = catchup_loss.as_deref_mut() {
-                tracker.note_input_item(item);
-            }
-        } else if had_before {
-            if let Some(tracker) = catchup_loss.as_deref_mut() {
-                tracker.note_input_without_catchup(item);
-            }
-        }
-        // Hidden items ride the pipeline like visible ones and are
-        // partitioned out of the groups afterwards, so eligibility
-        // sees the original batch. They still pass the bouquet
-        // gate, but they never claim a dedup slot: a visible
-        // duplicate later in the batch keeps its place.
-        if is_hidden_item(item, &hidden_uuids) {
-            return bouquet_filter.is_none_or(|filter| filter.allows_item(&item.header));
-        }
-        if bouquet_filter.is_some_and(|filter| !filter.allows_item(&item.header)) {
+    let mut prefiltered = filter_while_reading.then(FilterOutcome::default);
+    let mut items: Vec<PlaylistItem> = Vec::new();
+    loop {
+        chunk.retain_mut(|item| {
+            let had_before = had_catchup_before_overrides.next().unwrap_or(false);
+            let had_catchup = catchup_loss.is_some() && live_item_has_catchup(item);
             if had_catchup {
                 if let Some(tracker) = catchup_loss.as_deref_mut() {
-                    tracker.record_loss_item(item, "bouquet", "bouquet_rejected");
+                    tracker.note_input_item(item);
                 }
-            }
-            rejected += 1;
-            return false;
-        }
-        if deduplicate_memory && !duplicates.insert(item.get_uuid()) {
-            if had_catchup {
+            } else if had_before {
                 if let Some(tracker) = catchup_loss.as_deref_mut() {
-                    tracker.record_loss_item(item, "duplicate", "duplicate");
+                    tracker.note_input_without_catchup(item);
                 }
             }
-            duplicates_removed += 1;
-            return false;
+            // Hidden items ride the pipeline like visible ones and are
+            // partitioned out of the groups afterwards, so eligibility
+            // sees the original batch. They still pass the bouquet
+            // gate, but they never claim a dedup slot: a visible
+            // duplicate later in the batch keeps its place.
+            if is_hidden_item(item, &hidden_uuids) {
+                return bouquet_filter.is_none_or(|filter| filter.allows_item(&item.header));
+            }
+            if bouquet_filter.is_some_and(|filter| !filter.allows_item(&item.header)) {
+                if had_catchup {
+                    if let Some(tracker) = catchup_loss.as_deref_mut() {
+                        tracker.record_loss_item(item, "bouquet", "bouquet_rejected");
+                    }
+                }
+                rejected += 1;
+                return false;
+            }
+            if deduplicate_memory && !duplicates.insert(item.get_uuid()) {
+                if had_catchup {
+                    if let Some(tracker) = catchup_loss.as_deref_mut() {
+                        tracker.record_loss_item(item, "duplicate", "duplicate");
+                    }
+                }
+                duplicates_removed += 1;
+                return false;
+            }
+            // Local audio keeps its file url in `input_url`: the target music
+            // catalog derives track ids from it after mapping may rewrite `url`.
+            if is_m3u || item.header.item_type.is_audio() {
+                item.header.freeze_input_url();
+            }
+            if is_memory {
+                item.header.freeze_input_stream_id();
+            }
+            true
+        });
+
+        // The `Rating` and `Votes` filters read these, and `replace_rating` publishes them,
+        // so every target gets them before its filter stage, filtered or not.
+        // The table is opened here, on the first batch that actually needs it.
+        imdb.ensure_open(&chunk).await;
+        imdb.apply(&mut chunk);
+        if let Some(outcome) = prefiltered.as_mut() {
+            filter_items(&mut chunk, target, &NoPluginCalls, catchup_loss.as_deref_mut(), outcome);
         }
-        // Local audio keeps its file url in `input_url`: the target music
-        // catalog derives track ids from it after mapping may rewrite `url`.
-        if is_m3u || item.header.item_type.is_audio() {
-            item.header.freeze_input_url();
+        if items.is_empty() {
+            items = chunk;
+        } else {
+            items.append(&mut chunk);
         }
-        if is_memory {
-            item.header.freeze_input_stream_id();
+        chunk = source_items.by_ref().take(chunk_items).collect();
+        if chunk.is_empty() {
+            break;
         }
-        true
-    });
+        total_items += chunk.len();
+    }
+    drop(source_items);
 
     if applied_count > 0 || ambiguous_count > 0 {
         debug!(
@@ -1479,31 +1567,14 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
         );
     }
 
-    // The `Rating` and `Votes` filters read these, and `replace_rating` publishes them,
-    // so every target gets them before its filter stage, filtered or not.
-    // The table is opened here, on the first batch that actually needs it.
-    imdb.ensure_open(&items).await;
-    imdb.apply(&mut items);
-
     // Owned copy: a lock guard must not be held across the plugin hooks' await points.
     let locked_owned = overrides.map(|set| set.target_locked().clone());
-    let result = if managed.is_empty() {
-        execute_pipeline_on_items_with_loss_tracker(
-            items,
-            target,
-            &fpl.input.name,
-            pipe,
-            plugins,
-            locked_owned.as_ref(),
-            catchup_loss.as_deref_mut(),
-        )
-        .await
-    } else {
-        let mut buffer = TransformBuffer::new(items, locked_owned.as_ref());
-        buffer.managed = managed;
-        buffer.catchup_loss = catchup_loss;
-        run_stages(buffer, target, pipe, plugins, &HookCtx::new(&target.name).with_input(&fpl.input.name), true).await
-    };
+    let mut buffer = TransformBuffer::new(items, locked_owned.as_ref());
+    buffer.managed = managed;
+    buffer.catchup_loss = catchup_loss;
+    buffer.prefiltered = prefiltered;
+    let hook_ctx = HookCtx::new(&target.name).with_input(&fpl.input.name);
+    let result = run_stages(buffer, target, pipe, plugins, &hook_ctx, true).await;
     let (mut groups, mut outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
     // Rows a hidden item emitted while mapping (favourites) carry
     // their own uuid; they leave with their source.
@@ -1563,6 +1634,44 @@ pub(crate) fn flatten_groups(playlistgroups: Vec<PlaylistGroup>) -> Vec<Playlist
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::PlaylistItemHeader;
+
+    fn item(cluster: XtreamCluster, group: &str, name: &str) -> PlaylistItem {
+        PlaylistItem {
+            header: PlaylistItemHeader {
+                group: group.intern(),
+                name: name.into(),
+                xtream_cluster: cluster,
+                ..PlaylistItemHeader::default()
+            },
+        }
+    }
+
+    fn names(items: &[PlaylistItem]) -> Vec<&str> { items.iter().map(|item| item.header.name.as_ref()).collect() }
+
+    #[test]
+    fn reordering_joins_groups_and_keeps_the_item_order() {
+        let items = || {
+            vec![
+                item(XtreamCluster::Live, "Sport", "a"),
+                item(XtreamCluster::Live, "News", "b"),
+                item(XtreamCluster::Video, "Sport", "c"),
+                item(XtreamCluster::Live, "SPORT", "d"),
+                item(XtreamCluster::Live, "News", "e"),
+                item(XtreamCluster::Live, "Sport", "f"),
+            ]
+        };
+        let mut buffer = TransformBuffer::new(items(), None);
+        buffer.reorder_for_grouping();
+        assert_eq!(names(&buffer.items), ["a", "f", "b", "e", "c", "d"]);
+
+        let mut buffer = TransformBuffer::new(items(), None);
+        buffer.normalize_filter_grouping();
+        assert_eq!(names(&buffer.items), ["a", "d", "f", "b", "e", "c"]);
+        let groups = buffer.into_groups();
+        assert_eq!(groups.iter().map(|group| group.title.as_ref()).collect::<Vec<_>>(), ["Sport", "News", "Sport"]);
+        assert_eq!(names(&groups[0].channels), ["a", "d", "f"]);
+    }
 
     #[test]
     fn hidden_aggregate_stays_true_only_when_every_input_is_all_hidden() {
