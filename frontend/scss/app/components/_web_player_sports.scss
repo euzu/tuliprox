@@ -401,6 +401,7 @@
     &-table {
       --sports-note-w: 4px;
       --sports-rank-w: 3rem;
+      --sports-row-tint: transparent;
       width: 100%;
       border-collapse: separate;
       border-spacing: 0;
@@ -431,6 +432,19 @@
         th.tp__web-player-sports__standings-note-cell {
           padding-inline: 0;
         }
+
+        // The heads of the fixed columns stay above the number heads scrolling under them.
+        th.tp__web-player-sports__standings-note-cell,
+        th.tp__web-player-sports__standings-rank-cell,
+        th.tp__web-player-sports__standings-team-cell {
+          z-index: 5;
+        }
+
+        // The shared head color would replace the opaque base of the fixed heads.
+        th:not(.tp__web-player-sports__standings-num),
+        th.tp__web-player-sports__standings-rank-cell {
+          background-color: var(--theme-page);
+        }
       }
 
       tbody {
@@ -444,18 +458,22 @@
           padding-inline: 0;
         }
 
+        tr {
+          background-color: var(--sports-row-tint);
+        }
+
         tr:nth-child(even) {
-          background-color: var(--table-alternate-background-color);
+          --sports-row-tint: var(--table-alternate-background-color);
         }
 
         @media (hover: hover) and (pointer: fine) {
           tr:hover {
-            background-color: var(--theme-explorer-row-hover);
+            --sports-row-tint: var(--theme-explorer-row-hover);
           }
         }
 
         tr.tp__web-player-sports__standings-row--favourite {
-          background-color: var(--menu-item-hover-background-color);
+          --sports-row-tint: var(--menu-item-hover-background-color);
         }
       }
     }
@@ -468,7 +486,6 @@
       position: sticky;
       inset-inline-start: 0;
       z-index: 2;
-      background-color: var(--card-background-color);
     }
 
     &-rank-cell {
@@ -478,7 +495,6 @@
       position: sticky;
       inset-inline-start: var(--sports-note-w);
       z-index: 2;
-      background-color: var(--card-background-color);
     }
 
     &-team-cell {
@@ -488,44 +504,21 @@
       position: sticky;
       inset-inline-start: calc(var(--sports-note-w) + var(--sports-rank-w));
       z-index: 2;
-      background-color: var(--card-background-color);
     }
 
-    // Stuck cells keep the striping, the hover and the favourite marking under them opaque.
-    tbody {
-      tr:nth-child(even) {
-        .tp__web-player-sports__standings-note-cell,
-        .tp__web-player-sports__standings-rank-cell,
-        .tp__web-player-sports__standings-team-cell {
-          background-color: var(--table-alternate-background-color);
-        }
-      }
-
-      @media (hover: hover) and (pointer: fine) {
-        tr:hover {
-          .tp__web-player-sports__standings-note-cell,
-          .tp__web-player-sports__standings-rank-cell,
-          .tp__web-player-sports__standings-team-cell {
-            background-color: var(--theme-explorer-row-hover);
-          }
-        }
-      }
-
-      tr.tp__web-player-sports__standings-row--favourite {
-        .tp__web-player-sports__standings-note-cell,
-        .tp__web-player-sports__standings-rank-cell,
-        .tp__web-player-sports__standings-team-cell {
-          background-color: var(--menu-item-hover-background-color);
-        }
-      }
+    // The row tints are translucent, so the stuck cells lay them over the page color:
+    // the numbers scrolling under them must not shine through.
+    &-note-cell,
+    &-rank-cell,
+    &-team-cell {
+      background-color: var(--theme-page);
+      background-image:
+        linear-gradient(var(--sports-row-tint), var(--sports-row-tint)),
+        linear-gradient(var(--card-background-color), var(--card-background-color));
     }
 
     thead {
-      .tp__web-player-sports__standings-note-cell,
-      .tp__web-player-sports__standings-rank-cell,
-      .tp__web-player-sports__standings-team-cell {
-        background-color: var(--table-header-background-color);
-      }
+      --sports-row-tint: var(--table-header-background-color);
     }
 
     &-num {

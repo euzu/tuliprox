@@ -390,7 +390,7 @@ fn group_view(
                             let team_id = row.team.id.as_deref().filter(|id| !id.is_empty());
                             let favourite = team_id.is_some_and(|id| favourite_ids.contains(id));
                             let note_style = row.note.as_ref().and_then(|note| valid_note_color(note.color.as_deref()))
-                                .map(|color| format!("background-color: {color}"));
+                                .map(|color| format!("background: {color}"));
                             let rank = row.rank.map_or_else(String::new, |rank| rank.to_string());
                             html! {
                                 <tr key={team_id.unwrap_or(&row.team.name).to_string()} class={classes!(favourite.then_some("tp__web-player-sports__standings-row--favourite"))}>

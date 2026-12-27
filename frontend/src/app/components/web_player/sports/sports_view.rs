@@ -944,17 +944,17 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                         { day_chips }
                     }
                     <div class="tp__web-player-sports__scroll" ref={scroll_ref.clone()}>
+                        // The lists stay mounted under an open season: their data and the focus target survive it.
+                        <div hidden={in_season || *view_tab == SportsTab::Tables}>
+                            { content }
+                        </div>
+                        if props.standings_available {
+                            <div hidden={in_season || *view_tab == SportsTab::Games}>
+                                { standings_block }
+                            </div>
+                        }
                         if in_season {
                             { season_view }
-                        } else {
-                            <div hidden={*view_tab == SportsTab::Tables}>
-                                { content }
-                            </div>
-                            if props.standings_available {
-                                <div hidden={*view_tab == SportsTab::Games}>
-                                    { standings_block }
-                                </div>
-                            }
                         }
                     </div>
                 </div>
