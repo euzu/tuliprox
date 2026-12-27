@@ -1,5 +1,6 @@
 mod list_delta;
 mod list_etag;
+mod stream_entry;
 mod vod_catchup;
 
 use super::{
