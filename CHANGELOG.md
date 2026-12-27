@@ -4,6 +4,14 @@
 
 - **The setup wizard shows up again.** On a new installation the page stayed empty, because the setup server did not
   deliver the scripts folder of the web UI. Affected are builds since 2026-12-24.
+- **Faster playlist updates with less memory.** Trees are written in one pass, items are filtered while they are read and
+  groups are built in place. A test with 250,000 entries took 18 instead of 50 seconds with `disk_based_processing` and
+  12 instead of 18 seconds without it, with a lower memory peak in both cases. Merging the EPG of a target no longer
+  holds up other requests.
+- **One failing task no longer ends the server.** A programming error in a background task or a request is logged and
+  ends only this task; until now it stopped the whole process.
+- **Panel API keeps accounts in the CSV file.** Renewing an account changes only its own row of the batch file, and a
+  parked account stays in the file with its state.
 - **Explorer next to EPG in the sidebar.** *Explorer* and *Metadata queue* changed places, so *Explorer* and *EPG* are
   neighbours.
 - **Plugin runtime update.** wasmtime moves to 50.0.5, which closes several security holes in the plugin sandbox, among
