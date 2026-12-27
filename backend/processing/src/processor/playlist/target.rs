@@ -961,6 +961,21 @@ pub(crate) fn spill_epg_to_disk(
     }
 }
 
+/// Merges the guides of all sources into the guide of `target`. With `on_disk` every source is
+/// drained to a temp tree first. A failed spill is an error and never falls back to memory,
+/// because large feeds would run out of it.
+fn merge_target_epg(target: &ConfigTarget, sources: Vec<Epg>, on_disk: bool) -> Result<Option<Epg>, TuliproxError> {
+    let movie_channels = target.movie_guide_channels();
+    let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
+    let output_rows: PreserveProgrammeRows<'_> = movie_channels.as_ref().map(|_| &keep_output_rows as _);
+    if !on_disk {
+        return Ok(flatten_tvguide(sources, output_rows));
+    }
+    let keep_source_rows = movie_channels.as_ref().map(MovieGuideChannels::source_row_filter);
+    let source_rows = keep_source_rows.as_ref().map(|keep| keep as _);
+    spill_epg_to_disk(sources, source_rows, output_rows)
+}
+
 fn finalization_step_label(view: &str, stage: &str) -> String {
     if view.is_empty() {
         stage.to_string()
@@ -2018,43 +2033,36 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         Some(&loss_data),
     );
 
-    let movie_channels = target.movie_guide_channels();
-    let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
-    let output_rows: PreserveProgrammeRows<'_> = movie_channels.as_ref().map(|_| &keep_output_rows as _);
-    let merged_epg = if config.disk_based_processing {
-        // Per-source drain to disk, then multi-way merge. Errors are pushed
-        // to `errors` rather than `?` because the function returns
-        // `(Result, Vec<TuliproxError>)`, not `Result` directly. We must
-        // surface tempdir / write / merge failures — the user opted in to
-        // disk spilling, and silently falling back to the in-memory path
-        // can OOM on large feeds. When the spill itself fails we skip the
-        // persist step entirely: continuing with `merged_epg = None` would
-        // overwrite the existing on-disk EPG with nothing and discard the
-        // previously persisted artifact on a transient error.
-        let keep_source_rows = movie_channels.as_ref().map(MovieGuideChannels::source_row_filter);
-        let source_rows = keep_source_rows.as_ref().map(|keep| keep as _);
-        match spill_epg_to_disk(new_epg, source_rows, output_rows) {
-            Ok(epg) => epg,
-            Err(err) => {
-                let result_error = TuliproxError::new(err.kind(), err.message());
-                errors.push(err);
-                persist_target_analytics(
-                    &config,
-                    &target.name,
-                    analytics_dto,
-                    &unmapped_csv,
-                    &catchup_without_epg_csv,
-                    &catchup_loss_csv,
-                    TargetAnalyticsOutcome::Failed,
-                )
-                .await;
-                step.stop("EPG spill failed; skipping persist to preserve existing EPG");
-                log_memory_snapshot(format!("target '{}' after_persist", target.name).as_str());
-                return (Err(vec![result_error]), errors);
-            }
+    // Merging a guide takes seconds and may write temp files, so it stays off the async threads.
+    let guide_target = target.clone();
+    let on_disk = config.disk_based_processing;
+    let merged = tokio::task::spawn_blocking(move || merge_target_epg(&guide_target, new_epg, on_disk))
+        .await
+        .unwrap_or_else(|err| Err(TuliproxError::RepositoryXtream(format!("EPG merge task failed: {err}"))));
+    // Errors are pushed to `errors` rather than `?` because the function returns
+    // `(Result, Vec<TuliproxError>)`, not `Result` directly. A failed merge skips the
+    // persist step entirely: continuing with `merged_epg = None` would overwrite the
+    // existing on-disk EPG with nothing and discard the previously persisted artifact
+    // on a transient error.
+    let merged_epg = match merged {
+        Ok(epg) => epg,
+        Err(err) => {
+            let result_error = TuliproxError::new(err.kind(), err.message());
+            errors.push(err);
+            persist_target_analytics(
+                &config,
+                &target.name,
+                analytics_dto,
+                &unmapped_csv,
+                &catchup_without_epg_csv,
+                &catchup_loss_csv,
+                TargetAnalyticsOutcome::Failed,
+            )
+            .await;
+            step.stop("EPG merge failed; skipping persist to preserve existing EPG");
+            log_memory_snapshot(format!("target '{}' after_persist", target.name).as_str());
+            return (Err(vec![result_error]), errors);
         }
-    } else {
-        flatten_tvguide(new_epg, output_rows)
     };
     if let Some(guide) = merged_epg.as_ref().filter(|_| adopt_guide_ids) {
         adopt_published_guide_ids(guide, &mut finalized_base, finalized_xtream.as_deref_mut(), &fixed_epg_ids);
