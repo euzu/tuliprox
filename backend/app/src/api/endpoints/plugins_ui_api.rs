@@ -217,7 +217,10 @@ async fn get_font(State(app_state): State<Arc<AppState>>, headers: HeaderMap) ->
         .map_or(0, |elapsed| elapsed.as_millis());
     let etag = format!("\"font-{modified}-{}\"", meta.len());
     if not_modified(&headers, &etag) {
-        return frame_response(StatusCode::NOT_MODIFIED, &etag, None, None, Body::empty());
+        // The browser checks the origin of a revalidated font too.
+        let mut response = frame_response(StatusCode::NOT_MODIFIED, &etag, None, None, Body::empty());
+        response.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static("*"));
+        return response;
     }
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
     frame_response(StatusCode::OK, &etag, Some("font/woff"), Some(meta.len()), body)
@@ -482,6 +485,7 @@ mod tests {
             get_with(&router, "/plugins/demo/ui/_sdk/montserrat-regular.woff", &[("if-none-match", etag.as_str())])
                 .await;
         assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(revalidated[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert_frame_headers(&revalidated);
         assert_eq!(body, Vec::<u8>::new());
     }

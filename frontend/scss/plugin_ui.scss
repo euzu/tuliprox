@@ -4,10 +4,14 @@
 // mapping below gives the component rules the semantic variables they use
 // in the web UI, following _theme.scss.
 @use "sizes";
-@use "default";
+@use "default" with (
+  $plain-elements: false
+);
 @use "app/components/text_button";
 @use "app/components/icon_button";
-@use "app/components/input";
+@use "app/components/input" with (
+  $field-selector: ":where(.tp__input, .tp__popup-menu) input:not([type=checkbox], [type=radio])"
+);
 @use "app/components/checkbox";
 @use "app/components/select";
 @use "app/components/menu_item";
@@ -158,7 +162,8 @@ dialog:not([open]) {
   display: none !important;
 }
 
-button:disabled,
+tp-button button:disabled,
+tp-icon-button button:disabled,
 tp-input[disabled] .tp__input-wrapper,
 tp-select[disabled] .tp__select-wrapper,
 tp-checkbox[disabled] .tp__checkbox {
@@ -184,6 +189,17 @@ tp-dialog {
 
 tp-checkbox .tp__checkbox {
   gap: var(--gap-default);
+}
+
+// The list is a popover; the browser would center it.
+.tp__popup-menu[popover] {
+  margin: 0;
+  right: auto;
+  bottom: auto;
+}
+
+.tp__input--error .tp__select-wrapper {
+  border-color: var(--error-color);
 }
 
 // The web UI puts the label of a select in a form field.

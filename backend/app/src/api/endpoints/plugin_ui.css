@@ -135,11 +135,6 @@ body {
     scrollbar-width: thin;
   }
 }
-h1 {
-  font-size: var(--font-size-xl);
-  font-weight: bold;
-}
-
 button {
   cursor: pointer;
 }
@@ -160,14 +155,6 @@ select option {
   background-color: var(--popup-background-color);
   color: var(--popup-color);
   border-color: var(--popup-border-color);
-}
-
-:not(input[type=text]) {
-  caret-color: transparent;
-}
-
-input[type=text] {
-  caret-color: auto;
 }
 
 option {
@@ -192,17 +179,6 @@ option {
   display: block;
   pointer-events: none;
   width: 1.3rem;
-}
-
-ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  background: transparent;
-}
-
-li {
-  background: transparent;
 }
 
 .tp__full-width {
@@ -636,8 +612,7 @@ li {
   padding-left: 2px;
 }
 
-textarea,
-input {
+:where(.tp__input, .tp__popup-menu) input:not([type=checkbox], [type=radio]) {
   background-clip: content-box;
   box-sizing: border-box;
   width: 100%;
@@ -651,9 +626,7 @@ input {
   flex: 1 1 auto;
   caret-color: var(--text-color) !important;
 }
-textarea:focus, textarea:hover,
-input:focus,
-input:hover {
+:where(.tp__input, .tp__popup-menu) input:not([type=checkbox], [type=radio]):focus, :where(.tp__input, .tp__popup-menu) input:not([type=checkbox], [type=radio]):hover {
   outline: none;
   background-color: var(--input-background-color);
 }
@@ -1700,7 +1673,8 @@ dialog:not([open]) {
   display: none !important;
 }
 
-button:disabled,
+tp-button button:disabled,
+tp-icon-button button:disabled,
 tp-input[disabled] .tp__input-wrapper,
 tp-select[disabled] .tp__select-wrapper,
 tp-checkbox[disabled] .tp__checkbox {
@@ -1726,6 +1700,16 @@ tp-dialog {
 
 tp-checkbox .tp__checkbox {
   gap: var(--gap-default);
+}
+
+.tp__popup-menu[popover] {
+  margin: 0;
+  right: auto;
+  bottom: auto;
+}
+
+.tp__input--error .tp__select-wrapper {
+  border-color: var(--error-color);
 }
 
 .tp__select > label {

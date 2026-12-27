@@ -20,9 +20,8 @@
     return typeof def === 'string' ? { viewBox: '0 0 24 24', path: def } : { viewBox: def[0], path: def[1] };
   }
 
-  function svgIcon(name) {
-    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    [['class', 'svg-icon icon-' + name], ['fill', 'inherit'], ['focusable', 'false'], ['aria-hidden', 'true'], ['data-testid', name]].forEach((pair) => svg.setAttribute(pair[0], pair[1]));
+  function drawIcon(svg, name) {
+    clear(svg);
     var def = iconDef(name);
     svg.setAttribute('viewBox', def ? def.viewBox : '0 0 24 24');
     if (def) {
@@ -30,6 +29,12 @@
       path.setAttribute('d', def.path);
       svg.appendChild(path);
     }
+  }
+
+  function svgIcon(name) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    [['class', 'svg-icon icon-' + name], ['fill', 'inherit'], ['focusable', 'false'], ['aria-hidden', 'true'], ['data-testid', name]].forEach((pair) => svg.setAttribute(pair[0], pair[1]));
+    drawIcon(svg, name);
     return svg;
   }
 
@@ -65,6 +70,16 @@
       set: function (v) { syncBool(this, name, Boolean(v)); if (after) after.call(this); }
     };
   }
+  // A click on a disabled button reaches its host element, and click() on the host too.
+  function blockDisabledClicks(host) {
+    host.addEventListener('click', (event) => {
+      if (host.hasAttribute('disabled')) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+  }
+  // focus() on the element goes to the control inside.
+  function focusTarget(ctor, name) {
+    ctor.prototype.focus = function (options) { if (this[name]) this[name].focus(options); };
+  }
   function props(ctor, defs) { Object.defineProperties(ctor.prototype, defs); }
 
   function registerIcon(name, def) {
@@ -73,14 +88,14 @@
     ICONS[name] = viewBox === '0 0 24 24' ? def.path : [viewBox, def.path];
     // Elements that are on the page already show the icon too.
     document.querySelectorAll('svg.svg-icon').forEach((svg) => {
-      if (svg.getAttribute('data-testid') === name) svg.replaceWith(svgIcon(name));
+      if (svg.getAttribute('data-testid') === name) drawIcon(svg, name);
     });
   }
 
 
   class TpButton extends HTMLElement {
     static get observedAttributes() { return ['label', 'icon', 'variant', 'disabled', 'aria-label', 'name', 'type']; }
-    constructor() { super(); this._button = null; this._text = ''; this._observer = null; }
+    constructor() { super(); this._button = null; this._text = ''; this._observer = null; blockDisabledClicks(this); }
     attributeChangedCallback() { if (this._button) this._sync(); }
     connectedCallback() {
       if (!this._button) {
@@ -126,7 +141,7 @@
 
   class TpIconButton extends HTMLElement {
     static get observedAttributes() { return ['icon', 'label', 'aria-label', 'disabled', 'variant', 'name']; }
-    constructor() { super(); this._button = null; }
+    constructor() { super(); this._button = null; blockDisabledClicks(this); }
     attributeChangedCallback() { if (this._button) this._sync(); }
     connectedCallback() {
       if (this._button) return;
@@ -154,12 +169,12 @@
 
   class TpCheckbox extends HTMLElement {
     static formAssociated = true;
-    formResetCallback() { this._input.checked = this.hasAttribute('checked'); this._syncClass(); }
+    formResetCallback() { this.checked = this.hasAttribute('checked'); }
     static get observedAttributes() { return ['label', 'checked', 'disabled', 'aria-label', 'name']; }
-    constructor() { super(); this._input = null; this._labelEl = null; this._textEl = null; }
-    get checked() { return this._input ? this._input.checked : this.hasAttribute('checked'); }
+    constructor() { super(); this._input = null; this._labelEl = null; this._textEl = null; this._checked = null; }
+    get checked() { return this._input ? this._input.checked : this._checked === null ? this.hasAttribute('checked') : this._checked; }
     set checked(v) {
-      syncBool(this, 'checked', Boolean(v));
+      this._checked = Boolean(v);
       if (this._input) { this._input.checked = Boolean(v); this._syncClass(); }
     }
     attributeChangedCallback(name, oldValue, newValue) {
@@ -174,7 +189,7 @@
       var label = el('label', 'tp__checkbox');
       var input = el('input', 'tp__checkbox__input');
       input.type = 'checkbox';
-      input.checked = this.hasAttribute('checked');
+      input.checked = this.checked;
       input.disabled = this.hasAttribute('disabled');
       copyAttr(this, input, 'name');
       copyAttr(this, input, 'aria-label');
@@ -270,7 +285,7 @@
       var input = this._input;
       var type = this.getAttribute('type') || 'text';
       if (input.type !== type) input.type = type;
-      input.value = this._value;
+      if (input.value !== this._value) input.value = this._value;
       input.placeholder = this.getAttribute('placeholder') || '';
       ['name', 'min', 'max', 'step', 'maxlength', 'readonly'].forEach((name) => copyAttr(this, input, name));
       if (this._iconEl) { this._iconEl.remove(); this._iconEl = null; }
@@ -294,7 +309,7 @@
 
   class TpSelect extends HTMLElement {
     static formAssociated = true;
-    static get observedAttributes() { return ['label', 'value', 'error', 'required', 'disabled', 'icon', 'searchable', 'aria-label']; }
+    static get observedAttributes() { return ['label', 'value', 'error', 'required', 'disabled', 'icon', 'searchable', 'aria-label', 'name']; }
     constructor() {
       super();
       this._root = null; this._wrapper = null; this._combo = null; this._selectedEl = null;
@@ -395,8 +410,10 @@
       this._labelEl.hidden = true;
       this._wrapper = el('div', 'tp__select-wrapper');
       this._selectedEl = el('div', 'tp__select__selected');
+      this._selectedEl.id = this._selectId + '-selected';
       this._combo = el('button', 'tp__icon-button');
       this._combo.type = 'button';
+      this._combo.id = this._selectId + '-button';
       this._combo.setAttribute('role', 'combobox');
       this._combo.setAttribute('aria-haspopup', 'listbox');
       this._combo.setAttribute('aria-expanded', 'false');
@@ -413,16 +430,19 @@
         this._combo.click();
       });
       this._popup = el('div', 'tp__popup-menu tp__popup-menu--select tp__popup-menu--match-anchor hidden');
-      this._popup.id = this._listboxId;
-      this._popup.setAttribute('role', 'listbox');
+      // The top layer: no parent clips or moves the list there, not even a dialog.
+      this._popup.setAttribute('popover', 'manual');
       var header = el('div', 'tp__popup-menu__header');
       this._search = el('input');
       this._search.type = 'search';
-      this._search.addEventListener('input', () => this._renderList(this._search.value));
+      this._search.addEventListener('input', (event) => { event.stopPropagation(); this._renderList(this._search.value); });
+      this._search.addEventListener('change', (event) => event.stopPropagation());
       header.appendChild(this._search);
       header.hidden = true;
       this._searchHead = header;
       this._list = el('ul', '');
+      this._list.id = this._listboxId;
+      this._list.setAttribute('role', 'listbox');
       this._popup.appendChild(header);
       this._popup.appendChild(this._list);
       this._popup.addEventListener('keydown', (event) => this._popupKeys(event));
@@ -440,6 +460,9 @@
       existing.forEach((node) => this.appendChild(node));
       this.appendChild(this._root);
       this._built = true;
+      // The browser puts the focus on the element when its value is missing.
+      if (!this.hasAttribute('tabindex')) this.setAttribute('tabindex', '-1');
+      this.addEventListener('focus', () => this._combo.focus());
       if (this._value === null) this._value = this._initValue(this._optionsNow());
       this._sync();
       this._syncVal();
@@ -449,14 +472,18 @@
       this._combo.disabled = this.hasAttribute('disabled');
       clear(this._combo);
       this._combo.appendChild(svgIcon(this.getAttribute('icon') || 'Popup'));
+      // The name is the label and the shown value; without a label the button names itself.
+      this._combo.setAttribute('aria-labelledby', (label ? this._labelEl.id : this._combo.id) + ' ' + this._selectedEl.id);
       if (label) {
-        this._combo.setAttribute('aria-labelledby', this._labelEl.id);
         this._combo.removeAttribute('aria-label');
+        this._list.setAttribute('aria-label', label);
       } else {
-        this._combo.removeAttribute('aria-labelledby');
         var ariaLabel = this.getAttribute('aria-label') || this.getAttribute('name') || '';
-        if (ariaLabel) this._combo.setAttribute('aria-label', ariaLabel); else this._combo.removeAttribute('aria-label');
+        [this._combo, this._list].forEach((node) => {
+          if (ariaLabel) node.setAttribute('aria-label', ariaLabel); else node.removeAttribute('aria-label');
+        });
       }
+      this._syncValidity();
       var searchable = this.hasAttribute('searchable');
       this._searchHead.hidden = !searchable;
       if (searchable) this._search.setAttribute('aria-label', 'Search');
@@ -467,7 +494,16 @@
       for (var i = 0; i < options.length; i += 1) if (options[i].value === this.value) { found = options[i]; break; }
       clear(this._selectedEl);
       this._selectedEl.appendChild(el('span', '', found ? found.label : ''));
-      if (this._internals) this._internals.setFormValue(this._value ? this._value : null);
+      if (this._internals) this._internals.setFormValue(this._value);
+      this._syncValidity();
+    }
+    _syncValidity() {
+      if (!this._internals) return;
+      var probe = document.createElement('select');
+      probe.required = this.hasAttribute('required') && !this._value;
+      // The browser has the message in the language of the user.
+      if (probe.required) this._internals.setValidity({ valueMissing: true }, probe.validationMessage || 'required', this._combo);
+      else this._internals.setValidity({});
     }
     _renderList(filterText) {
       clear(this._list);
@@ -486,6 +522,7 @@
           if (option.disabled) { button.disabled = true; button.setAttribute('aria-disabled', 'true'); }
           button.addEventListener('click', () => { if (!option.disabled) this._pick(option.value); });
           var item = el('li', '');
+          item.setAttribute('role', 'none');
           item.appendChild(button);
           this._list.appendChild(item);
         });
@@ -507,6 +544,7 @@
       if (this.hasAttribute('disabled') || this._open) return;
       this._renderList(this._search.value);
       this._popup.classList.remove('hidden');
+      if (this._popup.showPopover) this._popup.showPopover();
       this._open = true;
       this._combo.setAttribute('aria-expanded', 'true');
       this._place();
@@ -523,7 +561,9 @@
     _close(refocus) {
       if (!this._open) return;
       this._open = false;
+      if (this._popup.hidePopover && this._popup.isConnected) this._popup.hidePopover();
       this._popup.classList.add('hidden');
+      this._search.value = '';
       this._combo.setAttribute('aria-expanded', 'false');
       document.removeEventListener('click', this._docClick, true);
       window.removeEventListener('resize', this._winResize);
@@ -552,6 +592,7 @@
     }
     _comboKeydown(event) {
       if (this.hasAttribute('disabled')) return;
+      if (this._closeKey(event)) return;
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       event.preventDefault();
       var down = event.key === 'ArrowDown';
@@ -564,9 +605,16 @@
       else at = down ? Math.min(at + 1, buttons.length - 1) : Math.max(at - 1, 0);
       buttons[at].focus();
     }
+    // Escape closes only the list, not a dialog around it.
+    _closeKey(event) {
+      if (!this._open || (event.key !== 'Escape' && event.key !== 'Tab')) return false;
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); }
+      // Tab goes on from the field.
+      this._close(true);
+      return true;
+    }
     _popupKeys(event) {
-      if (event.key === 'Escape') { event.preventDefault(); this._close(true); return; }
-      if (event.key === 'Tab') { this._close(false); return; }
+      if (this._closeKey(event)) return;
       var buttons = this._buttons();
       if (!buttons.length) return;
       var current = buttons.indexOf(document.activeElement);
@@ -617,7 +665,7 @@
 
   class TpTabs extends HTMLElement {
     static get observedAttributes() { return ['selected', 'side']; }
-    constructor() { super(); this._header = null; this._body = null; this._tabs = []; this._selected = null; this._observer = null; this._busy = false; this._touched = false; }
+    constructor() { super(); this._header = null; this._body = null; this._tabs = []; this._selected = null; this._observer = null; this._busy = false; this._wanted = null; }
     get selected() { return this._selected === null ? '' : this._selected; }
     set selected(v) { this._activate(v == null ? '' : String(v), false, false); }
     attributeChangedCallback(name, oldValue, newValue) {
@@ -636,10 +684,9 @@
         clear(this);
         this.appendChild(this._header);
         this.appendChild(this._body);
+        if (this._wanted === null) this._wanted = this.getAttribute('selected');
         existing.forEach((node) => { if (this._isPanel(node)) this._register(node); else this.appendChild(node); });
         this._syncSide();
-        var wanted = this.getAttribute('selected');
-        this._selected = wanted && this._find(wanted) ? wanted : this._tabs.length ? this._tabs[0].id : null;
         this._syncTabs();
       }
       this._observer = new MutationObserver((mutations) => {
@@ -677,13 +724,15 @@
       this._body.appendChild(panel);
       this._tabs.push({ id: id, button: button, panel: panel });
       this._busy = false;
-      if (this._selected === null || (!this._touched && id === this.getAttribute('selected'))) this._selected = id;
+      if (this._selected === null || id === this._wanted) this._selected = id;
+      if (id === this._wanted) this._wanted = null;
     }
     _activate(id, focus, dispatch) {
       var tab = this._find(id);
+      // The panel can come later.
+      this._wanted = tab ? null : id;
       if (!tab) return;
       var changed = id !== this._selected;
-      this._touched = true;
       this._selected = id;
       this._syncTabs();
       if (focus) tab.button.focus();
@@ -733,7 +782,8 @@
     showModal() {
       if (!this._dialog) { this.setAttribute('open', ''); return; }
       if (this._dialog.open) return;
-      this._returnFocus = document.activeElement;
+      this._scriptClose = false;
+      if (!this._dialog.contains(document.activeElement)) this._returnFocus = document.activeElement;
       try { this._dialog.showModal(); } catch (ignored) { return; }
       this.setAttribute('open', '');
     }
@@ -741,12 +791,15 @@
       if (!this._dialog || !this._dialog.open) { this.removeAttribute('open'); return; }
       this._scriptClose = true;
       this._dialog.close();
+      this.removeAttribute('open');
     }
     connectedCallback() {
       if (!this._dialog) {
         this._dialog = document.createElement('dialog');
         this._dialog.className = 'tp__custom-dialog tp__dialog';
         this._dialog.addEventListener('close', () => {
+          // The event comes late: the dialog can be open again.
+          if (this._dialog.open) return;
           this.removeAttribute('open');
           if (!this._scriptClose) this.dispatchEvent(new Event('close', { bubbles: true }));
           this._scriptClose = false;
@@ -777,6 +830,12 @@
     }
   }
   props(TpDialog, { label: strProp('label') });
+
+  focusTarget(TpButton, '_button');
+  focusTarget(TpIconButton, '_button');
+  focusTarget(TpCheckbox, '_input');
+  focusTarget(TpInput, '_input');
+  focusTarget(TpSelect, '_combo');
 
   function define(name, ctor) { if (!customElements.get(name)) customElements.define(name, ctor); }
   define('tp-button', TpButton);

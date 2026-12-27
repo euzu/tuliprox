@@ -146,7 +146,8 @@ The server also delivers a style sheet and a script for frame pages, next to the
 
 - `_sdk/ui.css`: the component styles of the web UI, compiled for a frame page. It uses only the theme tokens above
   and variables it defines itself. The font `_sdk/montserrat-regular.woff` comes with it; a frame without the file
-  falls back to a system font.
+  falls back to a system font. The field rules apply only to the fields of the kit, and headings and lists of the
+  page keep their own look.
 - `_sdk/ui.js`: custom elements in the light DOM that render the class names of the web UI components, so the styles
   apply. A page sets all text as text. Markup in a label or an option stays text.
 
@@ -210,6 +211,10 @@ Rules that hold for every element:
 
 - `value`, `checked` and `disabled` are properties. A change by the user sends the events in the table; a change by
   script sends none. `tp-input`, `tp-checkbox` and `tp-select` take part in a form and in its reset.
+  A form with a `required` select without a value is not valid.
+- A disabled button sends no `click`, also not from a script. `focus()` on a button, field, checkbox or select moves
+  the focus to the control inside.
+- Escape in an open select closes only its list, not a dialog around it.
 - Buttons take Enter and Space. In a select, Up, Down, Home, End, Enter, Escape and Tab move in the list and close
   it. In tabs, Left and Right move (reversed in a right-to-left document), as do Up and Down, Home and End.
 - Attribute changes after the page loaded update the control, and elements work when a page creates them with

@@ -156,6 +156,111 @@ async function runHeadPage(page, url) {
   check(state.table && state.dialog, 'head: table and dialog take their content');
 }
 
+// Cases that are easy to break: focus, disabled hosts, late children, a list inside a dialog.
+async function runDetails(page) {
+  const click = async (selector) => {
+    const at = await page.run(`(() => { const node = document.querySelector('${selector}');
+      node.scrollIntoView({ block: 'center' }); const r = node.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await page.mouseClick(at.x, at.y);
+  };
+  const expanded = (id) => page.run(`document.querySelector('#${id} [role="combobox"]').getAttribute('aria-expanded')`);
+
+  await click('#kit-select .tp__select-wrapper');
+  check((await expanded('kit-select')) === 'true', 'a click opens the list');
+  await page.key('Escape');
+  check((await expanded('kit-select')) === 'false', 'Escape closes a list that was opened by a click');
+
+  // The dialog slides in; a click during the move would miss.
+  await page.run(`(async () => { document.querySelector('#kit-dialog').showModal();
+    await Promise.all(document.querySelector('#kit-dialog dialog').getAnimations().map((move) => move.finished)); })()`);
+  await click('#kit-dialog-select .tp__select-wrapper');
+  const inDialog = await page.run(`(() => {
+    const field = document.querySelector('#kit-dialog-select .tp__select-wrapper').getBoundingClientRect();
+    const list = document.querySelector('#kit-dialog-select .tp__popup-menu').getBoundingClientRect();
+    const last = document.querySelector('#kit-dialog-select li:last-child button');
+    const r = last.getBoundingClientRect();
+    return { left: Math.abs(field.left - list.left), gap: Math.abs(list.top - field.bottom),
+      reachable: last.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) };
+  })()`);
+  check(inDialog.left <= 2 && inDialog.gap <= 4 && inDialog.reachable, `the list in a dialog: ${JSON.stringify(inDialog)}`);
+  await page.key('Escape');
+  check((await expanded('kit-dialog-select')) === 'false' && await page.run(`document.querySelector('#kit-dialog').open`),
+    'Escape closes the list and not the dialog');
+  await page.run(`(() => { const dialog = document.querySelector('#kit-dialog'); dialog.close(); dialog.showModal(); })()`);
+  await sleep(100);
+  check(await page.run(`document.querySelector('#kit-dialog').open && document.querySelector('#kit-dialog').hasAttribute('open')`),
+    'a dialog that is closed and opened again stays open');
+  await page.run(`document.querySelector('#kit-dialog').close()`);
+
+  await page.run(`(() => { window.__searchEvents = [];
+    for (const type of ['input', 'change']) document.querySelector('#kit-select-search')
+      .addEventListener(type, () => window.__searchEvents.push(type)); })()`);
+  await click('#kit-select-search .tp__select-wrapper');
+  await page.type('gam');
+  await page.key('ArrowDown');
+  await page.key('Enter');
+  const search = await page.run(`({ events: window.__searchEvents.join(), value: document.querySelector('#kit-select-search').value })`);
+  check(search.events === 'input,change' && search.value === 'gamma', `the search sends no events: ${JSON.stringify(search)}`);
+
+  await page.run(`window.__disabledClicks = 0;
+    for (const id of ['kit-button-disabled', 'kit-icon-button-edit']) document.getElementById(id)
+      .addEventListener('click', () => { window.__disabledClicks += 1; });`);
+  await click('#kit-button-disabled');
+  await page.run(`document.querySelector('#kit-button-disabled').click(); document.querySelector('#kit-icon-button-edit').click()`);
+  check((await page.run(`window.__disabledClicks`)) === 0, 'a disabled button sends no click');
+
+  const made = await page.run(`(async () => {
+    const form = document.createElement('form');
+    const tabs = document.createElement('tp-tabs');
+    tabs.selected = 'b';
+    const box = document.createElement('tp-checkbox');
+    box.setAttribute('checked', '');
+    form.append(box);
+    form.reset();
+    const input = document.createElement('tp-input');
+    input.setAttribute('icon', 'Late');
+    const select = document.createElement('tp-select');
+    select.setAttribute('name', 'pick');
+    select.setAttribute('required', '');
+    select.options = [{ value: '', label: 'None' }, 'one'];
+    form.append(tabs, input, select);
+    document.body.append(form);
+    for (const id of ['a', 'b']) {
+      const panel = document.createElement('section');
+      panel.dataset.tab = id; panel.dataset.label = id;
+      tabs.append(panel);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    box.checked = false;
+    form.reset();
+    window.tuliproxUi.registerIcon('Late', { path: 'M0 0h24v24H0z' });
+    input.setAttribute('label', 'x');
+    input.focus();
+    const result = { tab: tabs.selected, box: box.checked, icons: input.querySelectorAll('svg').length,
+      path: !!input.querySelector('svg path'), focus: document.activeElement === input.querySelector('input'),
+      empty: [...new FormData(form)].join('|'), missing: form.checkValidity() };
+    select.value = 'one';
+    result.valid = form.checkValidity();
+    form.remove();
+    return result;
+  })()`);
+  check(JSON.stringify(made) === JSON.stringify({ tab: 'b', box: true, icons: 1, path: true, focus: true,
+    empty: 'pick,', missing: false, valid: true }), `elements made by a script: ${JSON.stringify(made)}`);
+
+  const plain = await page.run(`(() => {
+    const host = document.createElement('div');
+    host.innerHTML = '<input type="checkbox"><input type="text"><ul><li>x</li></ul>';
+    document.body.append(host);
+    const [box, text] = host.querySelectorAll('input');
+    const result = { box: box.getBoundingClientRect().width < 30, border: getComputedStyle(text).borderStyle !== 'none',
+      list: getComputedStyle(host.querySelector('ul')).listStyleType };
+    host.remove();
+    return result;
+  })()`);
+  check(plain.box && plain.border && plain.list === 'disc', `plain elements keep their look: ${JSON.stringify(plain)}`);
+}
+
 async function run(page, themes) {
   await until('the kit elements are upgraded', () =>
     page.run(`!!document.querySelector('#kit-input input') && !!document.querySelector('#kit-button button')`));
@@ -327,6 +432,8 @@ async function run(page, themes) {
   check(await page.run(`document.activeElement.closest('tp-button')?.id === 'kit-dialog-open' || document.activeElement.id === 'kit-dialog-open'`),
     'the focus returns to the opening button');
   check((await page.run(`window.__kitEvents.dialogClose`)) >= 1, 'a user close sends a close event');
+
+  await runDetails(page);
 
   // Markup in labels and options stays text.
   const xss = await page.run(`({
