@@ -1,5 +1,5 @@
 use super::model::{HomeAction, HomeCardEntry};
-use crate::app::components::AppIcon;
+use crate::app::components::{web_player::lazy_picture::LazyPicture, AppIcon};
 use std::rc::Rc;
 use yew::prelude::*;
 
@@ -23,15 +23,6 @@ impl PartialEq for HomeCardProps {
 /// One home card. It only redraws when its own entry or callbacks change.
 #[component]
 pub fn HomeCard(props: &HomeCardProps) -> Html {
-    let broken = use_state(|| false);
-    {
-        let broken = broken.clone();
-        use_effect_with(props.entry.data.image_url.clone(), move |_| {
-            broken.set(false);
-            || ()
-        });
-    }
-
     let data = &props.entry.data;
     let label =
         data.subtitle.as_ref().map_or_else(|| data.title.clone(), |subtitle| format!("{}, {subtitle}", data.title));
@@ -45,11 +36,6 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
         let index = props.index;
         Callback::from(move |event: KeyboardEvent| on_keydown.emit((index, event)))
     };
-    let onerror = {
-        let broken = broken.clone();
-        Callback::from(move |_: Event| broken.set(true))
-    };
-
     let image_class = if data.landscape {
         if data.channel {
             "tp__web-player-home__image tp__web-player-home__image--landscape tp__web-player-home__image--channel"
@@ -59,10 +45,13 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
     } else {
         "tp__web-player-home__image"
     };
-    let fallback = if data.channel {
+    let fallback_icon = if data.channel {
         html! { <AppIcon name="Live" /> }
     } else {
         html! { <AppIcon name="Movie" /> }
+    };
+    let fallback = html! {
+        <div class="tp__web-player-home__fallback" aria-hidden="true">{ fallback_icon }</div>
     };
 
     let card_class = if data.landscape {
@@ -80,10 +69,10 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
             {onkeydown}
         >
             <div class={image_class}>
-                if let Some(url) = data.image_url.as_deref().filter(|_| !*broken) {
-                    <img src={url.to_string()} alt="" loading="lazy" decoding="async" {onerror} />
+                if let Some(url) = data.image_url.as_deref().filter(|url| !url.is_empty()) {
+                    <LazyPicture url={url.to_string()} fallback={fallback.clone()} />
                 } else {
-                    <div class="tp__web-player-home__fallback" aria-hidden="true">{ fallback }</div>
+                    { fallback }
                 }
                 if let Some(percent) = data.progress_percent {
                     <div class="tp__web-player-home__progress" aria-hidden="true">

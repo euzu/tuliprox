@@ -912,6 +912,115 @@ paths:
               schema:
                 $ref: '#/components/schemas/UserLiveErrorDto'
 
+  /api/v1/me/shelf/teams:
+    get:
+      tags:
+        - Player API
+      operationId: getMeShelfTeams
+      summary: List favourite teams for web player
+      description: |
+        Lists all favourite teams of the caller, newest first, without paging.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Favourite teams.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 100
+                items:
+                  $ref: '#/components/schemas/PlayerTeamDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
+  /api/v1/me/shelf/teams/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Team key as the Matchday player answer carries it.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9:._-]+$'
+          example: espn:football:12
+    put:
+      tags:
+        - Player API
+      operationId: putMeShelfTeam
+      summary: Add or update one favourite team
+      description: |
+        Adds a team to the caller's favourite teams, or updates name and league of a stored one.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlayerTeamRequest'
+      responses:
+        '204':
+          description: Team stored or already present.
+        '400':
+          description: Invalid id, name or league.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '409':
+          description: Limit of 100 favourite teams reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+    delete:
+      tags:
+        - Player API
+      operationId: deleteMeShelfTeam
+      summary: Remove one favourite team
+      description: |
+        Removes a favourite team if stored, even when absent.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Team removed or absent.
+        '400':
+          description: Invalid id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
   /api/v1/me/shelf/continue:
     get:
       tags:
@@ -5427,6 +5536,36 @@ components:
         next_offset:
           type: [integer, "null"]
           example: null
+
+    PlayerTeamDto:
+      type: object
+      required:
+        - id
+        - name
+        - league
+      properties:
+        id:
+          type: string
+          example: espn:football:12
+        name:
+          type: string
+        league:
+          type: string
+
+    PlayerTeamRequest:
+      type: object
+      required:
+        - name
+        - league
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        league:
+          type: string
+          minLength: 1
+          maxLength: 64
 
     ContinueWatchingItemDto:
       type: object

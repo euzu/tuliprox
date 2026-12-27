@@ -15,6 +15,26 @@ pub(super) struct WebPlayerSourcesProps {
     pub(super) on_source: Callback<u32>,
 }
 
+/// The source items of a menu, with the check mark on the playing source.
+pub(super) fn source_items(sources: &[UserFailoverMemberDto], onclick: &Callback<(String, MouseEvent)>) -> Html {
+    html! {
+        <>
+            { for sources.iter().map(|source| html! {
+                <MenuItem
+                    name={source.member_vid.to_string()}
+                    label={source.title.clone()}
+                    icon={if source.current { "CheckMark" } else { "" }}
+                    class={classes!("tp__web-player-tracks__item", source.current.then_some("active")).to_string()}
+                    onclick={onclick.clone()}
+                />
+            }) }
+        </>
+    }
+}
+
+/// Whether the source button is there: only when there is a choice.
+pub(super) const fn show_source_menu(sources: &[UserFailoverMemberDto]) -> bool { sources.len() >= 2 }
+
 /// One button with the sources of the channel, only when there is a choice.
 #[component]
 pub(super) fn WebPlayerSources(props: &WebPlayerSourcesProps) -> Html {
@@ -45,7 +65,7 @@ pub(super) fn WebPlayerSources(props: &WebPlayerSourcesProps) -> Html {
             on_close.emit(());
         })
     };
-    if props.sources.len() < 2 {
+    if !show_source_menu(&props.sources) {
         return Html::default();
     }
     html! {
@@ -62,15 +82,7 @@ pub(super) fn WebPlayerSources(props: &WebPlayerSourcesProps) -> Html {
                 />
             </span>
             <PopupMenu is_open={*open} anchor_ref={anchor.cast::<Element>()} {on_close}>
-                { for props.sources.iter().map(|source| html! {
-                    <MenuItem
-                        name={source.member_vid.to_string()}
-                        label={source.title.clone()}
-                        icon={if source.current { "CheckMark" } else { "" }}
-                        class={classes!("tp__web-player-tracks__item", source.current.then_some("active")).to_string()}
-                        onclick={on_picked.clone()}
-                    />
-                }) }
+                { source_items(&props.sources, &on_picked) }
             </PopupMenu>
         </>
     }

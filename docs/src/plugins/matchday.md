@@ -587,6 +587,9 @@ The plugin answers with one object per event:
   "timezone": "UTC",
   "from": "2026-11-29",
   "to": "2026-11-30",
+  "leagues": [
+    {"code": "nfl", "name": "National Football League", "short_name": "NFL", "logo": "https://…"}
+  ],
   "events": [
     {
       "id": "401547417",
@@ -598,8 +601,8 @@ The plugin answers with one object per event:
       "status": "live",
       "period": 2,
       "clock": "03:12",
-      "home": {"name": "Kansas City Chiefs", "abbreviation": "KC", "logo": "https://…", "score": 14},
-      "away": {"name": "Detroit Lions", "abbreviation": "DET", "score": 7},
+      "home": {"id": "espn:football:12", "name": "Kansas City Chiefs", "abbreviation": "KC", "logo": "https://…", "score": 14},
+      "away": {"id": "espn:football:8", "name": "Detroit Lions", "abbreviation": "DET", "score": 7},
       "updated": 1795953000,
       "channels": [
         {"kind": "event", "managed_channel_ref": {"destination": "target", "name": "Main TV", "id": "matchday-event-401547417"}},
@@ -615,8 +618,14 @@ The plugin answers with one object per event:
   the sport's usual length, the same figure `get-events` reports as `stop_unix`.
 - `status` is one of `scheduled`, `live`, `final`, `postponed` and `cancelled`; `live` is the value `live_only` keeps.
   `period` is the numeric period and `clock` the provider's clock text.
-- `home` and `away` carry `name`, `abbreviation`, `logo` and `score`, each omitted when the provider has none. They are
+- `leagues` lists every league the call reads, in read order, also when a league has no event in the range. Each entry
+  carries `code` and `name`, plus the optional `short_name` and `logo` of the built-in table. A code the table does not
+  know uses the code as its name and has neither short name nor logo.
+- `home` and `away` carry `id`, `name`, `abbreviation`, `logo` and `score`, each omitted when the provider has none. They are
   absent for a single-entry event (a race weekend, a tournament day), where the two sides are the event itself.
+- `id` of a side is the stable team key `<provider>:<sport>:<provider team id>` (the team's sport, else the event's). It holds
+  no league, so the same club keys alike in its league and in a cup. It is omitted when the provider or the team id is
+  unknown, or the key would hold a character outside `A-Za-z0-9:._-` or be longer than 128 characters.
 - Racing events add `circuit` and `sessions` (the weekend's session names); tennis events add `tournament` and `round`;
   combat-sport cards add `weight_class`. All of them are the stored model fields, never re-derived.
 - `updated` is the host clock the event's day was cached at. Its age is the refresh interval of the `refresh-schedules`

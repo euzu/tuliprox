@@ -111,13 +111,24 @@ mod tests {
 
     #[test]
     fn parse_write_response_distinguishes_too_many_favourites() {
-        assert_eq!(parse_write_response(&RawResponse { status: 204, body: String::new() }), Ok(()));
         assert_eq!(
-            parse_write_response(&RawResponse { status: 409, body: r#"{"error":"too_many_favourites"}"#.to_string() }),
+            parse_write_response(&RawResponse { status: 204, body: String::new(), retry_after_secs: None }),
+            Ok(())
+        );
+        assert_eq!(
+            parse_write_response(&RawResponse {
+                status: 409,
+                body: r#"{"error":"too_many_favourites"}"#.to_string(),
+                retry_after_secs: None
+            }),
             Err(FavouriteWriteError::TooManyFavourites)
         );
         assert_eq!(
-            parse_write_response(&RawResponse { status: 404, body: r#"{"error":"not_found"}"#.to_string() }),
+            parse_write_response(&RawResponse {
+                status: 404,
+                body: r#"{"error":"not_found"}"#.to_string(),
+                retry_after_secs: None
+            }),
             Err(FavouriteWriteError::Failed)
         );
     }

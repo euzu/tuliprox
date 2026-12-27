@@ -1858,8 +1858,16 @@ The player has these pages:
 * **Home**: titles to continue, favourites and the newest movies and series. A source without dates shows its first
   titles instead. *Continue watching* needs `player_features.watch_progress: true`. *On TV now* shows the first
   twenty channels of the first group with the programme running at the moment and moves on every minute.
+  *Live sports* behind it shows the live Matchday events that have a channel in the user's playlist, favourite teams
+  first, when the capabilities list the Matchday `get-player-events` method for the user.
   *Recordings* shows the twenty newest finished recordings. The search covers channels, movies
   and series.
+* **Sports**: the Matchday events of one day, only when the capabilities list `get-player-events` for the user (see
+  above). League chips filter the loaded day; the day chips run from yesterday to five days ahead of the plugin's day,
+  not of the browser clock. Events stand under *Live*, *Later* and *Finished*, favourite teams first in each group.
+  A card starts its one channel at once, opens a choice with several, and does nothing without one. The star of a team
+  saves it as a favourite team (at most 100). While today is shown and nothing plays, the page reads again every
+  minute; the player route answers `429` after 30 calls in a minute, and this refresh then waits out the `Retry-After`.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
   Search and guide buttons fold away, on a phone they start folded; the browser remembers both choices.
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from
@@ -1867,9 +1875,14 @@ The player has these pages:
   takes a moment and lands on the full minute. The start does so too, so a programme that begins between two minutes shows
   the seconds before it. The channel needs a target with an Xtream output. A bar over the lower edge of
   the picture shows when the mouse moves and hides after three seconds. It has pause, stop, sound, the previous and next channel,
-  the programme guide and full screen, and the choice of the source for a failover group. A channel has no length, so
-  there is no position and no time. In full screen the bar also opens the channel list over the picture, which chooses
-  the group too, and a swipe up or down on a phone changes the channel.
+  the programme guide and full screen, and the choice of the source for a failover group. Beside the mute button is a
+  slider for the volume, also on touch screens. A browser that does not let the page set the volume, such as Safari on
+  an iPhone, shows no slider; the mute button stays. When the picture is too narrow for all buttons, the bar keeps
+  pause, stop, mute, the slider, the previous and next channel and full screen. The programme guide, the source, the
+  sound track, the subtitles, picture in picture and the keyboard shortcuts then stand in the menu behind the **More**
+  button; the menu shows only what the channel offers, and the programme guide entry carries a check mark while the
+  guide is open. A channel has no length, so there is no position and no time. In full screen the bar also opens the
+  channel list over the picture, which chooses the group too, and a swipe up or down on a phone changes the channel.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title. Files the browser cannot
   open, such as MKV, and files with sound it cannot play are put into HLS by ffmpeg while they play. The picture is not
   converted, so it has to be H.264, or HEVC where the browser plays it. When the length is known, the bar below the picture jumps to any point.

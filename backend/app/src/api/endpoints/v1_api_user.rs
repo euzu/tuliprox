@@ -366,6 +366,15 @@ async fn delete_config_api_proxy_user(
         }
     };
     let _favourites_guard = app_state.app_config.file_locks.write_lock(&favourites_path).await;
+    let teams_path =
+        match tuliprox_repository::player_teams_repository::teams_path(Path::new(&paths.config_path), &username) {
+            Ok(path) => path,
+            Err(err) => {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                    .into_response()
+            }
+        };
+    let _teams_guard = app_state.app_config.file_locks.write_lock(&teams_path).await;
     if let Some(old_api_proxy) = app_state.app_config.api_proxy.load().clone() {
         let mut api_proxy = (*old_api_proxy).clone();
         let mut modified = false;
@@ -447,6 +456,10 @@ async fn delete_config_api_proxy_user(
             if let Err(err) =
                 tuliprox_repository::player_favourites_repository::remove_favourites_unlocked(&favourites_path).await
             {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
+            if let Err(err) = tuliprox_repository::player_teams_repository::remove_teams_unlocked(&teams_path).await {
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
@@ -901,6 +914,7 @@ mod tests {
         let settings_path = tuliprox_repository::user_settings_repository::settings_path(dir.path(), &settings_owner)?;
         let progress_path = tuliprox_repository::watch_progress_repository::watch_progress_path(dir.path(), "bob")?;
         let favourites_path = tuliprox_repository::player_favourites_repository::favourites_path(dir.path(), "bob")?;
+        let teams_path = tuliprox_repository::player_teams_repository::teams_path(dir.path(), "bob")?;
 
         if let Some(parent) = settings_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -908,15 +922,23 @@ mod tests {
         if let Some(parent) = favourites_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if let Some(parent) = teams_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(&settings_path, b"preferences: {}\n")?;
         std::fs::write(&progress_path, b"[]")?;
         std::fs::write(&favourites_path, br#"[{"kind":"live","virtual_id":42,"added_at":1000}]"#)?;
+        std::fs::write(
+            &teams_path,
+            br#"[{"id":"espn:football:12","name":"Kansas City Chiefs","league":"nfl","added_at":1000}]"#,
+        )?;
 
         let rule_repo = create_bob_recording_rule(dir.path()).await?;
 
         assert!(settings_path.exists());
         assert!(progress_path.exists());
         assert!(favourites_path.exists());
+        assert!(teams_path.exists());
         assert_eq!(rule_repo.list().await?.len(), 1);
 
         let subsonic_path = seed_bob_subsonic_state_and_change_password(&app_state, dir.path(), &writer).await?;
@@ -938,6 +960,7 @@ mod tests {
         assert!(!settings_path.exists(), "settings file should be removed on user deletion");
         assert!(!progress_path.exists(), "progress file should be removed on user deletion");
         assert!(!favourites_path.exists(), "favourites file should be removed on user deletion");
+        assert!(!teams_path.exists(), "favourite teams file should be removed on user deletion");
         assert!(rule_repo.list().await?.is_empty(), "recording rules should be removed on user deletion");
         assert!(!subsonic_path.exists(), "subsonic state file should be removed on user deletion");
         assert!(
@@ -978,6 +1001,10 @@ mod tests {
         )
         .await?;
         assert_eq!(favs, Vec::new(), "recreated user inherits no favourites");
+        let teams =
+            tuliprox_repository::player_teams_repository::list_teams(&teams_path, &app_state.app_config.file_locks)
+                .await?;
+        assert_eq!(teams, Vec::new(), "recreated user inherits no favourite teams");
 
         Ok(())
     }
@@ -1867,15 +1894,17 @@ mod tests {
     async fn seed_bob_move_state(
         dir: &std::path::Path,
         locks: &tuliprox_core::utils::FileLockManager,
-    ) -> Result<(std::path::PathBuf, std::path::PathBuf), Box<dyn std::error::Error>> {
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), Box<dyn std::error::Error>> {
         use shared::model::{WatchProgressKind, WatchProgressUpdateDto};
         use tuliprox_repository::{
             player_favourites_repository::{add_favourite, favourites_path},
+            player_teams_repository::{add_team, teams_path},
             watch_progress_repository::{update_progress, watch_progress_path},
         };
 
         let fav_path = favourites_path(dir, "bob")?;
         let prog_path = watch_progress_path(dir, "bob")?;
+        let teams_path = teams_path(dir, "bob")?;
         let progress = |position_secs, duration_secs, series_id| WatchProgressUpdateDto {
             position_secs,
             duration_secs: Some(duration_secs),
@@ -1885,6 +1914,16 @@ mod tests {
         };
         add_favourite(&fav_path, locks, shared::model::PlayerFavouriteKind::Movie, 101, 1000, || true).await?;
         add_favourite(&fav_path, locks, shared::model::PlayerFavouriteKind::Series, 202, 1001, || true).await?;
+        add_team(
+            &teams_path,
+            locks,
+            "espn:football:12".to_string(),
+            "Kansas City Chiefs".to_string(),
+            "nfl".to_string(),
+            1004,
+            || true,
+        )
+        .await?;
         update_progress(&prog_path, locks, WatchProgressKind::Movie, 101, progress(120, 3600, None), 1000, || true)
             .await?;
         update_progress(
@@ -1899,7 +1938,7 @@ mod tests {
         .await?;
         update_progress(&prog_path, locks, WatchProgressKind::Recording, 777, progress(45, 600, None), 1002, || true)
             .await?;
-        Ok((fav_path, prog_path))
+        Ok((fav_path, prog_path, teams_path))
     }
 
     async fn put_user_target(
@@ -1927,13 +1966,14 @@ mod tests {
         use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
         use tuliprox_repository::{
             player_favourites_repository::list_favourites,
+            player_teams_repository::list_teams,
             watch_progress_repository::{delete_progress_one, get_progress_list, update_progress},
         };
 
         let dir = tempfile::tempdir()?;
         let (app_state, writer) = bob_delete_test_state(&dir, "move-test", false)?;
         let locks = &app_state.app_config.file_locks;
-        let (fav_path, prog_path) = seed_bob_move_state(dir.path(), locks).await?;
+        let (fav_path, prog_path, teams_path) = seed_bob_move_state(dir.path(), locks).await?;
         let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
 
         // Same-target edit keeps all favourites and watch progress.
@@ -1946,12 +1986,13 @@ mod tests {
         assert_eq!(put_user_target(router.clone(), &writer, "main", &same_target).await?, StatusCode::OK);
         assert_eq!(list_favourites(&fav_path, locks, None).await?.len(), 2);
         assert_eq!(get_progress_list(&prog_path, locks, None, None, 100).await?.len(), 3);
+        assert_eq!(list_teams(&teams_path, locks).await?.len(), 1);
 
         // Moving to another target when save fails leaves favourites and watch progress untouched.
         let fail_dir = tempfile::tempdir()?;
         let (fail_state, fail_writer) = bob_delete_test_state(&fail_dir, "move-fail-test", true)?;
         let fail_locks = &fail_state.app_config.file_locks;
-        let (fail_fav_path, fail_prog_path) = seed_bob_move_state(fail_dir.path(), fail_locks).await?;
+        let (fail_fav_path, fail_prog_path, fail_teams_path) = seed_bob_move_state(fail_dir.path(), fail_locks).await?;
         let fail_router =
             v1_api_user_register_with_permissions(Router::new(), &fail_state).with_state(Arc::clone(&fail_state));
         assert_eq!(
@@ -1960,10 +2001,20 @@ mod tests {
         );
         assert_eq!(list_favourites(&fail_fav_path, fail_locks, None).await?.len(), 2);
         assert_eq!(get_progress_list(&fail_prog_path, fail_locks, None, None, 100).await?.len(), 3);
+        assert_eq!(list_teams(&fail_teams_path, fail_locks).await?.len(), 1);
 
-        // Successful move clears favourites and movie/episode progress, keeping recording progress.
+        // Successful move clears favourites and movie/episode progress, keeping recording progress and the teams.
         assert_eq!(put_user_target(router.clone(), &writer, "other", &same_target).await?, StatusCode::OK);
         assert!(!fav_path.exists());
+        assert_eq!(
+            list_teams(&teams_path, locks).await?,
+            vec![tuliprox_repository::player_teams_repository::FavouriteTeamEntry {
+                id: "espn:football:12".to_string(),
+                name: "Kansas City Chiefs".to_string(),
+                league: "nfl".to_string(),
+                added_at: 1004,
+            }]
+        );
         assert_eq!(list_favourites(&fav_path, locks, None).await?, Vec::new());
         assert_eq!(
             get_progress_list(&prog_path, locks, None, None, 100).await?,
@@ -1990,6 +2041,7 @@ mod tests {
         delete_progress_one(&prog_path, locks, WatchProgressKind::Recording, 777).await?;
         assert_eq!(put_user_target(router, &writer, "third", &same_target).await?, StatusCode::OK);
         assert!(!prog_path.exists());
+        assert_eq!(list_teams(&teams_path, locks).await?.len(), 1, "the teams stay over every move");
         Ok(())
     }
 }

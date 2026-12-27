@@ -361,6 +361,9 @@ pub struct GetPlayerEvents {
 /// One side of an event as a player sees it.
 #[derive(Debug, Serialize)]
 pub struct PlayerTeamView {
+    /// `<provider>:<sport>:<provider team id>`, the same key in every league.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub abbreviation: String,
@@ -444,6 +447,18 @@ pub struct PlayerEventView {
     pub channels_truncated: bool,
 }
 
+/// One league the player answer reads, also when it has no event in the range.
+#[derive(Debug, Serialize)]
+pub struct PlayerLeagueView {
+    pub code: String,
+    pub name: String,
+    /// The short display form from the built-in table, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+}
+
 /// The answer of `get-player-events`.
 #[derive(Debug, Serialize)]
 pub struct PlayerEventsView {
@@ -452,6 +467,8 @@ pub struct PlayerEventsView {
     pub timezone: String,
     pub from: String,
     pub to: String,
+    /// Every league the call reads, in read order.
+    pub leagues: Vec<PlayerLeagueView>,
     pub events: Vec<PlayerEventView>,
     /// `true` when `limit` or the result size budget cut the list short.
     pub truncated: bool,
@@ -523,8 +540,15 @@ pub fn get_player_events(settings: &Settings, request: &GetPlayerEvents) -> Resu
         found.retain(|(event, _)| event.status.state == StatusState::Live);
     }
 
+    let league_views: Vec<PlayerLeagueView> = codes.iter().map(|code| player_league_view(code)).collect();
+    // The league list spends from the same budget as the events, so the whole
+    // answer stays under the host cap also with the configured maximum leagues
+    // plus the leagues of the configured teams.
+    let leagues_bytes = serde_json::to_string(&league_views).map_or(0, |json| json.len());
+    let events_budget = PLAYER_EVENTS_BUDGET_BYTES.saturating_sub(leagues_bytes.saturating_add(64));
+
     let mut channels = player_channels(settings, found.iter().map(|(event, _)| event), now);
-    let mut page = PageBudget::new(PLAYER_EVENTS_BUDGET_BYTES, limit);
+    let mut page = PageBudget::new(events_budget, limit);
     let mut views: Vec<PlayerEventView> = Vec::new();
     let mut dropped_channels = false;
     let mut channel_refs = 0usize;
@@ -559,15 +583,29 @@ pub fn get_player_events(settings: &Settings, request: &GetPlayerEvents) -> Resu
         }
     }
 
-    Ok(PlayerEventsView {
+    let mut answer = PlayerEventsView {
         now,
         timezone: tz.name().to_string(),
         from: from.to_string(),
         to: to.to_string(),
+        leagues: league_views,
         events: views,
         truncated: page.truncated || dropped_channels,
         skipped_oversized: page.skipped_oversized,
-    })
+    };
+    // A first event that shipped alone can still pass the host cap together
+    // with the league list; cut channels, then events from the end, until it fits.
+    while serde_json::to_string(&answer).map_or(usize::MAX, |json| json.len()) > MAX_RESULT_BYTES {
+        match answer.events.last_mut() {
+            Some(last) if !last.channels.is_empty() => shorten_player_event(last),
+            Some(_) => {
+                answer.events.pop();
+            }
+            None => break,
+        }
+        answer.truncated = true;
+    }
+    Ok(answer)
 }
 
 impl PlayerEventView {
@@ -584,8 +622,8 @@ impl PlayerEventView {
             status: event.status.state,
             period: event.status.period,
             clock: event.status.clock.clone(),
-            home: two_sided.then(|| PlayerTeamView::of(&event.home, event.home_score)),
-            away: two_sided.then(|| PlayerTeamView::of(&event.away, event.away_score)),
+            home: two_sided.then(|| PlayerTeamView::of(&event.home, event.home_score, &event.sport)),
+            away: two_sided.then(|| PlayerTeamView::of(&event.away, event.away_score, &event.sport)),
             circuit: event.circuit_name.clone(),
             sessions: event
                 .sessions
@@ -603,10 +641,41 @@ impl PlayerEventView {
     }
 }
 
+/// The stable key of one team: `<provider>:<sport>:<provider team id>`.
+/// The sport is the team's own, else the event's. The league plays no part, so
+/// the same club keys alike in its league and in a cup. `None` when the
+/// provider or the id is empty, or the key holds a character outside
+/// `A-Za-z0-9:._-` or is longer than 128 characters.
+fn player_team_key(team: &crate::model::Team, event_sport: &str) -> Option<String> {
+    let sport = if team.sport.is_empty() { event_sport } else { team.sport.as_str() };
+    if team.provider.is_empty() || team.id.is_empty() {
+        return None;
+    }
+    let key = format!("{}:{sport}:{}", team.provider, team.id);
+    let valid = key.len() <= 128
+        && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'));
+    valid.then_some(key)
+}
+
+/// One read league by its code and the built-in table. A code the table does
+/// not know names itself and carries neither short name nor logo.
+fn player_league_view(code: &str) -> PlayerLeagueView {
+    match leagues::get(code) {
+        Some(league) => PlayerLeagueView {
+            code: code.to_string(),
+            name: league.display().to_string(),
+            short_name: league.league_alias.clone().filter(|alias| !alias.is_empty()),
+            logo: league.logo_url.clone().filter(|url| !url.is_empty()),
+        },
+        None => PlayerLeagueView { code: code.to_string(), name: code.to_string(), short_name: None, logo: None },
+    }
+}
+
 impl PlayerTeamView {
     /// One side of the event, with the score the event carries.
-    fn of(team: &crate::model::Team, score: Option<i64>) -> Self {
+    fn of(team: &crate::model::Team, score: Option<i64>, event_sport: &str) -> Self {
         Self {
+            id: player_team_key(team, event_sport),
             name: team.display().to_string(),
             abbreviation: team.abbreviation.clone(),
             logo: team.logo_url.clone(),
@@ -2908,6 +2977,12 @@ mod tests {
                 "timezone": "UTC",
                 "from": "2026-11-29",
                 "to": "2026-11-29",
+                "leagues": [{
+                    "code": "nfl",
+                    "name": "National Football League",
+                    "short_name": "NFL",
+                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"
+                }],
                 "events": [{
                     "id": PLAYER_EVENT,
                     "league": "nfl",
@@ -2917,11 +2992,13 @@ mod tests {
                     "end": NOW + 3 * 3600 + 1800,
                     "status": "scheduled",
                     "home": {
+                        "id": "espn:football:12",
                         "name": "Kansas City Chiefs",
                         "abbreviation": "KC",
                         "logo": "https://logo.example/kc.png"
                     },
                     "away": {
+                        "id": "espn:football:8",
                         "name": "Detroit Lions",
                         "abbreviation": "DET",
                         "logo": "https://logo.example/det.png"
@@ -3276,6 +3353,134 @@ mod tests {
         let wide = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29","limit":9000}"#);
         assert_eq!(wide["events"].as_array().map(Vec::len), Some(3), "the limit clamps to 500, above the list");
         assert_eq!(wide["truncated"], false);
+    }
+
+    #[test]
+    fn the_player_team_key_names_the_sport_and_ignores_the_league() {
+        // The test `team` helper keys as espn with sport football in league nfl.
+        let mut in_league = team("12", "Example FC");
+        in_league.sport = "soccer".to_string();
+        in_league.league = "eng.1".to_string();
+        let mut in_cup = in_league.clone();
+        in_cup.league = "fa-cup".to_string();
+        assert_eq!(player_team_key(&in_league, "soccer"), Some("espn:soccer:12".to_string()));
+        assert_eq!(player_team_key(&in_cup, "soccer"), Some("espn:soccer:12".to_string()));
+
+        let mut football = team("12", "Example FC");
+        football.league = "nfl".to_string();
+        let mut basketball = football.clone();
+        basketball.sport = "basketball".to_string();
+        basketball.league = "nba".to_string();
+        assert_eq!(player_team_key(&football, "football"), Some("espn:football:12".to_string()));
+        assert_eq!(player_team_key(&basketball, "basketball"), Some("espn:basketball:12".to_string()));
+        assert_ne!(player_team_key(&football, "football"), player_team_key(&basketball, "basketball"));
+
+        // The team's sport wins; the event's sport only fills an empty one.
+        let mut no_sport = team("12", "Example FC");
+        no_sport.sport = String::new();
+        assert_eq!(player_team_key(&no_sport, "hockey"), Some("espn:hockey:12".to_string()));
+        assert_eq!(player_team_key(&in_league, "hockey"), Some("espn:soccer:12".to_string()));
+
+        let mut missing_id = team("12", "Example FC");
+        missing_id.id = String::new();
+        assert_eq!(player_team_key(&missing_id, "football"), None);
+        let mut missing_provider = team("12", "Example FC");
+        missing_provider.provider = String::new();
+        assert_eq!(player_team_key(&missing_provider, "football"), None);
+        let mut spaced_id = team("12", "Example FC");
+        spaced_id.id = "bad id".to_string();
+        assert_eq!(player_team_key(&spaced_id, "football"), None);
+        let mut long_id = team("12", "Example FC");
+        long_id.id = "x".repeat(130);
+        assert_eq!(player_team_key(&long_id, "football"), None);
+
+        // A team without a key carries no id in the answer.
+        let view = serde_json::to_value(PlayerTeamView::of(&missing_id, None, "football")).expect("the view is json");
+        assert!(view.get("id").is_none(), "a missing team id is omitted: {view}");
+    }
+
+    #[test]
+    fn the_player_logos_stay_absolute_with_cached_logos() {
+        mock::reset();
+        mock::set_now(NOW);
+        let league_logo = "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png";
+        let cached = |url: &str| (url.to_string(), format!("/resource/{url}"));
+        crate::logos::LogoMap::from_pairs([cached(league_logo), cached("https://logo.example/kc.png")])
+            .store()
+            .expect("the map is stored");
+        cache::store("nfl", 20261129, &[player_event(PLAYER_EVENT, NOW)], cache::TTL_TODAY_SECS)
+            .expect("the day is cached");
+
+        let settings = configured(r#"{"leagues":["nfl"],"cache_logos":true}"#);
+        let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29"}"#);
+        assert_eq!(answer["leagues"][0]["logo"], league_logo);
+        assert_eq!(answer["events"][0]["home"]["logo"], "https://logo.example/kc.png");
+    }
+
+    #[test]
+    fn the_player_answer_lists_every_read_league_also_without_events() {
+        mock::reset();
+        mock::set_now(NOW);
+        cache::store("nfl", 20261129, &[player_event(PLAYER_EVENT, NOW)], cache::TTL_TODAY_SECS)
+            .expect("the day is cached");
+        let settings = configured(r#"{"leagues":["nfl","nba"]}"#);
+
+        let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29"}"#);
+        assert_eq!(
+            answer["leagues"],
+            serde_json::json!([
+                {
+                    "code": "nfl",
+                    "name": "National Football League",
+                    "short_name": "NFL",
+                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"
+                },
+                {
+                    "code": "nba",
+                    "name": "National Basketball Association",
+                    "short_name": "NBA",
+                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png"
+                }
+            ])
+        );
+        assert_eq!(answer["events"].as_array().map(Vec::len), Some(1), "only nfl has an event in the range");
+    }
+
+    #[test]
+    fn an_unknown_dotted_league_code_names_itself_in_the_league_list() {
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(r#"{"leagues":["nfl"]}"#);
+
+        let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29","league":"xyz.9"}"#);
+        assert_eq!(answer["leagues"], serde_json::json!([{"code": "xyz.9", "name": "xyz.9"}]));
+        assert_eq!(answer["events"], serde_json::json!([]));
+        assert_eq!(answer["truncated"], false);
+    }
+
+    #[test]
+    fn forty_leagues_plus_a_team_league_stay_inside_the_host_cap() {
+        mock::reset();
+        mock::set_now(NOW);
+        let padding = "x".repeat(600);
+        let many: Vec<Event> = (0..400)
+            .map(|index| Event { name: padding.clone(), ..player_event(&format!("e{index}"), NOW + index) })
+            .collect();
+        cache::store("lg.1", 20261129, &many, cache::TTL_SCHEDULE_SECS).expect("the day is cached");
+        let leagues: Vec<String> = (1..=40).map(|index| format!("lg.{index}")).collect();
+        let settings = Settings::parse(&format!(
+            r#"{{"leagues":{},"teams":[{{"league":"nba","team":"1"}}]}}"#,
+            serde_json::to_string(&leagues).expect("the league list is json")
+        ))
+        .expect("the test settings parse");
+
+        let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29","limit":500}"#);
+        assert_eq!(answer["leagues"].as_array().map(Vec::len), Some(41), "40 configured plus the team league");
+        assert_eq!(answer["leagues"][0], serde_json::json!({"code": "lg.1", "name": "lg.1"}));
+        assert_eq!(answer["leagues"][40]["code"], "nba");
+        assert_eq!(answer["truncated"], true);
+        let size = serde_json::to_string(&answer).expect("the answer serializes").len();
+        assert!(size <= MAX_RESULT_BYTES, "the answer stays inside the rpc budget, {size} bytes");
     }
 
     #[test]

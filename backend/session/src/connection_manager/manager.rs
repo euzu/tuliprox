@@ -204,9 +204,11 @@ impl ConnectionManager {
         emit_disconnect_record(
             &self.history_writer,
             stream_info,
-            // Stream history keeps the established kicked reason for every server-side
-            // termination; the finer reason is only carried by the `StreamEnded` event.
-            DisconnectReason::ClientKicked,
+            // A viewer who stops or switches the stream closed it, also when the server ends the connection for them.
+            match reason {
+                StreamEndedReason::Stopped => DisconnectReason::ClientClosed,
+                StreamEndedReason::Kicked | StreamEndedReason::Preempted => DisconnectReason::ClientKicked,
+            },
             &DisconnectQos { bytes_sent, first_byte_latency_ms, ..Default::default() },
             None,
             None,
@@ -462,10 +464,14 @@ impl ConnectionManager {
             return;
         }
         let attempt_uid = self.next_stream_uid();
-        writer.send_record(
+        let mut record =
             StreamHistoryRecord::from_connect_failed(info, reason, attempt_uid, failure_stage, target_name)
-                .with_provider_failure(provider_http_status, provider_error_class),
-        );
+                .with_provider_failure(provider_http_status, provider_error_class);
+        // A failed attempt was never registered as a stream, which is where the country is set.
+        if record.country.is_none() {
+            record.country = self.user_manager.lookup_country(&info.client_ip);
+        }
+        writer.send_record(record);
     }
 
     pub fn capacity_notified(&self) -> Arc<Notify> { Arc::clone(&self.capacity_notify) }

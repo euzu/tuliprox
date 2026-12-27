@@ -292,8 +292,8 @@
   }
 
   &__loudness {
-    flex: 0 1 6rem;
-    min-width: 3rem;
+    flex: 0 1 10rem;
+    min-width: 5rem;
     margin-inline-end: var(--gap-default);
 
     .tp__range-slider {
@@ -303,6 +303,17 @@
     .tp__range-slider__value {
       display: none;
     }
+  }
+
+  // The buttons that move into the live menu on a narrow picture. Contents
+  // puts them in the line itself on a wide picture.
+  &__live-bar-extra {
+    display: contents;
+  }
+
+  // The menu button of the live bar, only on a narrow picture.
+  &__live-menu {
+    display: none;
   }
 
   // The browser only knows the loaded part of a stream without a length.
@@ -735,7 +746,18 @@
   }
 }
 
-// Beside a wide guide the picture is small: every button stays in reach, the mute button is left of the sound.
+// The whole line with every choice needs about 50rem. On a smaller picture the less used buttons are in the menu.
+@container player-screen (max-width: 52rem) {
+  .tp__web-player-stage__live-bar-extra {
+    display: none;
+  }
+
+  .tp__web-player-stage__live-menu {
+    display: inline-flex;
+  }
+}
+
+// A phone or a picture beside a wide guide: the buttons share the width.
 @container player-screen (max-width: 32rem) {
   .tp__web-player-stage__live-bar {
     gap: 0;
@@ -747,14 +769,23 @@
     }
   }
 
-  .tp__web-player-stage__loudness,
+  // Twice as wide as a button, so a finger can set it.
+  .tp__web-player-stage__loudness {
+    flex: 2 1 0;
+    min-width: 0;
+    margin-inline-end: 0;
+  }
+
   .tp__web-player-stage__live-title {
     display: none;
+  }
+
+  .tp__web-player-stage__live-menu {
+    flex: 1 1 0;
   }
 }
 
 @media (hover: none) and (pointer: coarse) {
-  .tp__web-player-stage__loudness,
   .tp__web-player-stage__shortcuts {
     display: none;
   }

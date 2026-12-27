@@ -1,12 +1,18 @@
+@use '../../size';
+
 .tp__input {
   display: flex;
   flex-flow: column;
-  overflow: hidden;
+  // Not hidden: a hidden overflow lets a short column squeeze the field to nothing.
+  overflow: clip;
+  min-width: 0;
   box-sizing: border-box;
   gap: var(--gap-default);
   .tp__input-wrapper {
     display: flex;
     flex-flow: row nowrap;
+    flex-shrink: 0;
+    min-height: size.$field-min-height;
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--input-border-color);

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Favourite teams on the shelf.** Users with `web_player` can save up to 100 favourite teams under
+  `/api/v1/me/shelf/teams` by their Matchday team key (`espn:football:12`), with the name and league of the team. A user
+  moved to another target keeps them; a deleted user loses them. The new **Sports** page of the web player shows the
+  Matchday events of a day when the capabilities list `get-player-events` for the user: league chips, the plugin's days
+  from yesterday to five days ahead, and the events under Live, Later and Finished with favourite teams first. A star
+  saves or removes a team at once; the home page shows a *Live sports* row behind *On TV now*.
+- **Matchday player answer with league list and team keys.** `get-player-events` now lists every league it reads under
+  `leagues` (code, name, short name and logo, also for a league without an event in the range) and carries the stable team
+  key as the `id` of `home` and `away`. The same club keys alike in its league and in a cup.
 - **Stalker portals get the configured device identity.** Serial number, device ID, device ID 2, signature and device
   profile of a Stalker input are now sent with `get_profile`; until now they were saved but had no effect. Empty fields are
   not sent and not made up. The debug log tells whether the portal answered with an empty profile.
@@ -16,6 +25,16 @@
   seven days and skips such a member at the next start of its failover group, instead of trying it again and
   failing in the browser. The browser itself also remembers a member it could not decode until that member plays
   for five seconds. A member picked by hand is always tried.
+- Fixed: the stream history shows a stream the viewer stopped or switched in the web player as closed by the client, not
+  as kicked, and has the country of the viewer also for failed connections.
+- Fixed: the shortcut help of the web player lists only the keys that work for what plays. The arrow keys jump in films,
+  episodes, recordings and past programmes, not in a live channel.
+- Fixed: posters in the web player no longer stay empty after fast scrolling. A poster is loaded only while its card is
+  visible and is tried again after a failed load. The server counts a running poster download against its limit per host
+  until the download is complete, so fast scrolling cannot flood the provider.
+- Fixed: input, select and search fields keep their height when the space runs short. On a phone the file select of the
+  mappings and templates was squeezed to nothing.
+- Fixed: Firefox shows the slim scrollbars of the theme instead of its own light ones.
 - Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
   page went back to the sign-in.
 - Fixed: a new order or policy of a failover group that was saved while a playlist update ran is used right after the
@@ -520,6 +539,10 @@
   the answer from its connect, so its disconnect is written exactly when its connect was.
 - **Filter for stored positions.** `web_player.progress_filter` limits for which movies, series and recordings the
   watch progress is stored, for example `Group ~ "Movies"`. Leave it empty to store every position, as before.
+- **Volume slider and a menu in the live player.** The volume slider is wider and is there on phones too. On a small
+  picture the bar keeps pause, stop, mute, the slider, the previous and next channel and full screen. The programme
+  guide, the source, the sound track, the subtitles, picture in picture and the shortcuts are in the menu with the three
+  dots. A browser that does not let a page set the volume (Safari on an iPhone) shows only the mute button.
 
 ## 3.4.0 (2026-12-20)
 

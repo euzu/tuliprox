@@ -1,0 +1,321 @@
+@use '../../size' as size;
+
+.tp__web-player-sports {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  box-sizing: border-box;
+  background-color: var(--theme-page);
+  color: var(--text-color);
+
+  &__leagues,
+  &__days {
+    display: flex;
+    flex: 0 0 auto;
+    flex-flow: row nowrap;
+    gap: var(--gap-default);
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: var(--padding-small) var(--padding-larger) var(--padding-micro);
+    scrollbar-width: thin;
+  }
+
+  &__chip,
+  &__day-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--gap-default);
+    flex: 0 0 auto;
+    min-height: size.$web-player-touch-height;
+    margin: 0;
+    padding: var(--padding-micro) var(--padding-default);
+    border: 1px solid var(--tag-border-color);
+    border-radius: var(--tag-border-radius);
+    background-color: var(--tag-background-color);
+    color: var(--tag-color);
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: 2px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        border-color: var(--tag-active-border-color);
+        color: var(--tag-active-color);
+      }
+    }
+
+    &--active {
+      background-color: var(--tag-active-background-color);
+      border-color: var(--tag-active-border-color);
+      color: var(--tag-active-color);
+    }
+  }
+
+  &__day-chip {
+    flex-direction: column;
+    gap: 0;
+    min-width: 4.5rem;
+  }
+
+  &__day-name {
+    overflow: hidden;
+    max-width: 100%;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__day-number {
+    font-size: var(--font-size-xs);
+    font-weight: 400;
+  }
+
+  &__scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: var(--padding-small) var(--padding-larger) var(--padding-larger);
+  }
+
+  &__status {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--padding-larger) var(--padding-default);
+  }
+
+  &__group {
+    margin-bottom: var(--margin-default);
+
+    &-title {
+      display: flex;
+      align-items: baseline;
+      gap: var(--gap-default);
+      margin: 0 0 var(--margin-default);
+      font-size: var(--font-size-md);
+    }
+
+    &-count {
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+      font-weight: 400;
+    }
+  }
+
+  &__cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(size.$web-player-sports-card-width, 100%), 1fr));
+    gap: var(--gap-large);
+  }
+
+  &__card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-mini);
+    padding: var(--padding-mini);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 11rem;
+    min-width: 0;
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+    background-color: color-mix(in srgb, var(--card-background-color) 78%, transparent);
+    color: var(--text-color);
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  &__play {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: inherit;
+    background: transparent;
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: -2px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        background-color: var(--theme-explorer-row-hover);
+      }
+    }
+  }
+
+  &__head {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    min-width: 0;
+  }
+
+  &__league {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    color: var(--modest-text-color);
+  }
+
+  &__when {
+    margin-inline-start: auto;
+    flex: 0 0 auto;
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  &__team {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    min-width: 0;
+    min-height: size.$web-player-touch-height;
+
+    &-name {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: var(--font-size-norm);
+    }
+  }
+
+  &__logo {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 1.75rem;
+    height: 1.75rem;
+    border-radius: var(--border-radius-small);
+    background-color: var(--tag-background-color);
+    color: var(--tag-color);
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    overflow: hidden;
+
+    img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+
+  &__score {
+    flex: 0 0 auto;
+    min-width: 1.5rem;
+    text-align: end;
+    font-size: var(--font-size-md);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__star.tp__text-button {
+    position: relative;
+    z-index: 1;
+    flex: 0 0 auto;
+    min-width: size.$web-player-touch-height;
+    min-height: size.$web-player-touch-height;
+    padding: var(--padding-micro);
+    margin-inline-start: var(--gap-micro);
+
+    svg {
+      width: 1.5rem;
+      height: 1.5rem;
+    }
+  }
+
+  &__single {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-micro);
+    min-width: 0;
+    padding-block: var(--padding-mini);
+  }
+
+  &__extra {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+  }
+
+  &__channel {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    margin-top: auto;
+    padding-top: var(--padding-mini);
+    min-width: 0;
+    font-size: var(--font-size-sm);
+    color: var(--text-color);
+
+    .svg-icon {
+      flex: 0 0 auto;
+      width: 1.25rem;
+      height: 1.25rem;
+      fill: currentColor;
+    }
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    &--none {
+      color: var(--modest-text-color);
+    }
+  }
+
+  &__channel-choice {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--gap-default);
+  }
+
+  &__channel-option.tp__text-button {
+    justify-content: flex-start;
+    min-height: size.$web-player-touch-height;
+  }
+}
+
+@media (max-width: size.$mobile-breakpoint) {
+  .tp__web-player-sports {
+    &__leagues,
+    &__days {
+      padding-inline: var(--padding-default);
+    }
+
+    &__scroll {
+      padding: var(--padding-micro) var(--padding-default) var(--padding-default);
+    }
+
+    &__cards {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+}

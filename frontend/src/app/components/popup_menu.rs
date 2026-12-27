@@ -1,7 +1,7 @@
 use crate::hooks::{is_text_input_focused, use_key_down};
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::{prelude::Closure, JsCast};
-use web_sys::{window, Event, HtmlElement, KeyboardEvent, MouseEvent};
+use web_sys::{window, Event, HtmlElement, KeyboardEvent, MouseEvent, ResizeObserver};
 use yew::{create_portal, prelude::*};
 
 const VIEWPORT_GUTTER_PX: f64 = 8.0;
@@ -180,9 +180,12 @@ impl PopupPositionEvent {
     }
 }
 
-// The effect owns this cleanup, both when closing and when unmounting.
+// The effect owns this cleanup, both when closing and when unmounting. The menu
+// itself is observed too, so a menu whose content changes height while it is
+// open is placed again, not only on scroll and resize.
 fn track_popup_position<C: FnOnce()>(
     reposition: Rc<dyn Fn() -> Option<()>>,
+    popup_ref: Option<NodeRef>,
     on_close: Callback<()>,
     mut listen: impl FnMut(PopupPositionEvent, Rc<dyn Fn()>) -> C,
 ) -> impl FnOnce() {
@@ -197,6 +200,19 @@ fn track_popup_position<C: FnOnce()>(
         })
     };
     update();
+    let size_observer = active
+        .get()
+        .then(|| {
+            popup_ref.and_then(|popup_ref| popup_ref.cast::<web_sys::Element>()).and_then(|popup| {
+                let update = Rc::clone(&update);
+                let callback =
+                    Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::wrap(Box::new(move |_, _| update()));
+                let observer = ResizeObserver::new(callback.as_ref().unchecked_ref()).ok()?;
+                observer.observe(&popup);
+                Some((observer, callback))
+            })
+        })
+        .flatten();
     let listeners = active.get().then(|| {
         [
             PopupPositionEvent::Scroll,
@@ -209,6 +225,9 @@ fn track_popup_position<C: FnOnce()>(
 
     move || {
         active.set(false);
+        if let Some((observer, _callback)) = size_observer {
+            observer.disconnect();
+        }
         if let Some(listeners) = listeners {
             for remove in listeners {
                 remove();
@@ -356,7 +375,7 @@ pub fn PopupMenu(props: &PopupMenuProps) -> Html {
                             on_close.emit(());
                         })
                     };
-                    track_popup_position(reposition, close_unpositioned, |event, update| {
+                    track_popup_position(reposition, Some(popup_ref.clone()), close_unpositioned, |event, update| {
                         let target = event.target();
                         let handler = Closure::<dyn FnMut(Event)>::wrap(Box::new(move |_| update()));
                         if let Some(target) = target.as_ref() {
@@ -580,7 +599,9 @@ mod tests {
             let popup = Rc::clone(self);
             let on_close = Callback::from(move |()| popup.closed.set(popup.closed.get() + 1));
             let window = Rc::clone(&self.window);
-            Box::new(track_popup_position(reposition, on_close, move |event, callback| window.listen(event, callback)))
+            Box::new(track_popup_position(reposition, None, on_close, move |event, callback| {
+                window.listen(event, callback)
+            }))
         }
     }
 

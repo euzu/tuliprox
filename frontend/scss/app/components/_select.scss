@@ -1,7 +1,11 @@
+@use '../../size';
+
 .tp__select {
   display: flex;
   flex-flow: column;
-  overflow: hidden;
+  // Not hidden: a hidden overflow lets a short column squeeze the field to nothing.
+  overflow: clip;
+  min-width: 0;
   box-sizing: border-box;
   gap: 6px;
 
@@ -10,6 +14,8 @@
     display: flex;
     flex-flow: row nowrap;
     align-items: center;
+    flex-shrink: 0;
+    min-height: size.$field-min-height;
     overflow: hidden;
     box-sizing: border-box;
     padding-right: var(--padding-mini);

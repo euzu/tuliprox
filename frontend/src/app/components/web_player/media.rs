@@ -116,6 +116,9 @@ extern "C" {
     pub fn toggle_play(video: &Element);
     #[wasm_bindgen(js_name = toggleMute)]
     pub fn toggle_mute(video: &Element);
+    /// Whether the page can set the loudness of a video element at all.
+    #[wasm_bindgen(js_name = volumeSettable)]
+    pub fn volume_settable() -> bool;
     /// Sets the loudness in percent; 0 mutes.
     #[wasm_bindgen(js_name = setLoudness)]
     pub fn set_loudness(video: &Element, percent: u8);

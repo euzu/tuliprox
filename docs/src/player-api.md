@@ -214,6 +214,9 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `GET`    | `/api/v1/me/shelf/favourites`                    | Web player shelf   |
 | `PUT`    | `/api/v1/me/shelf/favourites/{kind}/{vid}`       | Web player shelf   |
 | `DELETE` | `/api/v1/me/shelf/favourites/{kind}/{vid}`       | Web player shelf   |
+| `GET`    | `/api/v1/me/shelf/teams`                         | Web player shelf   |
+| `PUT`    | `/api/v1/me/shelf/teams/{id}`                    | Web player shelf   |
+| `DELETE` | `/api/v1/me/shelf/teams/{id}`                    | Web player shelf   |
 | `GET`    | `/api/v1/me/shelf/continue`                      | Web player shelf   |
 | `GET`    | `/api/v1/me/catalog/movies/groups`               | Catalog            |
 | `GET`    | `/api/v1/me/catalog/series/groups`               | Catalog            |
@@ -1216,6 +1219,19 @@ original `added_at`). Returns `404 {"error":"not_found"}` when missing or hidden
 
 `DELETE /api/v1/me/shelf/favourites/{kind}/{virtual_id}` removes an entry (`204 No Content`, also when absent or hidden).
 
+`GET /api/v1/me/shelf/teams` lists all favourite teams of the caller, newest first, without paging (at most 100). Each
+entry is `{"id": "...", "name": "...", "league": "..."}` in `PlayerTeamDto` form. The `id` is a team key as the matchday
+player answer carries it: `<provider>:<sport>:<provider team id>`.
+
+`PUT /api/v1/me/shelf/teams/{id}` adds a favourite team or updates name and league of a known id (`204 No Content`).
+A known id keeps its original `added_at` and is rewritten only when name or league changed. The body is
+`{"name": "...", "league": "..."}`. The `id` must be 1 to 128 characters of `A-Za-z0-9:._-`; `name` is 1 to 128 characters
+and `league` 1 to 64 characters after trimming, without control characters. A value outside
+these limits answers `400 {"error":"invalid_team"}`. Once 100 teams are stored for the user, a new team answers
+`409 {"error":"too_many_teams"}`.
+
+`DELETE /api/v1/me/shelf/teams/{id}` removes a favourite team (`204 No Content`, also when absent).
+
 `GET /api/v1/me/shelf/continue?limit=N` (default `20`, clamped to `1..50`) returns what the user can go on with, newest
 `updated_at` first. It needs `player_features.watch_progress: true`, otherwise it answers
 `403 {"error":"feature_disabled"}`; unlike the favourites it does not need `web_player`, so an app can use it as well. It
@@ -1262,7 +1278,9 @@ A series is listed once: with the episode played last, or with the one after it 
 ```
 
 Favourites are stored per user in `{config_path}/user_settings/api_favourites/<encoded-username>.json` and removed when
-the user is deleted.
+the user is deleted. Favourite teams are stored per user in
+`{config_path}/user_settings/api_favourite_teams/<encoded-username>.json`; they stay when the user moves to another
+target and are removed when the user is deleted.
 
 #### Movie and series catalog
 

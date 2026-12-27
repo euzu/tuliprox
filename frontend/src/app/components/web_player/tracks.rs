@@ -21,7 +21,7 @@ const LANG_PREFIX: &str = "lang:";
 /// Prefix for a stored track name (used when the track has no language).
 const NAME_PREFIX: &str = "name:";
 /// Menu item name of the subtitles off entry.
-const OFF_ITEM: &str = "off";
+pub(super) const OFF_ITEM: &str = "off";
 
 /// What the user last chose for one kind of track.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,6 +219,65 @@ fn chosen_label(translate: &YewI18n, locale: &str, tracks: &[VideoTrack]) -> Opt
     selected_index(tracks).map(|index| label_for(translate, locale, &tracks[index], index))
 }
 
+/// The sound items of a menu, with the check mark on the playing track.
+pub(super) fn audio_items(
+    translate: &YewI18n,
+    locale: &str,
+    tracks: &[VideoTrack],
+    onclick: &Callback<(String, MouseEvent)>,
+) -> Html {
+    html! {
+        <>
+            { for tracks.iter().enumerate().map(|(index, track)| {
+                let chosen = track.selected;
+                html! {
+                    <MenuItem
+                        name={track.id.clone()}
+                        label={label_for(translate, locale, track, index)}
+                        icon={if chosen { "CheckMark" } else { "" }}
+                        class={if chosen { "tp__web-player-tracks__item active" } else { "tp__web-player-tracks__item" }}
+                        onclick={onclick.clone()}
+                    />
+                }
+            }) }
+        </>
+    }
+}
+
+/// The subtitle items of a menu: the off entry first, then the tracks, with the check mark
+/// on the playing entry, or on off when no track plays.
+pub(super) fn subtitle_items(
+    translate: &YewI18n,
+    locale: &str,
+    tracks: &[VideoTrack],
+    onclick: &Callback<(String, MouseEvent)>,
+) -> Html {
+    let off_chosen = selected_index(tracks).is_none();
+    html! {
+        <>
+            <MenuItem
+                name={OFF_ITEM}
+                label={translate.t("LABEL.WEB_PLAYER_SUBTITLES_OFF")}
+                icon={if off_chosen { "CheckMark" } else { "" }}
+                class={if off_chosen { "tp__web-player-tracks__item active" } else { "tp__web-player-tracks__item" }}
+                onclick={onclick.clone()}
+            />
+            { for tracks.iter().enumerate().map(|(index, track)| {
+                let chosen = track.selected;
+                html! {
+                    <MenuItem
+                        name={track.id.clone()}
+                        label={label_for(translate, locale, track, index)}
+                        icon={if chosen { "CheckMark" } else { "" }}
+                        class={if chosen { "tp__web-player-tracks__item active" } else { "tp__web-player-tracks__item" }}
+                        onclick={onclick.clone()}
+                    />
+                }
+            }) }
+        </>
+    }
+}
+
 /// The props of the track choice below the picture.
 #[derive(Properties, Clone, PartialEq)]
 pub(super) struct WebPlayerTracksProps {
@@ -346,50 +405,16 @@ pub(super) fn WebPlayerTracks(props: &WebPlayerTracksProps) -> Html {
             anchor_ref={(*popup_anchor).clone()}
             on_close={on_close.clone()}
         >
-            { for props.tracks.audio.iter().enumerate().map(|(index, track)| {
-                let chosen = track.selected;
-                html! {
-                    <MenuItem
-                        name={track.id.clone()}
-                        label={label_for(&translate, &props.locale, track, index)}
-                        icon={if chosen { "CheckMark" } else { "" }}
-                        class={if chosen { "tp__web-player-tracks__item active" } else { "tp__web-player-tracks__item" }}
-                        onclick={on_audio_picked.clone()}
-                    />
-                }
-            }) }
+            { audio_items(&translate, &props.locale, &props.tracks.audio, &on_audio_picked) }
         </PopupMenu>
     };
-    let off_chosen = selected_index(&props.tracks.subtitles).is_none();
     let subtitle_menu = html! {
         <PopupMenu
             is_open={*open_menu == Some(TrackMenu::Subtitles)}
             anchor_ref={(*popup_anchor).clone()}
             on_close={on_close.clone()}
         >
-            {
-                html! {
-                    <MenuItem
-                        name={OFF_ITEM}
-                        label={translate.t("LABEL.WEB_PLAYER_SUBTITLES_OFF")}
-                        icon={if off_chosen { "CheckMark" } else { "" }}
-                        class={if off_chosen { "tp__web-player-tracks__item active" } else { "tp__web-player-tracks__item" }}
-                        onclick={on_subtitle_picked.clone()}
-                    />
-                }
-            }
-            { for props.tracks.subtitles.iter().enumerate().map(|(index, track)| {
-                let chosen = track.selected;
-                html! {
-                    <MenuItem
-                        name={track.id.clone()}
-                        label={label_for(&translate, &props.locale, track, index)}
-                        icon={if chosen { "CheckMark" } else { "" }}
-                        class={if chosen { "tp__web-player-tracks__item active" } else { "tp__web-player-tracks__item" }}
-                        onclick={on_subtitle_picked.clone()}
-                    />
-                }
-            }) }
+            { subtitle_items(&translate, &props.locale, &props.tracks.subtitles, &on_subtitle_picked) }
         </PopupMenu>
     };
 

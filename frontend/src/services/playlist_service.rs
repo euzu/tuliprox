@@ -1006,7 +1006,7 @@ mod tests {
         use crate::services::RawResponse;
         use shared::model::{FieldError, TargetGroupOrderSaveResponse};
 
-        let raw = |status: u16, body: &str| RawResponse { status, body: body.to_string() };
+        let raw = |status: u16, body: &str| RawResponse { status, body: body.to_string(), retry_after_secs: None };
 
         assert_eq!(
             parse_group_order_save_response(&raw(200, r#"{"groups":["A","B"],"pending":true}"#)),

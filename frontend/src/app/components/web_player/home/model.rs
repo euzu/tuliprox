@@ -4,6 +4,7 @@ use super::super::{
         channel_label, headline, partition_recordings, recording_play_request, recording_progress_percent,
         RecordingFilter, RecordingProgressState,
     },
+    sports::LiveSportCard,
     titles::{PlayRequest, RequestGuard},
 };
 use crate::{error::Error, services::TitleKind};
@@ -24,16 +25,18 @@ pub enum HomeRowKind {
     ContinueWatching,
     Favourites,
     OnNow,
+    LiveSports,
     NewestMovies,
     NewestSeries,
     Recordings,
 }
 
 impl HomeRowKind {
-    pub const ORDER: [Self; 6] = [
+    pub const ORDER: [Self; 7] = [
         Self::ContinueWatching,
         Self::Favourites,
         Self::OnNow,
+        Self::LiveSports,
         Self::NewestMovies,
         Self::NewestSeries,
         Self::Recordings,
@@ -44,9 +47,10 @@ impl HomeRowKind {
             Self::ContinueWatching => 0,
             Self::Favourites => 1,
             Self::OnNow => 2,
-            Self::NewestMovies => 3,
-            Self::NewestSeries => 4,
-            Self::Recordings => 5,
+            Self::LiveSports => 3,
+            Self::NewestMovies => 4,
+            Self::NewestSeries => 5,
+            Self::Recordings => 6,
         }
     }
 
@@ -55,6 +59,7 @@ impl HomeRowKind {
             Self::ContinueWatching => "LABEL.WEB_PLAYER_HOME_CONTINUE",
             Self::Favourites => "LABEL.WEB_PLAYER_HOME_FAVOURITES",
             Self::OnNow => "LABEL.WEB_PLAYER_HOME_ON_NOW",
+            Self::LiveSports => "LABEL.WEB_PLAYER_HOME_LIVE_SPORTS",
             Self::NewestMovies => "LABEL.WEB_PLAYER_HOME_NEWEST_MOVIES",
             Self::NewestSeries => "LABEL.WEB_PLAYER_HOME_NEWEST_SERIES",
             Self::Recordings => "LABEL.WEB_PLAYER_RECORDINGS",
@@ -65,7 +70,7 @@ impl HomeRowKind {
 /// One generation guard per row. A newer load makes older answers of its own row stale, the others stay current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HomeRowGuards {
-    guards: [RequestGuard; 6],
+    guards: [RequestGuard; 7],
 }
 
 impl HomeRowGuards {
@@ -143,11 +148,19 @@ impl ShelfRow {
 /// The home shelves by kind, each loaded on its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomePageState {
-    rows: [ShelfRow; 6],
+    rows: [ShelfRow; 7],
 }
 
 impl Default for HomePageState {
-    fn default() -> Self { Self { rows: HomeRowKind::ORDER.map(|kind| ShelfRow::empty(kind, RowStatus::Loading)) } }
+    fn default() -> Self {
+        Self {
+            rows: HomeRowKind::ORDER.map(|kind| {
+                // Live sports only ever loads with the sports capability; without it the row stays hidden.
+                let status = if kind == HomeRowKind::LiveSports { RowStatus::Hidden } else { RowStatus::Loading };
+                ShelfRow::empty(kind, status)
+            }),
+        }
+    }
 }
 
 impl HomePageState {
@@ -332,6 +345,18 @@ impl HomeCardData {
         }
     }
 
+    /// One live sport: home against away as the title, the score below it.
+    pub fn from_live_sport(card: &LiveSportCard) -> Self {
+        Self {
+            title: card.title.clone(),
+            subtitle: card.subtitle.clone(),
+            image_url: card.image_url.clone(),
+            landscape: true,
+            channel: true,
+            progress_percent: None,
+        }
+    }
+
     pub fn from_recording(task: &RecordingTaskDto, dto: Option<&WatchProgressDto>) -> Self {
         Self {
             title: headline(task),
@@ -392,6 +417,12 @@ fn play_channel(channel: &UserLiveGuideChannelDto) -> HomeAction {
 /// One plain channel card, without a programme line.
 pub fn channel_entry(channel: &UserLiveGuideChannelDto) -> HomeCardEntry {
     HomeCardEntry::new(HomeCardData::from_channel(channel), play_channel(channel))
+}
+
+/// One live sport card: starts the first channel that shows the event.
+pub fn live_sport_entry(card: &LiveSportCard) -> HomeCardEntry {
+    let action = HomeAction::Play(PlayRequest::new(card.virtual_id, card.channel_name.clone(), None));
+    HomeCardEntry::new(HomeCardData::from_live_sport(card), action)
 }
 
 /// One on-now card, or `None` when no programme runs on the channel at `now`
@@ -641,7 +672,7 @@ mod tests {
         }
     }
 
-    fn state_with(statuses: [RowStatus; 6]) -> HomePageState {
+    fn state_with(statuses: [RowStatus; 7]) -> HomePageState {
         let mut state = HomePageState::default();
         for (kind, status) in HomeRowKind::ORDER.into_iter().zip(statuses) {
             state.row_mut(kind).status = status;
@@ -657,18 +688,23 @@ mod tests {
                 HomeRowKind::ContinueWatching,
                 HomeRowKind::Favourites,
                 HomeRowKind::OnNow,
+                HomeRowKind::LiveSports,
                 HomeRowKind::NewestMovies,
                 HomeRowKind::NewestSeries,
                 HomeRowKind::Recordings,
             ]
         );
         assert_eq!(HomeRowKind::OnNow.title_key(), "LABEL.WEB_PLAYER_HOME_ON_NOW");
+        assert_eq!(HomeRowKind::LiveSports.title_key(), "LABEL.WEB_PLAYER_HOME_LIVE_SPORTS");
+        assert_eq!(HomeRowKind::LiveSports.index(), 3);
+        assert_eq!(HomeRowKind::Recordings.index(), 6);
         assert_eq!(HomeRowKind::Recordings.title_key(), "LABEL.WEB_PLAYER_RECORDINGS");
 
         let state = state_with([
             RowStatus::Loaded(3),
             RowStatus::Loaded(0),
             RowStatus::Loaded(2),
+            RowStatus::Hidden,
             RowStatus::Hidden,
             RowStatus::Loaded(1),
             RowStatus::Hidden,
@@ -684,33 +720,46 @@ mod tests {
             RowStatus::Loaded(1),
             RowStatus::Loaded(2),
             RowStatus::Hidden,
+            RowStatus::Loaded(1),
             RowStatus::Loaded(0),
         ]);
         assert_eq!(
             state.visible_rows(),
-            vec![HomeRowKind::ContinueWatching, HomeRowKind::Favourites, HomeRowKind::OnNow, HomeRowKind::NewestMovies,]
+            vec![
+                HomeRowKind::ContinueWatching,
+                HomeRowKind::Favourites,
+                HomeRowKind::OnNow,
+                HomeRowKind::LiveSports,
+                HomeRowKind::NewestSeries,
+            ]
         );
 
         let state = state_with([
             RowStatus::Hidden,
             RowStatus::Loaded(0),
             RowStatus::Loaded(0),
+            RowStatus::Hidden,
             RowStatus::Loaded(0),
             RowStatus::Loaded(0),
             RowStatus::Hidden,
         ]);
         assert_eq!(state.visible_rows(), Vec::<HomeRowKind>::new());
+        // Without the sports capability the row starts hidden and stays out of the way.
+        assert_eq!(HomePageState::default().row(HomeRowKind::LiveSports).status, RowStatus::Hidden);
+        assert_eq!(HomePageState::default().row(HomeRowKind::OnNow).status, RowStatus::Loading);
     }
 
     #[test]
     fn empty_state_needs_every_row_settled_empty_or_hidden() {
         let empty = RowStatus::Loaded(0);
-        assert!(state_with([RowStatus::Hidden, empty, empty, empty, empty, empty]).shows_empty_state());
-        assert!(state_with([empty, empty, empty, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([RowStatus::Loading, empty, empty, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([RowStatus::Failed, empty, empty, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([RowStatus::Loaded(1), empty, empty, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([empty, empty, empty, empty, empty, RowStatus::Loading]).shows_empty_state());
+        let hidden = RowStatus::Hidden;
+        assert!(state_with([hidden, empty, empty, hidden, empty, empty, empty]).shows_empty_state());
+        assert!(state_with([empty, empty, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([RowStatus::Loading, empty, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([RowStatus::Failed, empty, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([RowStatus::Loaded(1), empty, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([empty, empty, empty, RowStatus::Loading, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([empty, empty, empty, empty, empty, empty, RowStatus::Loading]).shows_empty_state());
         assert!(!HomePageState::default().shows_empty_state());
     }
 
@@ -793,6 +842,27 @@ mod tests {
         assert!(search_has_results(&mixed));
         assert_eq!(mixed.channels[0].action, action_for_search_channel(&channel(1)));
         assert_eq!(mixed.series[0].action, HomeAction::OpenTitle { kind: TitleKind::Series, virtual_id: 9 });
+    }
+
+    #[test]
+    fn a_live_sport_card_shows_the_match_and_score_and_plays_its_channel() {
+        use crate::app::components::web_player::{LiveSportCard, PlayRequest};
+        let card = LiveSportCard {
+            title: "Home FC - Away FC".to_string(),
+            subtitle: Some("1 - 2".to_string()),
+            image_url: Some("https://img.example/home.png".to_string()),
+            virtual_id: 42,
+            channel_name: "Main TV".to_string(),
+            start: 100,
+        };
+        let entry = super::live_sport_entry(&card);
+        assert_eq!(entry.data.title, "Home FC - Away FC");
+        assert_eq!(entry.data.subtitle.as_deref(), Some("1 - 2"));
+        assert_eq!(entry.data.image_url.as_deref(), Some("https://img.example/home.png"));
+        assert!(entry.data.landscape);
+        assert!(entry.data.channel);
+        assert_eq!(entry.data.progress_percent, None);
+        assert_eq!(entry.action, HomeAction::Play(PlayRequest::new(42, "Main TV".to_string(), None)));
     }
 
     #[test]

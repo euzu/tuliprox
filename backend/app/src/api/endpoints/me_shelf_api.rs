@@ -2,6 +2,9 @@
 //! - `GET /favourites`: paged visible favourites of the caller, newest first
 //! - `PUT /favourites/{kind}/{virtual_id}`: add one favourite
 //! - `DELETE /favourites/{kind}/{virtual_id}`: remove one favourite
+//! - `GET /teams`: all favourite teams of the caller, newest first
+//! - `PUT /teams/{id}`: add or update one favourite team
+//! - `DELETE /teams/{id}`: remove one favourite team
 //! - `GET /continue`: unfinished titles and next episodes from watch progress, newest first
 
 use crate::{
@@ -26,8 +29,9 @@ use axum::{
 use shared::{
     model::{
         ContinueWatchingItemDto, M3uPlaylistItem, PlayerFavouriteItemDto, PlayerFavouriteKind, PlayerFavouritesPageDto,
-        PlaylistItemType, SeriesStreamDetailEpisodeProperties, StreamProperties, TargetType, UserLiveErrorDto,
-        VirtualId, WatchProgressDto, WatchProgressKind, XtreamCluster, XtreamPlaylistItem,
+        PlayerTeamDto, PlayerTeamRequest, PlaylistItemType, SeriesStreamDetailEpisodeProperties, StreamProperties,
+        TargetType, UserLiveErrorDto, VirtualId, WatchProgressDto, WatchProgressKind, XtreamCluster,
+        XtreamPlaylistItem,
     },
     utils::concat_path_leading_slash,
 };
@@ -43,6 +47,7 @@ use tuliprox_repository::{
     player_favourites_repository::{
         add_favourite, favourites_path, list_favourites, remove_favourite, FavouritesError,
     },
+    player_teams_repository::{add_team, list_teams, remove_team, teams_path, TeamsError},
     user_get_bouquet_filter,
     watch_progress_repository::{get_progress_list, watch_progress_path, MAX_PROGRESS_ENTRIES_PER_USER},
     xtream_get_item_for_stream_id, BPlusTreeQuery, M3uUserItemLookup, UserBouquetFilter, VirtualIdRecord,
@@ -53,6 +58,8 @@ const DEFAULT_FAVOURITES_LIMIT: usize = 100;
 const MAX_FAVOURITES_LIMIT: usize = 500;
 const DEFAULT_CONTINUE_LIMIT: usize = 20;
 const MAX_CONTINUE_LIMIT: usize = 50;
+const MAX_TEAM_NAME_CHARS: usize = 128;
+const MAX_TEAM_LEAGUE_CHARS: usize = 64;
 
 type Params = HashMap<String, String>;
 type ApiErr = (StatusCode, &'static str);
@@ -64,6 +71,8 @@ pub(super) fn me_shelf_api_router() -> Router<Arc<AppState>> {
         Router::new()
             .route("/favourites", get(get_me_shelf_favourites))
             .route("/favourites/{kind}/{virtual_id}", put(put_me_shelf_favourite).delete(delete_me_shelf_favourite))
+            .route("/teams", get(get_me_shelf_teams))
+            .route("/teams/{id}", put(put_me_shelf_team).delete(delete_me_shelf_team))
             .route("/continue", get(get_me_shelf_continue)),
     )
 }
@@ -110,6 +119,28 @@ fn parse_virtual_id_str(raw: &str) -> Result<u32, ApiErr> {
     Ok(parsed)
 }
 
+/// A favourite team id: ASCII alphanumerics and `:`, `.`, `_`, `-`, 1 to 128 chars.
+fn parse_team_id(raw: &str) -> Result<String, ApiErr> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 128
+        && raw.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'));
+    if valid {
+        Ok(raw.to_string())
+    } else {
+        Err((StatusCode::BAD_REQUEST, "invalid_team"))
+    }
+}
+
+/// One validated team text field (team name or league), trimmed.
+fn parse_team_field(value: &str, max_chars: usize) -> Option<String> {
+    let trimmed = value.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 || chars > max_chars || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn parse_limit(params: &Params, default_limit: usize, max_limit: usize) -> Result<usize, ApiErr> {
     match params.get("limit") {
         Some(raw) => {
@@ -140,6 +171,12 @@ fn resolve_user_favourites_path(app_state: &AppState, api_user: &ApiUserContext)
     let paths = app_state.app_config.paths.load();
     favourites_path(std::path::Path::new(&paths.config_path), &api_user.user.username)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_favourites"))
+}
+
+fn resolve_user_teams_path(app_state: &AppState, api_user: &ApiUserContext) -> Result<PathBuf, ApiErr> {
+    let paths = app_state.app_config.paths.load();
+    teams_path(std::path::Path::new(&paths.config_path), &api_user.user.username)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_teams"))
 }
 
 struct ResolvedDisplayItem {
@@ -832,6 +869,92 @@ pub async fn delete_me_shelf_favourite(
     }
 }
 
+/// Lists all favourite teams of the caller, newest first (at most 100, no paging).
+pub async fn get_me_shelf_teams(State(app_state): State<Arc<AppState>>, api_user: ApiUserContext) -> Response {
+    if let Err((status, code)) = ensure_web_player_enabled(&api_user) {
+        return error_response(status, code);
+    }
+    let teams_path = match resolve_user_teams_path(&app_state, &api_user) {
+        Ok(path) => path,
+        Err((status, code)) => return error_response(status, code),
+    };
+    let Ok(entries) = list_teams(&teams_path, &app_state.app_config.file_locks).await else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_teams");
+    };
+    let items: Vec<PlayerTeamDto> =
+        entries.into_iter().map(|e| PlayerTeamDto { id: e.id, name: e.name, league: e.league }).collect();
+    private_json_response(&items)
+}
+
+/// Adds or updates one favourite team of the caller.
+pub async fn put_me_shelf_team(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(id_raw): Path<String>,
+    Json(body): Json<PlayerTeamRequest>,
+) -> Response {
+    if let Err((status, code)) = ensure_web_player_enabled(&api_user) {
+        return error_response(status, code);
+    }
+    let id = match parse_team_id(&id_raw) {
+        Ok(id) => id,
+        Err((status, code)) => return error_response(status, code),
+    };
+    let (Some(name), Some(league)) =
+        (parse_team_field(&body.name, MAX_TEAM_NAME_CHARS), parse_team_field(&body.league, MAX_TEAM_LEAGUE_CHARS))
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_team");
+    };
+    let teams_path = match resolve_user_teams_path(&app_state, &api_user) {
+        Ok(path) => path,
+        Err((status, code)) => return error_response(status, code),
+    };
+
+    let app_config = Arc::clone(&app_state.app_config);
+    let username = api_user.user.username.clone();
+    match add_team(&teams_path, &app_state.app_config.file_locks, id, name, league, current_unix_secs(), move || {
+        app_config.get_target_for_username(&username).is_some()
+    })
+    .await
+    {
+        Ok(()) => no_content_response(),
+        Err(TeamsError::TooManyTeams) => error_response(StatusCode::CONFLICT, "too_many_teams"),
+        Err(TeamsError::UserNotFound) => error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_writing_teams"),
+    }
+}
+
+/// Removes one favourite team of the caller.
+pub async fn delete_me_shelf_team(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(id_raw): Path<String>,
+) -> Response {
+    if let Err((status, code)) = ensure_web_player_enabled(&api_user) {
+        return error_response(status, code);
+    }
+    let id = match parse_team_id(&id_raw) {
+        Ok(id) => id,
+        Err((status, code)) => return error_response(status, code),
+    };
+    let teams_path = match resolve_user_teams_path(&app_state, &api_user) {
+        Ok(path) => path,
+        Err((status, code)) => return error_response(status, code),
+    };
+
+    let app_config = Arc::clone(&app_state.app_config);
+    let username = api_user.user.username.clone();
+    match remove_team(&teams_path, &app_state.app_config.file_locks, id, move || {
+        app_config.get_target_for_username(&username).is_some()
+    })
+    .await
+    {
+        Ok(()) => no_content_response(),
+        Err(TeamsError::UserNotFound) => error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_writing_teams"),
+    }
+}
+
 /// Lists unfinished visible movies and episodes from the caller's watch progress, newest first.
 pub async fn get_me_shelf_continue(
     State(app_state): State<Arc<AppState>>,
@@ -920,7 +1043,7 @@ mod tests {
     use shared::{
         model::{
             ApiProxyConfigDto, ClusterFlags, InputType, M3uPlaylistItem, M3uTargetOutputDto, PlayerFeaturesDto,
-            PlaylistItemType, ProxyUserCredentialsDto, SeriesStreamDetailEpisodeProperties,
+            PlayerTeamDto, PlaylistItemType, ProxyUserCredentialsDto, SeriesStreamDetailEpisodeProperties,
             SeriesStreamDetailProperties, SeriesStreamProperties, StreamProperties, TargetUserDto, UUIDType, UserId,
             VirtualId, WatchProgressUpdateDto, WebAuthConfigDto, WebUiConfigDto, XtreamCluster, XtreamPlaylistItem,
             XtreamTargetOutputDto,
@@ -1168,6 +1291,27 @@ mod tests {
         (status, headers, body)
     }
 
+    async fn call_body(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        token: &str,
+        body: &str,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec();
+        (status, headers, bytes)
+    }
+
     #[tokio::test]
     async fn favourites_put_delete_idempotency_order_paging_and_filtering() {
         let target = make_target("main", 1, vec![xtream_output()], false);
@@ -1352,6 +1496,226 @@ mod tests {
         // Re-adding an existing favourite at 1000 still answers 204
         let (st_ok, _, _) = call(&app, Method::PUT, "/api/v1/me/shelf/favourites/live/1", &alice).await;
         assert_eq!(st_ok, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn teams_gate_validation_isolation_update_and_delete() {
+        let target = make_target("main", 1, vec![xtream_output()], false);
+        let users = vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![
+                user_dto("alice", true, true, None, None),
+                user_dto("bob", true, true, None, None),
+                user_dto("no_player", false, true, None, None),
+            ],
+        }];
+        let env = setup_env(vec![target], users);
+        let app = router(&env.app_state);
+        let alice = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+        let bob = create_jwt_api_user(&env.web_auth, "bob", UserId::api("bob")).unwrap();
+        let no_player = create_jwt_api_user(&env.web_auth, "no_player", UserId::api("no_player")).unwrap();
+        let kc = PlayerTeamDto {
+            id: "espn:football:12".to_string(),
+            name: "Kansas City Chiefs".to_string(),
+            league: "nfl".to_string(),
+        };
+
+        // Gate: without `web_player` every team route answers 403.
+        for (method, uri) in [
+            (Method::GET, "/api/v1/me/shelf/teams".to_string()),
+            (Method::DELETE, "/api/v1/me/shelf/teams/espn:football:12".to_string()),
+        ] {
+            let (st, _, body) = call(&app, method, &uri, &no_player).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&body).unwrap().error, "feature_disabled");
+        }
+        let (st, _, body) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/espn:football:12",
+            &no_player,
+            r#"{"name":"X","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&body).unwrap().error, "feature_disabled");
+
+        // Bad ids answer 400 `invalid_team` on PUT and DELETE.
+        let long_id = "a".repeat(129);
+        for uri in [
+            "/api/v1/me/shelf/teams/bad%20id".to_string(),
+            "/api/v1/me/shelf/teams/bad!id".to_string(),
+            format!("/api/v1/me/shelf/teams/{long_id}"),
+        ] {
+            let (st, _, body) = call_body(&app, Method::PUT, &uri, &alice, r#"{"name":"X","league":"nfl"}"#).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&body).unwrap().error, "invalid_team");
+            let (sd, _, bodyd) = call(&app, Method::DELETE, &uri, &alice).await;
+            assert_eq!(sd, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&bodyd).unwrap().error, "invalid_team");
+        }
+
+        // Bad bodies answer 400 `invalid_team`.
+        let bodies = [
+            r#"{"name":"","league":"nfl"}"#.to_string(),
+            r#"{"name":"   ","league":"nfl"}"#.to_string(),
+            format!(r#"{{"name":"{}","league":"nfl"}}"#, "a".repeat(129)),
+            format!(r#"{{"name":"X","league":"{}"}}"#, "l".repeat(65)),
+            r#"{"name":"X","league":""}"#.to_string(),
+            r#"{"name":"Bad\u0001Name","league":"nfl"}"#.to_string(),
+            r#"{"name":"X","league":"n\nfl"}"#.to_string(),
+            r#"{"name":"X"}"#.to_string(),
+        ];
+        for body_text in &bodies {
+            let (st, _, body) =
+                call_body(&app, Method::PUT, "/api/v1/me/shelf/teams/espn:football:12", &alice, body_text).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body_text}");
+            assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&body).unwrap().error, "invalid_team");
+        }
+
+        // Boundary lengths (128 name chars, 64 league chars) are accepted.
+        let boundary = format!(r#"{{"name":"{}","league":"{}"}}"#, "a".repeat(128), "l".repeat(64));
+        let (sb, _, _) =
+            call_body(&app, Method::PUT, "/api/v1/me/shelf/teams/espn:football:99", &alice, &boundary).await;
+        assert_eq!(sb, StatusCode::NO_CONTENT);
+        let (sd, _, _) = call(&app, Method::DELETE, "/api/v1/me/shelf/teams/espn:football:99", &alice).await;
+        assert_eq!(sd, StatusCode::NO_CONTENT);
+
+        // Alice stores one team; name and league are stored trimmed.
+        let (sp, _, _) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/espn:football:12",
+            &alice,
+            r#"{"name":"  Kansas City Chiefs  ","league":" nfl "}"#,
+        )
+        .await;
+        assert_eq!(sp, StatusCode::NO_CONTENT);
+        let (sg, hg, bg) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &alice).await;
+        assert_eq!(sg, StatusCode::OK);
+        assert_eq!(hg.get(header::CACHE_CONTROL).unwrap(), "private, no-store");
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bg).unwrap(), vec![kc.clone()]);
+
+        // Bob sees none of Alice's teams and stores his own under the same id.
+        let (sb2, _, bb2) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &bob).await;
+        assert_eq!(sb2, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bb2).unwrap(), Vec::new());
+        let bob_team = PlayerTeamDto {
+            id: "espn:football:12".to_string(),
+            name: "Bob Lions".to_string(),
+            league: "nfl".to_string(),
+        };
+        let (spb, _, _) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/espn:football:12",
+            &bob,
+            r#"{"name":"Bob Lions","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(spb, StatusCode::NO_CONTENT);
+        let (_, _, bb3) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &bob).await;
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bb3).unwrap(), vec![bob_team]);
+        let (_, _, bg2) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &alice).await;
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bg2).unwrap(), vec![kc.clone()], "isolated per user");
+
+        // Idempotent re-PUT keeps one entry; a changed name updates it.
+        let (sr, _, _) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/espn:football:12",
+            &alice,
+            r#"{"name":"Kansas City Chiefs","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(sr, StatusCode::NO_CONTENT);
+        let (_, _, br) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &alice).await;
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&br).unwrap(), vec![kc.clone()]);
+        let (su, _, _) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/espn:football:12",
+            &alice,
+            r#"{"name":"KC Chiefs","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(su, StatusCode::NO_CONTENT);
+        let kc_new = PlayerTeamDto { name: "KC Chiefs".to_string(), ..kc };
+        let (_, _, bu) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &alice).await;
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bu).unwrap(), vec![kc_new]);
+
+        // DELETE of an unknown team is 204; HEAD changes no state.
+        let (sud, _, _) = call(&app, Method::DELETE, "/api/v1/me/shelf/teams/espn:football:99", &alice).await;
+        assert_eq!(sud, StatusCode::NO_CONTENT);
+        let (sh, _, bh) = call(&app, Method::HEAD, "/api/v1/me/shelf/teams", &bob).await;
+        assert_eq!(sh, StatusCode::OK);
+        assert_eq!(bh, Vec::<u8>::new());
+        let (_, _, bb4) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &bob).await;
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bb4).unwrap().len(), 1);
+
+        let (sdel, _, _) = call(&app, Method::DELETE, "/api/v1/me/shelf/teams/espn:football:12", &alice).await;
+        assert_eq!(sdel, StatusCode::NO_CONTENT);
+        let (_, _, bdel) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &alice).await;
+        assert_eq!(serde_json::from_slice::<Vec<PlayerTeamDto>>(&bdel).unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn teams_409_at_100_entries() {
+        let target = make_target("main", 1, vec![xtream_output()], false);
+        let users = vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![user_dto("alice", true, true, None, None)],
+        }];
+        let env = setup_env(vec![target], users);
+        let teams_path = tuliprox_repository::player_teams_repository::teams_path(env.dir.path(), "alice").unwrap();
+        std::fs::create_dir_all(teams_path.parent().unwrap()).unwrap();
+        let initial: Vec<tuliprox_repository::player_teams_repository::FavouriteTeamEntry> = (1..=100u64)
+            .map(|i| tuliprox_repository::player_teams_repository::FavouriteTeamEntry {
+                id: format!("team-{i}"),
+                name: format!("Team {i}"),
+                league: "nfl".to_string(),
+                added_at: i,
+            })
+            .collect();
+        std::fs::write(&teams_path, serde_json::to_vec(&initial).unwrap()).unwrap();
+
+        let app = router(&env.app_state);
+        let alice = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+
+        let (st_conflict, _, body) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/team-101",
+            &alice,
+            r#"{"name":"Team 101","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(st_conflict, StatusCode::CONFLICT);
+        assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&body).unwrap().error, "too_many_teams");
+
+        // Re-adding and updating a known team at 100 still answers 204.
+        let (st_ok, _, _) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/team-1",
+            &alice,
+            r#"{"name":"Team 1","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::NO_CONTENT);
+        let (st_up, _, _) = call_body(
+            &app,
+            Method::PUT,
+            "/api/v1/me/shelf/teams/team-1",
+            &alice,
+            r#"{"name":"Team One","league":"nfl"}"#,
+        )
+        .await;
+        assert_eq!(st_up, StatusCode::NO_CONTENT);
+        let (_, _, body) = call(&app, Method::GET, "/api/v1/me/shelf/teams", &alice).await;
+        let items: Vec<PlayerTeamDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(items.len(), 100);
+        assert_eq!(items.iter().find(|t| t.id == "team-1").map(|t| t.name.as_str()), Some("Team One"));
     }
 
     #[tokio::test]

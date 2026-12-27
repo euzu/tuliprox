@@ -223,3 +223,48 @@ async fn failed_connect_uses_the_current_filter() {
     );
     assert_eq!(event_types(&current_batch(&manager).await), [StreamHistoryEventType::ConnectFailed]);
 }
+
+#[tokio::test]
+async fn failed_connect_records_the_country_of_the_viewer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let manager = create_test_connection_manager_with_geo_ip(
+        Some(&history_config(dir.path(), None)),
+        Some(GeoIp::test_new("NL")),
+    );
+    let mut info = make_stream_info("provider_1", "channel-8");
+    info.client_ip = "203.0.113.7".to_string();
+    info.country_code = None;
+    manager.record_connect_failed_with_provider_failure(
+        &info,
+        ConnectFailureReason::ProviderError,
+        FailureStage::FirstByte,
+        None,
+        None,
+        None,
+    );
+    let records = current_batch(&manager).await;
+    assert_eq!(records.iter().map(|record| record.country.as_deref()).collect::<Vec<_>>(), [Some("NL")]);
+}
+
+#[tokio::test]
+async fn only_a_forced_end_is_recorded_as_kicked() {
+    use shared::model::StreamEndedReason;
+
+    for (port, reason, expected) in [
+        (7111, StreamEndedReason::Stopped, DisconnectReason::ClientClosed),
+        (7112, StreamEndedReason::Kicked, DisconnectReason::ClientKicked),
+        (7113, StreamEndedReason::Preempted, DisconnectReason::ClientKicked),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = create_test_connection_manager_with_history(Some(&history_config(dir.path(), None)));
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let _registered = register(&manager, addr, &channel("News", 9), 9).await;
+        manager.release_user_sessions_with_reason(&addr, reason).await;
+        let records = current_batch(&manager).await;
+        assert_eq!(
+            records.iter().map(|record| record.disconnect_reason).collect::<Vec<_>>(),
+            [None, Some(expected)],
+            "{reason:?}"
+        );
+    }
+}

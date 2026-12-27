@@ -2,9 +2,23 @@
 
 ![tuliprox logo](https://github.com/user-attachments/assets/8ef9ea79-62ff-4298-978f-22326c5c3d02)
 
+[![Release](https://img.shields.io/github/v/release/euzu/tuliprox)](https://github.com/euzu/tuliprox/releases/latest)
+[![Docker pulls](https://img.shields.io/badge/docker_pulls-165k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
+[![Downloads](https://img.shields.io/github/downloads/euzu/tuliprox/total)](https://github.com/euzu/tuliprox/releases)
+[![Stars](https://img.shields.io/github/stars/euzu/tuliprox?style=flat)](https://github.com/euzu/tuliprox/stargazers)
+[![CI](https://img.shields.io/github/actions/workflow/status/euzu/tuliprox/ci.yaml?branch=develop&label=CI)](https://github.com/euzu/tuliprox/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/github/license/euzu/tuliprox)](https://github.com/euzu/tuliprox/blob/develop/LICENSE)
+
+**All your sources. One clean catalog. Every player - and your browser.**
+
 tuliprox is a self-hosted media gateway for people who run their own IPTV, media-server, and music setups.
-It imports authorized sources, cleans up and reshapes the catalog, enforces who may watch what, and publishes
-the result in the formats your players already understand - from one service with a complete Web UI.
+It imports authorized sources, cleans up and reshapes the catalog, decides who may watch what, and publishes
+the result in the formats your players already understand. Live TV, movies, series, recordings, and music also
+play right in the browser. One service, one Web UI, no database to run.
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/31a4d739-7ff5-40e0-b2bd-ed9bccc5ecd9" alt="Home page of the web player" width="900">
+</p>
 
 > **Legal Notice**
 >
@@ -15,37 +29,121 @@ the result in the formats your players already understand - from one service wit
 
 ## Highlights
 
+- **Watch in the browser** - live TV with a programme guide, movies, series, sports, recordings, and past programmes,
+  on the desktop and on the phone, without installing an app.
+- **Go on where you stopped** - start a film in the browser and go on in a supported app on the TV, or the other way round.
 - **One gateway for every source** - Xtream, M3U, Stalker/Ministra, Plex, Emby, Jellyfin, Silo, local media,
   staged catalogs, and plugin inputs in one place.
 - **One catalog, every output** - publish the same processed playlist as M3U, Xtream Codes API, HDHomeRun,
   STRM, or Subsonic without maintaining separate setups.
-- **Local music and radio** - scan a music library, serve it over Subsonic/OpenSubsonic, and play
-  it as internet radio stations.
-- **Configuration in the browser** - a setup wizard and editors for every setting; YAML stays available
+- **Streams that keep running** - failover groups switch a running stream to the next source, and shared streams,
+  limits, and priorities get the most out of every provider connection.
+- **Your own music, radio, and TV channels** - serve a music library to Subsonic apps, and turn local files into
+  radio stations and 24/7 TV channels.
+- **Set up in the browser** - a setup wizard and an editor for every setting; YAML stays available
   but is never required.
-- **Provider slots under control** - shared streams, connection limits, priorities, and failover keep
-  limited provider capacity predictable.
 - **Extensible without forking** - sandboxed WebAssembly plugins and an optional MCP server for AI assistants.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/b435946c-2f61-4278-aa7e-e6ba103fccd4">
+        <img src="https://github.com/user-attachments/assets/b435946c-2f61-4278-aa7e-e6ba103fccd4" alt="Live TV with guide"></a><br>Live TV with guide
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/7c202251-b29d-42e8-a139-309fc9b869ca">
+        <img src="https://github.com/user-attachments/assets/7c202251-b29d-42e8-a139-309fc9b869ca" alt="Sports"></a><br>Sports
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/942c11ff-54ac-4146-97cb-0850ed77fa7c">
+        <img src="https://github.com/user-attachments/assets/942c11ff-54ac-4146-97cb-0850ed77fa7c" alt="Movies"></a><br>Movies
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/fb7aa9bf-e2db-4927-9def-2922bc974171">
+        <img src="https://github.com/user-attachments/assets/fb7aa9bf-e2db-4927-9def-2922bc974171" alt="Series"></a><br>Series
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/c6a8d285-8db5-4ccf-8377-8200b1211461">
+        <img src="https://github.com/user-attachments/assets/c6a8d285-8db5-4ccf-8377-8200b1211461" alt="Category selection"></a><br>Category selection
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/3dd6ce9e-b849-4cfb-96b8-43e628cc675e">
+        <img src="https://github.com/user-attachments/assets/3dd6ce9e-b849-4cfb-96b8-43e628cc675e" alt="Category order"></a><br>Category order
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/7e57d2e3-66bb-4899-b3c9-027d2343a8b9">
+        <img src="https://github.com/user-attachments/assets/7e57d2e3-66bb-4899-b3c9-027d2343a8b9" alt="Source editor"></a><br>Source editor
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/9d128da5-4248-41da-b22a-bfca4eafaa6f">
+        <img src="https://github.com/user-attachments/assets/9d128da5-4248-41da-b22a-bfca4eafaa6f" alt="Running streams"></a><br>Running streams
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/97ad7979-bfdb-4199-8d07-63c7d19d8c9e">
+        <img src="https://github.com/user-attachments/assets/97ad7979-bfdb-4199-8d07-63c7d19d8c9e" alt="Target analytics"></a><br>Target analytics
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/26d65135-e9ac-43f2-a723-477beba0437e">
+        <img src="https://github.com/user-attachments/assets/26d65135-e9ac-43f2-a723-477beba0437e" alt="Programme guide"></a><br>Programme guide
+    </td>
+  </tr>
+</table>
+
+The pictures show made-up channels, titles and teams.
 
 ## At a glance
 
 | Area | What tuliprox gives you |
 | :--- | :--- |
+| Web player | Live TV, guide, movies, series, sports, recordings, archive, resume, favourites, phone layout |
 | Web UI | Setup wizard, editors for every setting, dashboard, playlist explorer, live logs |
 | Inputs | Xtream, M3U, Stalker, Plex, Emby, Jellyfin, Silo, local libraries, music, radio, plugins |
 | Outputs | M3U/M3U8, Xtream Codes API, HDHomeRun, STRM, Subsonic/OpenSubsonic |
 | Music | Local music catalog, Subsonic `/rest`, Web UI player, metadata editing, Deezer and MusicBrainz lookups (optional) |
-| Radio | Internet radio stations over HLS and MPEG-TS |
+| Radio and TV channels | Radio stations and 24/7 TV channels from local files, over HLS and MPEG-TS |
 | Processing | Filtering, mapping DSL, sorting, bulk edits, per-item overrides, EPG matching, curation |
 | Streaming | Reverse proxy and redirects, shared MPEG-TS/HLS, cache and prefetch, catchup, failover groups |
 | Users | Multi-user gateway, plans, connection limits, priorities, categories, network policies, RBAC |
-| Player API | Personal stream management, source switching, DVR, resume watching, live events |
+| Player API | Personal stream management, source switching, DVR, resume watching, delta updates, live events |
 | Plugins and AI | Sandboxed WebAssembly plugins, marketplace, SDK, optional MCP server |
-| Operations | REST API, scheduler, health probes, notifications, QoS, stream history, recording manager |
+| Operations | REST API, scheduler, job queues, health probes, notifications, QoS, stream history, recording manager |
 | Storage | Embedded B+Tree engine with WAL - no external database required |
 | Deployment | Single Docker image (amd64/arm64), Compose templates, Raspberry Pi, NAS, VPS |
 
 ## Features
+
+### Web player
+
+A player for your users, built into the Web UI. Switch it on per user or per plan with `player_features.web_player`.
+
+- **Home page** - unfinished titles first, then favourites, what is on TV now, new movies and series, and the newest
+  recordings, with one search over everything.
+- **Live TV** - groups, an "All" view, channel search, and a programme guide you can use with the keyboard. In full
+  screen the channel list lies over the picture, and a swipe changes the channel on a phone.
+- **Past programmes** - on channels with an archive, go back day by day in the guide, click a programme, and jump to
+  any point of it.
+- **Movies and series** - posters with details and similar titles, sorted by title, rating, year, or date added. The
+  next episode starts by itself.
+- **Sports** - today's games with scores, their channels, and your favourite teams first, with the
+  [Matchday](docs/src/plugins/matchday.md) plugin.
+- **Recordings** - watch finished recordings and go on where you left them.
+- **Plays what browsers normally refuse** - MKV films and unsupported sound are converted while they play. The picture
+  is never re-encoded, so this needs little CPU.
+- **Finds a source that works** - if the browser cannot play one source of a failover group, the next one is tried.
+  Users with the right to do so choose the source themselves.
+- **Your languages** - choose the sound track and subtitles once, and the player remembers them.
+- **Full control for the operator** - `web_player.max_streams` limits the streams, and administrators can open the
+  player as any user who may use it.
 
 ### Web UI and configuration
 
@@ -56,8 +154,8 @@ Everything can be set up and operated in the browser; the YAML files are written
   selection, batch editing, and bouquet whitelist/blacklist editing.
 - **Media server block** - pick Plex, Emby, Jellyfin, or Silo and only that server's fields appear.
 - **Failover Groups editor** - review automatic groups, correct them, and build your own.
-- **Mappings editor** - edit the YAML files behind `mapping_path` in the browser, with a live check of the
-  complete mapping set before saving.
+- **Mappings and Templates editors** - create, edit, and organize the YAML files in the browser, with coloured syntax,
+  a live check before saving, and a test run that shows what a mapping changes.
 - **Editors for every area** - main settings, reverse proxy and streaming, connection admission,
   schedules, messaging templates, recordings, metadata and probing, HDHomeRun, logging, Web UI, MCP,
   and the panel API.
@@ -65,13 +163,17 @@ Everything can be set up and operated in the browser; the YAML files are written
   clusters, network policies, groups, and permission grants.
 - **Plugin Manager** - marketplace with capability review, updates, settings forms, per-plugin logs,
   and plugin-provided pages and panels.
-- **Dashboard** - backend status, active streams, system metrics, provider capacity, and live graphs.
+- **Dashboard** - backend status, active streams, system metrics, provider capacity, live graphs, what is new, and the
+  provider accounts and users that expire soon.
+- **Streams and connections** - who watches what, from where, and with which player, plus the used and free connections
+  of every provider account.
+- **Play from the lists** - open a channel, movie, or episode right from the Explorer or the streams view.
 - **Health banner and maintenance card** - capacity and backend state at a glance, and input
   maintenance from the dashboard with a remark.
 - **Update view and Update Details** - per-input actions (Update, Refresh, Force Update, Rescan),
   affected-target selection, quality-guard results, processing order, and failure classification.
-- **Playlist Explorer** - tree and gallery views, EPG timeline, and text, regex, and field-scoped search
-  over every target.
+- **Playlist Explorer** - tree and gallery views, EPG timeline, text, regex, and field-scoped search
+  over every target, and publishing of single channels.
 - **Manual item overrides** - correct single channels, movies, or series for one input or one target,
   with validation, conflict checks, and orphan cleanup.
 - **Playlist Stats** - per-target counts, input-to-output ratios, largest groups, catchup channels,
@@ -92,7 +194,7 @@ Different upstream technologies feed one catalog, so downstream players never ne
 - **Stalker and Ministra** - full portal catalogs with MAC, credential, or combined authentication,
   configurable MAG profiles, `create_link` playback resolution, resumable refreshes, and per-alias config.
 - **Plex, Emby, Jellyfin, and Silo** - import selected movie and TV libraries as their own categories,
-  with protected playback and artwork resolved through tuliprox.
+  turn collections into groups, with protected playback and artwork resolved through tuliprox.
 - **Plugin inputs** - for example the official `youtube-input` plugin for YouTube channels, playlists,
   and live streams, plus any source added as a WebAssembly plugin.
 - **Local Media Library** - scan movies and series from disk recursively, with automatic classification,
@@ -135,7 +237,7 @@ and the `library`/`music_library` inputs.
 
 ### Metadata, EPG, and stream intelligence
 
-- **Multi-source EPG** - prioritized sources, named sources shared by several inputs, automatic provider
+- **Multi-source EPG** - define a guide once and use it for several inputs, with priorities, automatic provider
   EPG URLs, ICS/iCalendar converted to XMLTV programmes, and schedules that refresh only the guides.
 - **Smart EPG matching** - fuzzy matching between playlist and EPG channels, with normalization,
   optional clearing of invalid IDs, logo overrides, authenticated image proxying, and an in-memory cache.
@@ -202,7 +304,8 @@ Generate several output types from the same processed source at the same time.
 tuliprox manages stream delivery instead of only converting playlists.
 
 - **Reverse proxy and redirect modes** - hide provider URLs behind tuliprox, or deliver directly where
-  overhead matters more; the choice is available per target and per user.
+  overhead matters more; the choice is available per target, per user, and by the network of the player.
+- **Signed redirects** - sign redirect URLs so that your own origin or CDN can check them without provider credentials.
 - **Shared MPEG-TS and HLS sessions** - several viewers reuse one upstream stream or one server-side
   HLS session while keeping individual leases and accounting.
 - **HLS cache, prefetch, and recovery** - manifests, init maps, and segments fetched once and served
@@ -233,6 +336,7 @@ tuliprox manages stream delivery instead of only converting playlists.
 - **Accounts at scale** - provider aliases and CSV batch configuration, with per-account tracking.
 - **Update quality guards** - per-cluster guards for Xtream, Stalker, and M3U reject suspicious
   live/VOD/series refreshes and keep the last accepted data, reported separately from technical failures.
+- **Streams come first** - on Linux playlist updates run with a low priority, so running streams stay smooth on small servers.
 - **Parallel where safe** - independent inputs update in parallel while sequential groups protect
   providers that must not be refreshed concurrently; Xtream expiry refresh is throttled, and Stalker
   capability knowledge is reused inside a client session.
@@ -259,7 +363,7 @@ One instance can serve several virtual endpoints with different access per user.
 
 - **Authentication** - Argon2 password hashing, JWTs with password-version tracking, sign-in throttling
   by address and username, persistent token revocation, and auth audit events.
-- **Request protection** - per-IP rate limiting, configurable Content Security Policy, and a mandatory
+- **Request protection** - per-IP rate limiting, trusted proxies, configurable Content Security Policy, and a mandatory
   rewrite secret for stable resource URLs in reverse-proxy mode.
 - **Network restrictions** - per-user IPv4/IPv6 CIDR rules and GeoIP country restrictions with secure
   deny behavior when GeoIP data is unavailable (configurable).
@@ -274,6 +378,7 @@ One instance can serve several virtual endpoints with different access per user.
   preview/test rendering of Handlebars templates.
 - **Playlist change tracking** - alerts when channels in groups you care about appear, disappear, or
   change, filtered by your own group patterns.
+- **Expiry reminders** - messages about accounts and users that expire soon, one by one or as a daily summary.
 - **Operational events** - provider failures, exhausted pools, priority fallback, connection denial,
   auth activity, reload and task failures, recording lifecycle, and disk alerts with warning/critical
   thresholds, plus event statistics for troubleshooting.
@@ -286,6 +391,7 @@ One instance can serve several virtual endpoints with different access per user.
 - **Managed recording library** - record live channels through tuliprox with scheduled and recurring
   rules, conflict preview, provider-aware scheduling, and queue operations (pause, resume, retry,
   edit, cancel).
+- **Failover for recordings** - a recording of a failover group moves to the next source when its source ends or stalls.
 - **Retention and quotas** - automatic cleanup by age, count, and disk space, per-user quotas, and a
   configurable container format, with hot-reloadable configuration and lifecycle notifications.
 - **Crash-safe operation** - startup reconciliation, protected media paths with containment checks,
@@ -311,8 +417,8 @@ External IPTV players can use gateway features with personal tokens, without adm
 - **Personal DVR tiers** - plan- and user-configurable levels (`none`, `read`, `private`, `shared`),
   quotas, concurrency limits, deduplicated captures, recurring weekly rules, and completed recordings
   listed as a `Recordings` VOD category in any Xtream player.
-- **Resume watching and live events** - per-user progress with automatic `watched` detection, plus a
-  personal WebSocket for stream-ended, failover-switch, recording-finished, and resync events.
+- **Resume watching and live events** - one "continue watching" list for apps and the web player, with automatic
+  `watched` detection, plus a personal WebSocket for stream-ended, failover-switch, recording-finished, and resync events.
 - **Developer specification** - guide and OpenAPI 3.1 file for building players on these interfaces
   ([Player and Integration API](docs/src/player-api.md),
   [OpenAPI](docs/src/api/tuliprox-integration-api.openapi.yaml)).
@@ -340,8 +446,8 @@ External IPTV players can use gateway features with personal tokens, without adm
 - **Embedded storage** - versioned 4 KiB slotted-page B+Tree with checksums, adaptive LZ4 compression,
   mmap streaming scans, WAL-protected updates, atomic publication, legacy migration, sorted indexes,
   string interning, and compaction - no PostgreSQL, MySQL, MongoDB, or Redis required.
-- **Scheduling and automation** - cron-based playlist updates and library scans with optional target
-  selection, startup updates, config file watching with hot reload, playlist/provider caching,
+- **Scheduling and automation** - cron-based playlist updates, guide updates, and library scans with optional target
+  selection, job queues you can watch and pause, startup updates, config file watching with hot reload, playlist/provider caching,
   staged-input processing, dependency-aware parallel updates, and the panel API for provisioning.
 - **Management interfaces** - REST API for configuration, processing, transfers, recordings, status,
   stream history, QoS, and system information (JSON and CBOR on supported endpoints), plus CLI
@@ -361,7 +467,8 @@ External IPTV players can use gateway features with personal tokens, without adm
 ## Who tuliprox is for
 
 - **IPTV enthusiasts** - merge providers, normalize names, groups, logos, and EPG, keep only the
-  content you want, share limited provider slots, and configure everything in the Web UI.
+  content you want, share limited provider slots, and watch the result in the browser or in your favourite app.
+- **Families and shared homes** - every user gets their own channels, favourites, recordings, and watch progress.
 - **Self-hosters and homelab users** - one container without a database stack, on a Raspberry Pi, NAS,
   VPS, or home server, with VPN/SOCKS5 routing and health, capacity, disk, and notification monitoring.
 - **Multi-user setups** - several virtual endpoints from one instance, with per-user targets, plans,
@@ -437,6 +544,7 @@ The detailed documentation lives in Markdown under `docs/` and renders as a stat
   [Playlist Overrides](docs/src/configuration/playlist-overrides.md),
   [Metadata Update](docs/src/configuration/metadata-update.md),
   [Mapping and Templates](docs/src/configuration/template.md),
+  [Failover Groups](docs/src/configuration/failover-groups.md),
   [Player and Integration API](docs/src/player-api.md),
   [Delta Updates for Playlists](docs/src/player-api-delta.md)
 - [Examples and Recipes](docs/src/examples-recipes.md),
@@ -470,6 +578,10 @@ Questions, ideas, feedback, and contributions are welcome.
 Yes. Sources, targets, users, mappings, failover groups, schedules, notifications, recordings,
 plugins, music, and radio can all be set up in the browser.
 
+**Can I watch in the browser?**
+Yes. Users with the web player right get live TV with a guide, movies, series, and recordings in the browser, on the
+desktop and on the phone. Administrators can open the player as one of these users.
+
 **Do I need a database server?**
 No. tuliprox stores everything in its own embedded storage engine; it runs as a single binary
 or container.
@@ -481,8 +593,8 @@ Subsonic/OpenSubsonic music clients such as Symfonium and Feishin. Plex, Emby, J
 can also be used as sources.
 
 **Can it serve my local music, radio, and channels?**
-Yes. Scan a music directory and serve it over Subsonic and the Web UI player, and turn catalog filters
-into always-on radio stations over HLS and MPEG-TS.
+Yes. Scan a music directory and serve it over Subsonic and the Web UI player, turn catalog filters
+into always-on radio stations, and build 24/7 TV channels from your own movies and series.
 
 **What happens when a provider fails during playback?**
 Provider URLs fail over automatically, and failover groups switch a running live stream to another
