@@ -147,7 +147,8 @@ impl<S: Stream<Item = Result<Bytes, StreamError>> + Unpin> Stream for PermitBody
         }
         if self.ended.load(Ordering::SeqCst) {
             self.as_mut().finish();
-            return Poll::Ready(None);
+            // An error, not a normal end: neither the client nor the cache may take the part for the whole.
+            return Poll::Ready(Some(Err(StreamError::Stream("upstream sent no data".to_string()))));
         }
         let Some(inner) = self.inner.as_mut() else {
             return Poll::Ready(None);
@@ -172,6 +173,10 @@ impl<S: Stream<Item = Result<Bytes, StreamError>> + Unpin> Stream for PermitBody
             Poll::Pending => {
                 if let Ok(mut slot) = self.waker.lock() {
                     *slot = Some(cx.waker().clone());
+                }
+                // The watcher may have ended the transfer before the waker was stored.
+                if self.ended.load(Ordering::SeqCst) {
+                    cx.waker().wake_by_ref();
                 }
                 Poll::Pending
             }
@@ -892,7 +897,7 @@ mod permit_tests {
         // No byte for the idle timeout: the transfer ends and frees the permit.
         tokio::time::advance(RESOURCE_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
         pump().await;
-        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(None)), "idle transfer ends");
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Err(_)))), "idle transfer ends with an error");
         assert_eq!(semaphore.available_permits(), 1, "idle end releases the permit exactly once");
         assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(None)));
         assert_eq!(semaphore.available_permits(), 1);

@@ -11,6 +11,12 @@
   also list `get-player-standings`, a *Games*/*Tables* switch heads the page: the cached table of the chosen league in
   its provider groups, with the note legend and the update time and a star per row as on the cards. A team name in a
   table or on a card opens the team's season inside the page when `get-player-team-season` is listed too.
+- Fixed: the sports tables and team seasons fit narrow pages. Number heads share the end edge of their values, the
+  fixed team cell holds logo, abbreviation and star behind an opaque background, one team button shows the full name
+  or the abbreviation, and tables stay at a readable width. The difference column reads +/- for every sport, a league
+  with only a playoff seed fills its rank column with the seed, and a table without any rank leaves the column out.
+  Season rows show the own team's score first with a win, loss or draw mark, and the season head stays at the top
+  while scrolling.
 - **Matchday player answer with league list and team keys.** `get-player-events` now lists every league it reads under
   `leagues` (code, name, short name and logo, also for a league without an event in the range) and carries the stable team
   key as the `id` of `home` and `away`. The same club keys alike in its league and in a cup.
@@ -52,6 +58,7 @@
   hand every web player on this stream goes on with the new source.
 - Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web
   UI, and count at once, also with `config_hot_reload` off.
+- Fixed: a picture whose download broke off is no longer kept in the resource cache as a cut picture.
 - Fixed: deleting a user runs every cleanup step even when one file cannot be removed, reports all failures together, and
   still sends the deletion event. A new account with the same name clears leftover settings, watch progress, favourites and
   teams first and is refused when a leftover cannot be cleared, so it never inherits the deleted account's data.
