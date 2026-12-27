@@ -3,7 +3,7 @@
 ![tuliprox logo](https://github.com/user-attachments/assets/8ef9ea79-62ff-4298-978f-22326c5c3d02)
 
 [![Release](https://img.shields.io/github/v/release/euzu/tuliprox)](https://github.com/euzu/tuliprox/releases/latest)
-[![Docker pulls](https://img.shields.io/badge/docker_pulls-165k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
+[![Docker pulls](https://img.shields.io/badge/docker_pulls-166k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
 [![Downloads](https://img.shields.io/github/downloads/euzu/tuliprox/total)](https://github.com/euzu/tuliprox/releases)
 [![Stars](https://img.shields.io/github/stars/euzu/tuliprox?style=flat)](https://github.com/euzu/tuliprox/stargazers)
 [![CI](https://img.shields.io/github/actions/workflow/status/euzu/tuliprox/ci.yaml?branch=develop&label=CI)](https://github.com/euzu/tuliprox/actions/workflows/ci.yaml)
@@ -98,9 +98,15 @@ play right in the browser. One service, one Web UI, no database to run.
     </td>
   </tr>
   <tr>
-    <td align="center" colspan="2">
+    <td align="center" width="50%">
+      <a href="https://github.com/user-attachments/assets/b60d60d4-6b95-4583-b76b-478854c224b6">
+        <img src="https://github.com/user-attachments/assets/b60d60d4-6b95-4583-b76b-478854c224b6" alt="Setup wizard, Easy mode"></a>
+      <br>Setup wizard, Easy mode
+    </td>
+    <td align="center" width="50%">
       <a href="https://github.com/user-attachments/assets/9077007f-d04f-4227-bbab-5290131f53d5">
-        <img src="https://github.com/user-attachments/assets/9077007f-d04f-4227-bbab-5290131f53d5" alt="Setup wizard" width="50%"></a><br>Setup wizard
+        <img src="https://github.com/user-attachments/assets/9077007f-d04f-4227-bbab-5290131f53d5" alt="Setup wizard, Expert mode"></a>
+      <br>Setup wizard, Expert mode
     </td>
   </tr>
 </table>
