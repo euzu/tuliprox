@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Explorer next to EPG in the sidebar.** *Explorer* and *Metadata queue* changed places, so *Explorer* and *EPG* are
+  neighbours.
 - **Plugin runtime update.** wasmtime moves to 50.0.5, which closes several security holes in the plugin sandbox, among
   them RUSTSEC-2026-0634 and RUSTSEC-2026-0637.
 - **Favourite teams on the shelf.** Users with `web_player` can save up to 100 favourite teams under
