@@ -1,7 +1,8 @@
 use super::playlist_mem_cache::PlaylistStorageState;
 use crate::{
     bplustree::{
-        get_file_path_for_db_index, BPlusTree, BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeUpdate, IndexSnapshot,
+        get_file_path_for_db_index, BPlusTree, BPlusTreeBulkWriter, BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeUpdate,
+        IndexSnapshot,
     },
     error_macros::{await_playlist_write, cant_read_result, cant_write_result},
     m3u_playlist_iterator::M3uPlaylistM3uTextIterator,
@@ -877,11 +878,14 @@ pub async fn persist_input_m3u_playlist(
                 m3u_path_clone.display()
             );
         }
-        let mut tree = BPlusTree::new();
-        for m3u in &playlist_items {
-            tree.insert(m3u.provider_id.clone(), m3u.clone());
-        }
-        tree.store(&m3u_path_clone).map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path_clone, err))?;
+        let write_items = || {
+            let mut writer = BPlusTreeBulkWriter::try_new(&m3u_path_clone)?;
+            for m3u in &playlist_items {
+                writer.push(Arc::clone(&m3u.provider_id), m3u)?;
+            }
+            writer.finish(BPlusTreeMetadata::Empty)
+        };
+        write_items().map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path_clone, err))?;
 
         let mut indexed_urls: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::new();
         let mut index_url = |url: &Arc<str>| {
@@ -906,14 +910,10 @@ pub async fn persist_input_m3u_playlist(
             }
         }
 
-        let mut stream_url_index = BPlusTree::new();
-        for (identity, url) in indexed_urls {
-            if let Some(url) = url {
-                stream_url_index.insert(identity, url);
-            }
-        }
-        stream_url_index
-            .store(&stream_url_index_path)
+        let mut stream_urls: Vec<(Arc<str>, Arc<str>)> =
+            indexed_urls.into_iter().filter_map(|(identity, url)| url.map(|url| (identity, url))).collect();
+        stream_urls.sort_unstable();
+        BPlusTree::store_sorted(&stream_url_index_path, BPlusTreeMetadata::Empty, stream_urls)
             .map_err(|err| cant_write_result!(RepositoryM3u, "m3u stream URL index", &stream_url_index_path, err))?;
         Ok(())
     })

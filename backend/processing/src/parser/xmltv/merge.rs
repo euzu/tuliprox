@@ -20,11 +20,6 @@ use tuliprox_core::{
 use tuliprox_parser::ics;
 use tuliprox_repository::BPlusTreeQuery;
 
-/// Channels per `BPlusTree` write batch. Sized so the in-flight batch + its
-/// prepared references stay under 1 MiB on the typical 100-KiB-per-channel
-/// EPG feed. This is an educated guess; profile-driven tuning is fine.
-pub(super) const EPG_DISK_BATCH_SIZE: usize = 100;
-
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) enum XmlTagType {
     Ignored,

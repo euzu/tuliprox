@@ -2,12 +2,11 @@ use super::{
     preserve_details_input_xtream_playlist_cluster_to_disk, publish_staged_file_same_directory,
     save_xtream_categories_to_file, xtream_get_file_path, PreserveDetailsOutcome, XtreamClusterPublishBatchResult,
     XtreamClusterPublishOutcome, XtreamClusterQualityPolicy, XtreamClusterRefreshRequest, XtreamRefreshPaths,
-    BATCH_SIZE,
 };
 use crate::{
     bplustree::{
-        publish_staged_database, BPlusTree, BPlusTreeError, BPlusTreeQuery, BPlusTreeStagingArtifacts, BPlusTreeUpdate,
-        FlushPolicy,
+        publish_staged_database, BPlusTreeBulkWriter, BPlusTreeError, BPlusTreeMetadata, BPlusTreeQuery,
+        BPlusTreeStagingArtifacts,
     },
     storage::{ensure_input_storage_path, XtreamRefreshGenerationGuard},
 };
@@ -31,6 +30,9 @@ use tuliprox_core::{
     utils::{remove_file_if_exists, request::DynReader, FileWriteGuard},
 };
 use tuliprox_parser::xtream;
+
+/// Parsed items that may wait for the disk writer.
+const PARSED_ITEM_QUEUE: usize = 2000;
 
 /// Quality decisions recorded for one staged cluster.
 ///
@@ -234,7 +236,7 @@ pub(super) async fn stage_input_xtream_playlist_cluster_to_disk_with_operations(
     let refresh_lease = XtreamRefreshLease::new(XtreamRefreshPaths::new(&storage_path, cluster)?)?;
 
     // Channel for transferring items from Parser (Async Task) to Consumer (Blocking Task)
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<XtreamPlaylistItem>(BATCH_SIZE * 2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<XtreamPlaylistItem>(PARSED_ITEM_QUEUE);
     let input_clone = input.clone();
 
     // 1. Parser Task: Runs the async parsing logic
@@ -266,23 +268,14 @@ pub(super) async fn stage_input_xtream_playlist_cluster_to_disk_with_operations(
     let consumer_task = tokio::task::spawn_blocking(move || {
         let staging_path = &consumer_lease.paths().staging_database;
 
-        BPlusTree::<u32, XtreamPlaylistItem>::new().store(staging_path).map_err(|error| {
+        let staging_error = |step: &str, error: std::io::Error| {
             TuliproxError::RepositoryXtream(format!(
-                "Failed to initialize staging Xtream tree {} for {cluster}: {error}",
+                "Failed to {step} staging Xtream tree {} for {cluster}: {error}",
                 staging_path.display()
             ))
-        })?;
-
-        let mut tree: BPlusTreeUpdate<u32, XtreamPlaylistItem> = BPlusTreeUpdate::try_new_with_backoff(staging_path)
-            .map_err(|error| {
-                TuliproxError::RepositoryXtream(format!(
-                    "Failed to open staging Xtream tree {} for {cluster}: {error}",
-                    staging_path.display()
-                ))
-            })?;
-        tree.set_flush_policy(FlushPolicy::Batch);
-
-        let mut buffer = Vec::with_capacity(BATCH_SIZE);
+        };
+        let mut writer = BPlusTreeBulkWriter::<u32, XtreamPlaylistItem>::try_new(staging_path)
+            .map_err(|error| staging_error("create", error))?;
         let mut seen_groups: HashSet<String> = HashSet::new();
         let mut item_count = 0_usize;
 
@@ -292,61 +285,9 @@ pub(super) async fn stage_input_xtream_playlist_cluster_to_disk_with_operations(
             if !seen_groups.contains(item.group.as_ref()) {
                 seen_groups.insert(item.group.to_string());
             }
-            buffer.push(item);
-            if buffer.len() >= BATCH_SIZE {
-                let batch: Vec<(&u32, &XtreamPlaylistItem)> = buffer.iter().map(|i| (&i.provider_id, i)).collect();
-                let prepared =
-                    BPlusTreeUpdate::<u32, XtreamPlaylistItem>::prepare_upsert_batch(&batch).map_err(|error| {
-                        TuliproxError::RepositoryXtream(format!(
-                            "Failed to prepare staging batch for {cluster} at {}: {error}",
-                            staging_path.display()
-                        ))
-                    })?;
-                tree.upsert_batch_encoded(prepared).map_err(|error| {
-                    TuliproxError::RepositoryXtream(format!(
-                        "Failed to write staging batch for {cluster} at {}: {error}",
-                        staging_path.display()
-                    ))
-                })?;
-                // Commit per batch so the write transaction's dirty-page map stays bounded.
-                // Holding it open for the whole cluster buffered ~48k pages (196 MB); the
-                // import writes into a .tmp file that is renamed on success, so atomicity
-                // comes from the rename, not from a single transaction.
-                tree.commit().map_err(|e| {
-                    error!("Batch commit failed for cluster {cluster} at {}: {e}", staging_path.display());
-                    TuliproxError::RepositoryXtream(format!(
-                        "Failed to commit staging batch for {cluster} at {}: {e}",
-                        staging_path.display()
-                    ))
-                })?;
-                buffer.clear();
-            }
+            writer.push(item.provider_id, &item).map_err(|error| staging_error("fill", error))?;
         }
-
-        // Final batch processing
-        if !buffer.is_empty() {
-            let batch: Vec<(&u32, &XtreamPlaylistItem)> = buffer.iter().map(|i| (&i.provider_id, i)).collect();
-            let prepared =
-                BPlusTreeUpdate::<u32, XtreamPlaylistItem>::prepare_upsert_batch(&batch).map_err(|error| {
-                    TuliproxError::RepositoryXtream(format!(
-                        "Failed to prepare final staging batch for {cluster} at {}: {error}",
-                        staging_path.display()
-                    ))
-                })?;
-            tree.upsert_batch_encoded(prepared).map_err(|error| {
-                TuliproxError::RepositoryXtream(format!(
-                    "Failed to write final staging batch for {cluster} at {}: {error}",
-                    staging_path.display()
-                ))
-            })?;
-        }
-
-        tree.commit().map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to commit staging Xtream tree for {cluster} at {}: {error}",
-                staging_path.display()
-            ))
-        })?;
+        writer.finish(BPlusTreeMetadata::Empty).map_err(|error| staging_error("write", error))?;
         Ok::<(Vec<String>, usize), TuliproxError>((seen_groups.into_iter().collect(), item_count))
     });
 
@@ -452,34 +393,6 @@ pub(super) async fn stage_input_xtream_playlist_cluster_to_disk_with_operations(
         "Xtream cluster detail preservation completed: cluster={cluster} generation={} outcome={merge_outcome:?}",
         refresh_lease.paths().generation
     );
-
-    let compact_lease = refresh_lease.clone();
-    let compact_lock = Arc::clone(&publish_lock);
-    let compact_result = tokio::task::spawn_blocking(move || {
-        let _publish_guard = compact_lock;
-        let staging_path = &compact_lease.paths().staging_database;
-        let mut tree =
-            BPlusTreeUpdate::<u32, XtreamPlaylistItem>::try_new_with_backoff(staging_path).map_err(|error| {
-                TuliproxError::RepositoryXtream(format!(
-                    "Failed to open staging Xtream tree {} for compaction: {error}",
-                    staging_path.display()
-                ))
-            })?;
-        tree.compact().map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to compact staging Xtream tree {}: {error}",
-                staging_path.display()
-            ))
-        })
-    })
-    .await
-    .map_err(|error| {
-        TuliproxError::RepositoryXtream(format!("Compaction task failed to join during {cluster} refresh: {error}"))
-    });
-    match compact_result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) | Err(error) => return Ok(StagedXtreamClusterOutcome::Failed { evaluation, error }),
-    }
 
     Ok(StagedXtreamClusterOutcome::Ready(StagedXtreamClusterRefresh {
         refresh_lease,

@@ -1,5 +1,5 @@
 use shared::model::{EpgChannel, EpgProgramme};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use tuliprox_core::{
     model::{IcsDummyPolicy, IcsEpgSourceConfig, PersistedEpgSource},
     utils::FileLockManager,
@@ -84,11 +84,6 @@ pub struct EpgMergeAccumulator {
     channels: HashMap<Arc<str>, ChannelMergeAcc>,
     dummy_policies: HashMap<Arc<str>, PreferredDummyPolicy>,
 }
-
-/// Removes the wrapped file path on drop unless `take()` was called first.
-/// Mirrors the cleanup logic of `DiskEpgSource::Drop` for the fallible window
-/// inside `finish_into_disk` where no `DiskEpgSource` exists yet.
-struct TempFileGuard(Option<PathBuf>);
 
 #[cfg(test)]
 mod tests;
