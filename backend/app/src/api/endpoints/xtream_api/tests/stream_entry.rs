@@ -231,9 +231,11 @@ async fn expired_user_plain_live_answers_admission_failure_for_ts_and_hls_for_m3
     )
     .await;
     assert_eq!(ts.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(fallback_header(&ts), Some("user_account_expired".to_string()));
 
     let m3u8 = call(&app_state, Some((expired, target)), ApiStreamContext::Live, "100.m3u8", "", false).await;
     assert_eq!(m3u8.status(), StatusCode::FORBIDDEN);
+    assert_eq!(fallback_header(&m3u8), Some("user_account_expired".to_string()));
     assert_no_connections(&app_state, "alice").await;
 }
 

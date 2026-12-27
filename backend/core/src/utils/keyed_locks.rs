@@ -47,6 +47,11 @@ where
 }
 
 #[cfg(test)]
+impl<K, L> KeyedLocks<K, L> {
+    fn entries(&self) -> usize { self.locks.lock().len() }
+}
+
+#[cfg(test)]
 mod tests {
     use super::KeyedLocks;
     use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -85,6 +90,10 @@ mod tests {
         assert_eq!(Arc::strong_count(&replacement), 1, "no entry keeps the replacement alive");
         let again = locks.lock_for("alpha");
         assert!(Arc::ptr_eq(&replacement, &again), "the replacement is the live lock of the key");
+
+        drop((replacement, again));
+        let _other = locks.lock_for("beta");
+        assert_eq!(locks.entries(), 1, "a call for another key removes the entry nobody holds");
     }
 
     #[test]
