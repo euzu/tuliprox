@@ -644,11 +644,25 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                     box_el.set_scroll_top(*saved_top.borrow());
                     if let Some(key) = saved_key.borrow().clone() {
                         let selector = format!("[data-season-open-key=\"{key}\"]");
-                        if let Ok(Some(wrap)) = box_el.query_selector(&selector) {
-                            if let Ok(Some(button)) = wrap.query_selector("button") {
+                        // The games and the tables stay mounted side by side, one of them hidden:
+                        // only a button in the shown view may take the focus back.
+                        if let Ok(matches) = box_el.query_selector_all(&selector) {
+                            for index in 0..matches.length() {
+                                let Some(wrap) =
+                                    matches.get(index).and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+                                else {
+                                    continue;
+                                };
+                                let Ok(Some(button)) = wrap.query_selector("button") else {
+                                    continue;
+                                };
+                                if button.closest("[hidden]").ok().flatten().is_some() {
+                                    continue;
+                                }
                                 if let Ok(button) = button.dyn_into::<web_sys::HtmlElement>() {
                                     let _ = button.focus();
                                 }
+                                break;
                             }
                         }
                     }

@@ -532,7 +532,7 @@ pub struct StandingsGroup {
 /// One team row of a standings table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StandingsRow {
-    /// The provider's rank of the row, from its note or its `rank` stat.
+    /// The provider's rank of the row, from its note or its `rank` stat, else its playoff seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<i64>,
     pub team: StandingsTeam,

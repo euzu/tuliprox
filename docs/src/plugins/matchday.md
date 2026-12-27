@@ -694,6 +694,7 @@ served; a failed refresh keeps it.
       "name": "American Football Conference",
       "rows": [
         {
+          "rank": 1,
           "team": {"id": "espn:football:2", "name": "Buffalo Bills", "abbreviation": "BUF", "logo": "https://…"},
           "stats": [
             {"key": "wins", "value": "13"},
@@ -713,7 +714,8 @@ served; a failed refresh keeps it.
 - `league` is required and must be a league the player answer reads; an unknown or not configured league is an
   error. A known league without a table answers `available: false` with no groups and no error.
 - `groups` are the provider's groups (the conferences of a US league, the league itself for soccer), each with its
-  rows in table order: by rank when the provider names one, else by playoff seed, else the provider's order. `rank`
+  rows in table order: by rank, else the provider's order. A row without a rank takes its playoff seed as its
+  `rank`. `rank`
   and the optional `note` (`text`, plus `color` only when the provider's color is a `#RRGGBB` value) come from the
   row. `team.id` is the same favourite-team key as in `get-player-events`.
 - `stats` is a fixed, small key set in a fixed order; the player UI translates the keys. Soccer serves `played`,

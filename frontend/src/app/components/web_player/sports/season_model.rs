@@ -22,31 +22,74 @@ fn same_team(team: Option<&SportsTeam>, team_id: &str, team_name: &str) -> bool 
     !team_id.is_empty() && !name.is_empty() && name == team_name.trim() && !team_name.trim().is_empty()
 }
 
+/// The side of the shown team in one game, by team key first and by name second;
+/// none when neither side matches it.
+fn own_side(game: &SportsEvent, team_id: &str, team_name: &str) -> Option<SeasonSide> {
+    if same_team(game.home.as_ref(), team_id, team_name) {
+        Some(SeasonSide::Home)
+    } else if same_team(game.away.as_ref(), team_id, team_name) {
+        Some(SeasonSide::Away)
+    } else {
+        None
+    }
+}
+
 /// The opponent of the shown team in one game, by team key first and by name second.
 /// A game without a matching side and with both sides present has no opponent here;
 /// the caller shows the game name instead.
 pub fn opponent_of<'a>(game: &'a SportsEvent, team_id: &str, team_name: &str) -> Option<Opponent<'a>> {
-    if same_team(game.home.as_ref(), team_id, team_name) {
-        return game.away.as_ref().map(|team| (team, SeasonSide::Home));
-    }
-    if same_team(game.away.as_ref(), team_id, team_name) {
-        return game.home.as_ref().map(|team| (team, SeasonSide::Away));
-    }
-    match (&game.home, &game.away) {
-        (Some(home), None) => Some((home, SeasonSide::Home)),
-        (None, Some(away)) => Some((away, SeasonSide::Away)),
-        _ => None,
+    match own_side(game, team_id, team_name) {
+        Some(SeasonSide::Home) => game.away.as_ref().map(|team| (team, SeasonSide::Home)),
+        Some(SeasonSide::Away) => game.home.as_ref().map(|team| (team, SeasonSide::Away)),
+        None => match (&game.home, &game.away) {
+            (Some(home), None) => Some((home, SeasonSide::Home)),
+            (None, Some(away)) => Some((away, SeasonSide::Away)),
+            _ => None,
+        },
     }
 }
 
-/// The score line of a game, home score first; empty when neither side carries one.
-pub fn score_text(game: &SportsEvent) -> String {
+/// The scores of one game as (own, other) for the shown team; an unknown side reads home first.
+fn own_and_other_scores(game: &SportsEvent, team_id: &str, team_name: &str) -> (Option<i64>, Option<i64>) {
     let home = game.home.as_ref().and_then(|team| team.score);
     let away = game.away.as_ref().and_then(|team| team.score);
-    match (home, away) {
-        (Some(home), Some(away)) => format!("{home} - {away}"),
+    match own_side(game, team_id, team_name) {
+        Some(SeasonSide::Away) => (away, home),
+        _ => (home, away),
+    }
+}
+
+fn format_pair(first: Option<i64>, second: Option<i64>) -> String {
+    match (first, second) {
+        (Some(first), Some(second)) => format!("{first} - {second}"),
         (Some(score), None) | (None, Some(score)) => score.to_string(),
         (None, None) => String::new(),
+    }
+}
+
+/// The score line of a game with the shown team's score first; an unknown side keeps the home score first.
+pub fn own_score_text(game: &SportsEvent, team_id: &str, team_name: &str) -> String {
+    let (own, other) = own_and_other_scores(game, team_id, team_name);
+    format_pair(own, other)
+}
+
+/// The result of one game for the shown team, from its own point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamResult {
+    Win,
+    Loss,
+    Draw,
+}
+
+/// The result of a game for the shown team. None when its side is unknown or a score is missing.
+pub fn team_result(game: &SportsEvent, team_id: &str, team_name: &str) -> Option<TeamResult> {
+    own_side(game, team_id, team_name)?;
+    let (own, other) = own_and_other_scores(game, team_id, team_name);
+    match (own, other) {
+        (Some(own), Some(other)) if own > other => Some(TeamResult::Win),
+        (Some(own), Some(other)) if own < other => Some(TeamResult::Loss),
+        (Some(_), Some(_)) => Some(TeamResult::Draw),
+        _ => None,
     }
 }
 
@@ -258,14 +301,52 @@ mod tests {
     }
 
     #[test]
+    fn the_own_score_comes_first_and_unknown_sides_keep_the_home_score_first() {
+        let fixture = game("1", 0, 0, "final"); // Detroit (home) 31, New Orleans (away) 17.
+        assert_eq!(own_score_text(&fixture, "espn:football:8", "Detroit Lions"), "31 - 17", "own score first at home");
+        assert_eq!(
+            own_score_text(&fixture, "espn:football:18", "New Orleans Saints"),
+            "17 - 31",
+            "own score first away"
+        );
+        assert_eq!(own_score_text(&fixture, "no-key", "Other FC"), "31 - 17", "unknown side keeps home first");
+        assert_eq!(own_score_text(&fixture, "no-key", "New Orleans Saints"), "17 - 31", "the name finds the side");
+    }
+
+    #[test]
+    fn the_result_reads_from_the_shown_teams_side() {
+        let fixture = game("1", 0, 0, "final"); // 31 - 17.
+        assert_eq!(team_result(&fixture, "espn:football:8", "Detroit Lions"), Some(TeamResult::Win));
+        assert_eq!(team_result(&fixture, "espn:football:18", "New Orleans Saints"), Some(TeamResult::Loss));
+        assert_eq!(team_result(&fixture, "no-key", "Other FC"), None, "an unknown side has no result");
+
+        let mut level = game("2", 0, 0, "final");
+        level.away.as_mut().expect("a side").score = Some(31);
+        assert_eq!(team_result(&level, "espn:football:8", "Detroit Lions"), Some(TeamResult::Draw));
+        assert_eq!(team_result(&level, "espn:football:18", "New Orleans Saints"), Some(TeamResult::Draw));
+        assert_eq!(own_score_text(&level, "espn:football:18", "New Orleans Saints"), "31 - 31");
+
+        let mut one = game("3", 0, 0, "scheduled");
+        one.away.as_mut().expect("a side").score = None;
+        assert_eq!(team_result(&one, "espn:football:8", "Detroit Lions"), None, "a missing score has no result");
+        assert_eq!(own_score_text(&one, "espn:football:18", "New Orleans Saints"), "31", "the one known score shows");
+
+        let mut none = game("4", 0, 0, "scheduled");
+        none.home.as_mut().expect("a side").score = None;
+        none.away.as_mut().expect("a side").score = None;
+        assert_eq!(team_result(&none, "espn:football:8", "Detroit Lions"), None);
+        assert_eq!(own_score_text(&none, "espn:football:8", "Detroit Lions"), "");
+    }
+
+    #[test]
     fn the_score_line_shows_what_is_known() {
-        assert_eq!(score_text(&game("1", 0, 0, "final")), "31 - 17");
+        assert_eq!(own_score_text(&game("1", 0, 0, "final"), "no-key", "Other FC"), "31 - 17");
         let mut one = game("2", 0, 0, "scheduled");
         one.away.as_mut().expect("a side").score = None;
-        assert_eq!(score_text(&one), "31");
+        assert_eq!(own_score_text(&one, "no-key", "Other FC"), "31");
         let mut none = game("3", 0, 0, "scheduled");
         none.home.as_mut().expect("a side").score = None;
         none.away.as_mut().expect("a side").score = None;
-        assert_eq!(score_text(&none), "");
+        assert_eq!(own_score_text(&none, "no-key", "Other FC"), "");
     }
 }

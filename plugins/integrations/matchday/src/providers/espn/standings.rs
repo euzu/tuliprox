@@ -10,8 +10,8 @@
 //! soccer league, the other-sports set elsewhere, with the hockey extras when
 //! the sport is hockey. Only stats the answer carries are kept, and `ties`
 //! only when some row of the league did not tie none. The value of a stat is
-//! the provider's display text. Rows sort by their rank, else their playoff
-//! seed, else the provider's order.
+//! the provider's display text. A row without a rank takes its playoff seed
+//! as its rank. Rows sort by their rank, else the provider's order.
 
 use crate::{
     model::{StandingsGroup, StandingsNote, StandingsRow, StandingsStat, StandingsTable, StandingsTeam},
@@ -165,11 +165,9 @@ fn whole_stat(stats: &EntryStats, aliases: &[&str]) -> Option<i64> {
     (number.fract() == 0.0 && number.abs() < 9.0e15).then_some(number as i64)
 }
 
-/// One row before the league-wide stat keys are applied: the seed is kept
-/// beside the row because it orders the group but is not served as a stat.
+/// One row before the league-wide stat keys are applied.
 struct RawRow {
     row: StandingsRow,
-    seed: Option<i64>,
     stats: EntryStats,
 }
 
@@ -177,9 +175,9 @@ fn raw_row(entry: &Value) -> Option<RawRow> {
     let team = team_of(entry)?;
     let (note, note_rank) = note_of(entry).map_or((None, None), |(note, rank)| (Some(note), rank));
     let stats = entry_stats(entry);
-    let rank = note_rank.or_else(|| whole_stat(&stats, &["rank"]));
-    let seed = whole_stat(&stats, &["playoffSeed"]);
-    Some(RawRow { row: StandingsRow { rank, team, note, stats: Vec::new() }, seed, stats })
+    // A league that only names a playoff seed still fills its rank column with it.
+    let rank = note_rank.or_else(|| whole_stat(&stats, &["rank"])).or_else(|| whole_stat(&stats, &["playoffSeed"]));
+    Some(RawRow { row: StandingsRow { rank, team, note, stats: Vec::new() }, stats })
 }
 
 /// The rows of one group node, bounded by what the table still allows.
@@ -204,10 +202,9 @@ fn group_rows(
         }
     }
     *budget = budget.saturating_sub(raw.len());
-    // Rank first, playoff seed next, provider order last: a stable sort keeps
-    // the provider order inside every equal key, and rows without either key
-    // sort after the seeded ones.
-    raw.sort_by_key(|row| (row.row.rank.or(row.seed).is_none(), row.row.rank.or(row.seed).unwrap_or(i64::MAX)));
+    // Rank first, provider order last: a stable sort keeps the provider order
+    // inside every equal key, and rows without a rank sort after the ranked ones.
+    raw.sort_by_key(|row| (row.row.rank.is_none(), row.row.rank.unwrap_or(i64::MAX)));
     raw.into_iter()
         .map(|raw| {
             let mut row = raw.row;
@@ -337,7 +334,7 @@ mod tests {
         assert_eq!(row.team.name, "Buffalo Bills");
         assert_eq!(row.team.abbreviation.as_deref(), Some("BUF"));
         assert_eq!(row.team.logo.as_deref(), Some("https://a.espncdn.com/i/teamlogos/nfl/500/buf.png"));
-        assert_eq!(row.rank, None);
+        assert_eq!(row.rank, Some(1), "the NFL fixture names no rank, so the playoff seed is the rank");
         assert_eq!(row.note, None);
         // Every ties value of the fixture is 0, so the ties stat is not served.
         assert_eq!(
@@ -346,12 +343,15 @@ mod tests {
         );
         let last = &table.groups[0].rows[2];
         assert_eq!(last.team.name, "Houston Texans");
+        assert_eq!(last.rank, Some(9), "Houston's playoff seed is its rank");
         assert_eq!(
             stat_values(last),
             [("wins", "6"), ("losses", "9"), ("pct", ".400"), ("gb", "7"), ("diff", "+32"), ("streak", "W1"),]
         );
         assert_eq!(table.groups[1].rows.len(), 2);
         assert_eq!(table.groups[1].rows[0].team.abbreviation.as_deref(), Some("SF"));
+        assert_eq!(table.groups[1].rows[0].rank, Some(1));
+        assert_eq!(table.groups[1].rows[1].rank, Some(4));
     }
 
     #[test]
@@ -393,8 +393,23 @@ mod tests {
     }
 
     #[test]
-    fn rows_sort_by_rank_then_playoff_seed_then_provider_order() {
-        // The NFL fixture presents Houston (seed 9) before Buffalo (seed 1).
+    fn the_playoff_seed_is_the_rank_only_when_the_row_has_no_rank() {
+        let entry = |stats: Vec<Value>| json!({"team": {"id": "1", "displayName": "Team One"}, "stats": stats});
+        let stat = |name: &str, value: f64| json!({"name": name, "displayValue": value.to_string(), "value": value});
+        let payload = json!({"children": [{"name": "G", "standings": {"entries": [
+            entry(vec![stat("playoffSeed", 7.0)]),
+            entry(vec![stat("rank", 3.0), stat("playoffSeed", 9.0)]),
+            entry(vec![]),
+        ]}}]});
+        let table = parse(&payload, "football");
+        assert_eq!(table.groups[0].rows[0].rank, Some(3), "the named rank wins over the seed");
+        assert_eq!(table.groups[0].rows[1].rank, Some(7), "the seed stands in for a missing rank");
+        assert_eq!(table.groups[0].rows[2].rank, None, "neither rank nor seed stays empty");
+    }
+
+    #[test]
+    fn rows_sort_by_rank_then_provider_order() {
+        // The NFL fixture presents Houston (seed 9, now its rank) before Buffalo (seed 1).
         let payload: Value = serde_json::from_str(NFL).expect("the fixture is json");
         let table = parse(&payload, "football");
         let names: Vec<&str> = table.groups[0].rows.iter().map(|row| row.team.name.as_str()).collect();

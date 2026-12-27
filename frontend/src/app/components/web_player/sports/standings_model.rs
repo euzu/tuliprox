@@ -58,6 +58,11 @@ pub fn stat_columns(groups: &[StandingsGroup]) -> Vec<StatColumn> {
     columns
 }
 
+/// Whether any row of the table carries a rank; a table without one leaves the rank column out.
+pub fn table_has_rank(groups: &[StandingsGroup]) -> bool {
+    groups.iter().flat_map(|group| group.rows.iter()).any(|row| row.rank.is_some())
+}
+
 /// The display text of one stat of a row; empty when the row does not carry the key.
 pub fn stat_value<'a>(row: &'a StandingsRow, key: &str) -> &'a str {
     row.stats.iter().find(|stat| stat.key.trim() == key).map_or("", |stat| stat.value.as_str())
@@ -227,6 +232,20 @@ mod tests {
         assert_eq!(stat_columns(&[]), Vec::new());
         assert_eq!(stat_value(&groups[0].rows[1], "wins"), "2");
         assert_eq!(stat_value(&groups[0].rows[0], "pct"), "", "a row without the key reads empty");
+    }
+
+    #[test]
+    fn a_table_has_a_rank_column_only_when_some_row_carries_a_rank() {
+        let ranked = StandingsGroup {
+            name: "A".to_string(),
+            rows: vec![StandingsRow { rank: Some(2), ..row("One", None, vec![]) }, row("Two", None, vec![])],
+        };
+        let unranked = StandingsGroup { name: "B".to_string(), rows: vec![row("Three", None, vec![])] };
+        assert!(table_has_rank(&[ranked.clone(), unranked.clone()]), "one ranked row keeps the column for the table");
+        assert!(!table_has_rank(&[unranked]), "no rank anywhere leaves the column out");
+        assert!(!table_has_rank(&[]), "an empty table has no rank column");
+        assert!(!table_has_rank(&[StandingsGroup::default()]));
+        assert_eq!(ranked.rows[0].rank, Some(2));
     }
 
     #[test]

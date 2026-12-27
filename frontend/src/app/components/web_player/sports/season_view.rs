@@ -2,7 +2,10 @@ use super::{
     super::guide_panel::{format_date_time, format_month},
     card::{favourite_star, TeamLogo, TeamStar},
     model::{blocked_until, status_kind},
-    season_model::{group_season_games, next_game_index, opponent_of, retry_allowed, score_text, SeasonSide},
+    season_model::{
+        group_season_games, next_game_index, opponent_of, own_score_text, retry_allowed, team_result, SeasonSide,
+        TeamResult,
+    },
     standings_model::LoadGuard,
 };
 use crate::{
@@ -170,8 +173,16 @@ pub fn TeamSeasonView(props: &TeamSeasonViewProps) -> Html {
                         if let Ok(Some(target)) = root.query_selector(&selector) {
                             let target_top = target.get_bounding_client_rect().top();
                             let container_top = container.get_bounding_client_rect().top();
+                            // The sticky head stays at the top, so the target lands below it.
+                            let head_height = root
+                                .query_selector(".tp__web-player-sports__season-head")
+                                .ok()
+                                .flatten()
+                                .map_or(0.0, |head| head.get_bounding_client_rect().height());
                             #[allow(clippy::cast_possible_truncation)]
-                            container.set_scroll_top(container.scroll_top() + (target_top - container_top) as i32);
+                            container.set_scroll_top(
+                                container.scroll_top() + (target_top - container_top - head_height) as i32,
+                            );
                         }
                     }
                 }
@@ -287,7 +298,23 @@ fn game_row(
         }
         None => (game.name.clone(), None, String::new()),
     };
-    let score = score_text(game);
+    let score = own_score_text(game, team_id, team_name);
+    let result = team_result(game, team_id, team_name);
+    let (letter, full) = match result {
+        Some(TeamResult::Win) => {
+            (translate.t("LABEL.WEB_PLAYER_SPORTS_STAT_WINS_SHORT"), translate.t("LABEL.WEB_PLAYER_SPORTS_STAT_WINS"))
+        }
+        Some(TeamResult::Loss) => (
+            translate.t("LABEL.WEB_PLAYER_SPORTS_STAT_LOSSES_SHORT"),
+            translate.t("LABEL.WEB_PLAYER_SPORTS_STAT_LOSSES"),
+        ),
+        Some(TeamResult::Draw) => {
+            (translate.t("LABEL.WEB_PLAYER_SPORTS_STAT_DRAWS_SHORT"), translate.t("LABEL.WEB_PLAYER_SPORTS_STAT_DRAWS"))
+        }
+        None => (String::new(), String::new()),
+    };
+    let score_title = (!full.is_empty()).then(|| full.clone());
+    let score_label = result.map(|_| format!("{full}: {score}"));
     let state = state_text(translate, game);
     html! {
         <li class="tp__web-player-sports__season-game" data-season-game-index={index.to_string()}>
@@ -297,7 +324,12 @@ fn game_row(
                 <span class="tp__web-player-sports__season-opponent-name">{ opponent_name }</span>
             </span>
             <span class="tp__web-player-sports__season-side">{ side_text }</span>
-            <span class="tp__web-player-sports__season-score">{ score }</span>
+            <span class="tp__web-player-sports__season-score" title={score_title} aria-label={score_label}>
+                if !letter.is_empty() {
+                    <span aria-hidden="true">{ format!("{letter} ") }</span>
+                }
+                { score }
+            </span>
             <span class="tp__web-player-sports__season-state">{ state }</span>
         </li>
     }

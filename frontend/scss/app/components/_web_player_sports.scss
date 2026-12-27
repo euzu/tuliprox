@@ -81,6 +81,7 @@
   }
 
   &__scroll {
+    --sports-scroll-pad-top: var(--padding-small);
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
@@ -327,49 +328,36 @@
     min-width: 0;
   }
 
-  &__team-open.tp__text-button {
+  &__team-open {
     position: relative;
-    z-index: 1;
+    display: inline-flex;
+    align-items: center;
     flex: 1 1 auto;
     min-width: 0;
     min-height: 0;
-    max-height: none;
-    justify-content: flex-start;
+    margin: 0;
     padding: 0;
     border: 0;
     border-radius: 0;
     background: transparent;
-    backdrop-filter: none;
     color: inherit;
     font: inherit;
     font-weight: 400;
     text-align: start;
+    cursor: pointer;
     overflow: hidden;
-
-    > span {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
 
     &:focus-visible {
       outline: 2px solid var(--input-focus-border-color);
       outline-offset: 2px;
     }
+  }
 
-    @media (hover: hover) and (pointer: fine) {
-      &:hover,
-      &:focus {
-        background: transparent;
-        color: inherit;
-        outline: none;
-      }
-
-      &:focus-visible {
-        outline: 2px solid var(--input-focus-border-color);
-        outline-offset: 2px;
-      }
-    }
+  &__team-name-text {
+    display: flex;
+    align-items: center;
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   &__team-name-full {
@@ -381,8 +369,8 @@
     font-size: var(--font-size-norm);
   }
 
-  // The abbreviation stands in for the name on small screens; the name stays readable.
-  &__team-abbr {
+  // The abbreviation stands in for the name on small screens, directly beside the logo.
+  &__team-name-abbr {
     display: none;
     flex: 0 0 auto;
     font-weight: 600;
@@ -394,6 +382,7 @@
     flex-direction: column;
     gap: var(--gap-larger);
     min-width: 0;
+    max-width: 64rem;
 
     &-group {
       min-width: 0;
@@ -410,12 +399,16 @@
     }
 
     &-table {
-      --sports-note-w: 0.35rem;
+      --sports-note-w: 4px;
       --sports-rank-w: 3rem;
       width: 100%;
       border-collapse: separate;
       border-spacing: 0;
       font-variant-numeric: tabular-nums;
+
+      &--no-rank {
+        --sports-rank-w: 0rem;
+      }
 
       thead {
         th {
@@ -429,6 +422,15 @@
           text-align: start;
           white-space: nowrap;
         }
+
+        // A number head shares its end edge with the numbers under it.
+        th.tp__web-player-sports__standings-num {
+          text-align: end;
+        }
+
+        th.tp__web-player-sports__standings-note-cell {
+          padding-inline: 0;
+        }
       }
 
       tbody {
@@ -438,8 +440,18 @@
           vertical-align: middle;
         }
 
+        td.tp__web-player-sports__standings-note-cell {
+          padding-inline: 0;
+        }
+
         tr:nth-child(even) {
           background-color: var(--table-alternate-background-color);
+        }
+
+        @media (hover: hover) and (pointer: fine) {
+          tr:hover {
+            background-color: var(--theme-explorer-row-hover);
+          }
         }
 
         tr.tp__web-player-sports__standings-row--favourite {
@@ -470,6 +482,7 @@
     }
 
     &-team-cell {
+      box-sizing: border-box;
       min-width: 12rem;
       max-width: 18rem;
       position: sticky;
@@ -478,13 +491,23 @@
       background-color: var(--card-background-color);
     }
 
-    // Stuck cells keep the striping and the favourite marking under them.
+    // Stuck cells keep the striping, the hover and the favourite marking under them opaque.
     tbody {
       tr:nth-child(even) {
         .tp__web-player-sports__standings-note-cell,
         .tp__web-player-sports__standings-rank-cell,
         .tp__web-player-sports__standings-team-cell {
           background-color: var(--table-alternate-background-color);
+        }
+      }
+
+      @media (hover: hover) and (pointer: fine) {
+        tr:hover {
+          .tp__web-player-sports__standings-note-cell,
+          .tp__web-player-sports__standings-rank-cell,
+          .tp__web-player-sports__standings-team-cell {
+            background-color: var(--theme-explorer-row-hover);
+          }
         }
       }
 
@@ -558,10 +581,17 @@
     min-width: 0;
 
     &-head {
+      position: sticky;
+      top: calc(var(--sports-scroll-pad-top) * -1);
+      z-index: 6;
       display: flex;
       align-items: center;
       gap: var(--gap-default);
       min-width: 0;
+      margin-top: calc(var(--sports-scroll-pad-top) * -1);
+      padding-top: var(--sports-scroll-pad-top);
+      background-color: var(--theme-page);
+      box-shadow: inset 0 -1px 0 var(--border-color);
     }
 
     &-title {
@@ -590,6 +620,7 @@
     }
 
     &-games {
+      --season-game-cols: 14rem minmax(0, 1fr) 5rem 6rem 5rem;
       margin: 0;
       padding: 0;
       list-style: none;
@@ -601,7 +632,7 @@
 
     &-game {
       display: grid;
-      grid-template-columns: minmax(9rem, auto) minmax(0, 1fr) 3.5rem 5rem 5rem;
+      grid-template-columns: var(--season-game-cols);
       align-items: center;
       gap: var(--gap-default);
       min-height: size.$web-player-touch-height;
@@ -614,6 +645,9 @@
     }
 
     &-when {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
       font-size: var(--font-size-sm);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
@@ -626,6 +660,7 @@
       min-width: 0;
 
       &-name {
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -663,6 +698,7 @@
     }
 
     &__scroll {
+      --sports-scroll-pad-top: var(--padding-micro);
       padding: var(--padding-micro) var(--padding-default) var(--padding-default);
     }
 
@@ -670,31 +706,30 @@
       grid-template-columns: minmax(0, 1fr);
     }
 
-    // On a phone the table cell shows the abbreviation; the name stays for screen readers.
-    &__team-abbr {
+    // On a phone the abbreviation stands directly beside the logo in place of the full name.
+    &__team-open--has-abbr .tp__web-player-sports__team-name-full,
+    &__team-name-text--has-abbr .tp__web-player-sports__team-name-full {
+      display: none;
+    }
+
+    &__team-open--has-abbr .tp__web-player-sports__team-name-abbr,
+    &__team-name-text--has-abbr .tp__web-player-sports__team-name-abbr {
       display: inline;
     }
 
-    &__team-name-full,
-    &__standings-team .tp__web-player-sports__team-open > span {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-
+    // Logo, abbreviation and star always fit the fixed cell; the stats scroll under it.
     &__standings-team-cell {
-      min-width: 10rem;
+      width: 10.5rem;
+      min-width: 10.5rem;
+      max-width: 10.5rem;
     }
 
     &__season-game {
-      grid-template-columns: minmax(0, 1fr) 3.5rem 4.5rem;
+      grid-template-columns: minmax(0, 1fr) auto auto;
       grid-template-areas:
-        'when opponent side'
-        'when opponent score'
-        'when opponent state';
+        'opponent opponent score'
+        'when side state';
+      row-gap: var(--gap-micro);
 
       .tp__web-player-sports__season-when {
         grid-area: when;

@@ -3,12 +3,12 @@ use super::{
     card::{favourite_star, TeamLogo, TeamOpen, TeamStar},
     model::error_blocked_until,
     standings_model::{
-        legend_entries, standings_refresh_due, stat_columns, stat_value, valid_note_color, LoadGuard, StandingsCache,
-        StandingsCacheEntry, StatColumn,
+        legend_entries, standings_refresh_due, stat_columns, stat_value, table_has_rank, valid_note_color, LoadGuard,
+        StandingsCache, StandingsCacheEntry, StatColumn,
     },
 };
 use crate::{
-    app::components::{LoadingIndicator, NoContent, TextButton},
+    app::components::{LoadingIndicator, NoContent},
     i18n::{use_translation, YewI18n},
     services::{StandingsAnswer, StandingsGroup, StandingsRow, WebSportsService},
 };
@@ -296,31 +296,45 @@ fn team_cell(
     let favourite = id.is_some_and(|id| favourite_ids.contains(id));
     let abbreviation = team.abbreviation.as_deref().map(str::trim).filter(|text| !text.is_empty());
     let logo_url = team.logo.as_deref().map(str::trim).filter(|url| !url.is_empty()).map(str::to_string);
-    let name_html = match (on_open_team.clone(), id) {
-        (Some(on_open), Some(id)) => {
-            let opened = TeamOpen { id: id.to_string(), name: team.name.clone(), league: league.to_string() };
-            let onclick = Callback::from(move |_: String| on_open.emit(opened.clone()));
-            html! {
-                <span class="tp__web-player-sports__team-open-wrap" data-season-open-key={id.to_string()}>
-                    <TextButton
-                        name={format!("team-open-{league}-{id}")}
-                        title={team.name.clone()}
-                        class="tp__web-player-sports__team-open"
-                        aria_label={Some(team.name.clone())}
-                        {onclick}
-                    />
-                </span>
-            }
+    let has_abbr = abbreviation.is_some();
+    let abbr_html = abbreviation
+        .map(|text| html! { <span class="tp__web-player-sports__team-name-abbr" aria-hidden="true">{ text.to_string() }</span> })
+        .unwrap_or_default();
+    // One button for both widths: the full name, or the abbreviation beside the logo on a narrow page.
+    // Its accessible name is always the full name.
+    let name_html = if let (Some(on_open), Some(id)) = (on_open_team.clone(), id) {
+        let opened = TeamOpen { id: id.to_string(), name: team.name.clone(), league: league.to_string() };
+        let onclick = Callback::from(move |_: MouseEvent| on_open.emit(opened.clone()));
+        let class = classes!(
+            "tp__web-player-sports__team-open",
+            has_abbr.then_some("tp__web-player-sports__team-open--has-abbr")
+        )
+        .to_string();
+        html! {
+            <span class="tp__web-player-sports__team-open-wrap" data-season-open-key={id.to_string()}>
+                <button type="button" class={class} aria-label={team.name.clone()} {onclick}>
+                    <span class="tp__web-player-sports__team-name-full">{ &team.name }</span>
+                    { abbr_html.clone() }
+                </button>
+            </span>
         }
-        _ => html! { <span class="tp__web-player-sports__team-name-full">{ &team.name }</span> },
+    } else {
+        let class = classes!(
+            "tp__web-player-sports__team-name-text",
+            has_abbr.then_some("tp__web-player-sports__team-name-text--has-abbr")
+        )
+        .to_string();
+        html! {
+            <span class={class}>
+                <span class="tp__web-player-sports__team-name-full">{ &team.name }</span>
+                { abbr_html }
+            </span>
+        }
     };
     html! {
         <div class="tp__web-player-sports__standings-team">
             <TeamLogo url={logo_url} name={team.name.clone()} />
             { name_html }
-            if let Some(abbreviation) = abbreviation {
-                <span class="tp__web-player-sports__team-abbr" aria-hidden="true">{ abbreviation.to_string() }</span>
-            }
             { favourite_star(translate, id, &team.name, league, favourite, format!("standings-star-{league}-{}", id.unwrap_or("")), on_toggle_team.clone()) }
         </div>
     }
@@ -339,6 +353,7 @@ fn group_view(
 ) -> Html {
     let rank_full = translate.t("LABEL.WEB_PLAYER_SPORTS_TABLE_RANK");
     let rank_short = translate.t("LABEL.WEB_PLAYER_SPORTS_TABLE_RANK_SHORT");
+    let has_rank = table_has_rank(groups);
     let team_head = translate.t("LABEL.WEB_PLAYER_SPORTS_TABLE_TEAM");
     let legend = legend_entries(&group.rows);
     let heading = if groups.len() > 1 && !group.name.trim().is_empty() {
@@ -350,19 +365,21 @@ fn group_view(
         <section class="tp__web-player-sports__standings-group">
             { heading }
             <div class="tp__web-player-sports__standings-block">
-                <table class="tp__web-player-sports__standings-table">
+                <table class={classes!("tp__web-player-sports__standings-table", (!has_rank).then_some("tp__web-player-sports__standings-table--no-rank"))}>
                     <thead>
                         <tr>
                             <th class="tp__web-player-sports__standings-note-cell" scope="col" aria-hidden="true"></th>
-                            <th class="tp__web-player-sports__standings-rank-cell tp__web-player-sports__standings-num" scope="col" title={rank_full.clone()} aria-label={rank_full.clone()}>
-                                <span aria-hidden="true">{ rank_short }</span>
-                            </th>
+                            if has_rank {
+                                <th class="tp__web-player-sports__standings-rank-cell tp__web-player-sports__standings-num" scope="col" title={rank_full.clone()} aria-label={rank_full.clone()}>
+                                    <span aria-hidden="true">{ rank_short.clone() }</span>
+                                </th>
+                            }
                             <th class="tp__web-player-sports__standings-team-cell" scope="col">{ team_head }</th>
                             { for columns.iter().map(|column| {
                                 let (short, full) = head_text(translate, column);
                                 html! {
                                     <th key={column.key.clone()} class="tp__web-player-sports__standings-num" scope="col" title={full.clone()} aria-label={full}>
-                                        <span aria-hidden="true">{ short }</span>
+                                        <span dir={if column.key == "diff" { "ltr" } else { "auto" }} aria-hidden="true">{ short }</span>
                                     </th>
                                 }
                             }) }
@@ -378,7 +395,9 @@ fn group_view(
                             html! {
                                 <tr key={team_id.unwrap_or(&row.team.name).to_string()} class={classes!(favourite.then_some("tp__web-player-sports__standings-row--favourite"))}>
                                     <td class="tp__web-player-sports__standings-note-cell" style={note_style} aria-hidden="true"></td>
-                                    <td class="tp__web-player-sports__standings-rank-cell tp__web-player-sports__standings-num">{ rank }</td>
+                                    if has_rank {
+                                        <td class="tp__web-player-sports__standings-rank-cell tp__web-player-sports__standings-num">{ rank.clone() }</td>
+                                    }
                                     <td class="tp__web-player-sports__standings-team-cell">
                                         { team_cell(translate, row, league, favourite_ids, on_toggle_team, on_open_team) }
                                     </td>

@@ -165,25 +165,45 @@ fn team_row(
         return Html::default();
     };
     let score = team.score.map_or_else(String::new, |score| score.to_string());
-    let side = if home { "home" } else { "away" };
     let team_id = team.id.as_deref().filter(|id| !id.is_empty());
-    let name_html = match (on_open_team.clone(), team_id) {
-        (Some(on_open), Some(id)) => {
-            let opened = TeamOpen { id: id.to_string(), name: team.name.clone(), league: event.league.clone() };
-            let onclick = Callback::from(move |_: String| on_open.emit(opened.clone()));
-            html! {
-                <span class="tp__web-player-sports__team-open-wrap" data-season-open-key={id.to_string()}>
-                    <TextButton
-                        name={format!("team-open-{side}-{}", event.id)}
-                        title={team.name.clone()}
-                        class="tp__web-player-sports__team-open"
-                        aria_label={Some(team.name.clone())}
-                        {onclick}
-                    />
-                </span>
-            }
+    let abbreviation = team.abbreviation.trim();
+    let has_abbr = !abbreviation.is_empty();
+    let abbr_html = if has_abbr {
+        html! {
+            <span class="tp__web-player-sports__team-name-abbr" aria-hidden="true">{ abbreviation.to_string() }</span>
         }
-        _ => html! { <span class="tp__web-player-sports__team-name">{ &team.name }</span> },
+    } else {
+        Html::default()
+    };
+    let name_html = if let (Some(on_open), Some(id)) = (on_open_team.clone(), team_id) {
+        let opened = TeamOpen { id: id.to_string(), name: team.name.clone(), league: event.league.clone() };
+        let onclick = Callback::from(move |_: MouseEvent| on_open.emit(opened.clone()));
+        let class = classes!(
+            "tp__web-player-sports__team-open",
+            has_abbr.then_some("tp__web-player-sports__team-open--has-abbr")
+        )
+        .to_string();
+        html! {
+            <span class="tp__web-player-sports__team-open-wrap" data-season-open-key={id.to_string()}>
+                <button type="button" class={class} aria-label={team.name.clone()} {onclick}>
+                    <span class="tp__web-player-sports__team-name-full">{ &team.name }</span>
+                    { abbr_html.clone() }
+                </button>
+            </span>
+        }
+    } else {
+        let class = classes!(
+            "tp__web-player-sports__team-name",
+            "tp__web-player-sports__team-name-text",
+            has_abbr.then_some("tp__web-player-sports__team-name-text--has-abbr")
+        )
+        .to_string();
+        html! {
+            <span class={class}>
+                <span class="tp__web-player-sports__team-name-full">{ &team.name }</span>
+                { abbr_html }
+            </span>
+        }
     };
     html! {
         <div class="tp__web-player-sports__team">
