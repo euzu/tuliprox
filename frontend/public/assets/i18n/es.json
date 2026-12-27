@@ -3630,6 +3630,8 @@
     "WEB_PLAYER_FULLSCREEN": "Pantalla completa",
     "WEB_PLAYER_EXIT_FULLSCREEN": "Salir de pantalla completa",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Imagen en imagen",
+    "WEB_PLAYER_MORE": "Más",
+    "WEB_PLAYER_PROGRAMME_GUIDE": "Guía de programas",
     "WEB_PLAYER_SHORTCUTS": "Atajos de teclado",
     "WEB_PLAYER_KEY_PAUSE": "Reproducir o pausar",
     "WEB_PLAYER_KEY_MUTE": "Silenciar o activar el sonido",

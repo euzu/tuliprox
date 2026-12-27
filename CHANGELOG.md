@@ -545,6 +545,10 @@
   the answer from its connect, so its disconnect is written exactly when its connect was.
 - **Filter for stored positions.** `web_player.progress_filter` limits for which movies, series and recordings the
   watch progress is stored, for example `Group ~ "Movies"`. Leave it empty to store every position, as before.
+- **Volume slider and a menu in the live player.** The volume slider is wider and is there on phones too. On a small
+  picture the bar keeps pause, stop, mute, the slider, the previous and next channel and full screen. The programme
+  guide, the source, the sound track, the subtitles, picture in picture and the shortcuts are in the menu with the three
+  dots. A browser that does not let a page set the volume (Safari on an iPhone) shows only the mute button.
 
 ## 3.4.0 (2026-12-20)
 
