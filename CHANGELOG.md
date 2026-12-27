@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Config blocks for the custom stream response and the interner GC.** `config.yml` now holds
+  `custom_stream_response:` (`enabled`, `path`, `timeout_secs`, `error_status`) and `interner_gc:`
+  (`interval_secs`, `min_pool_size`) instead of the six flat keys. At the first start with automatic
+  writes on, the file is rewritten once with a backup: comments, order and `${env:VAR}` references
+  stay, and a file without the old keys is never touched. The old keys still work but are deprecated;
+  a value in the block wins over the old key of the same field, and the log names the old keys that
+  stay in the file. An older version does not know the new blocks and refuses a file that uses them,
+  so convert the blocks back to the flat keys before a downgrade.
 - **Setup wizard with Easy and Expert mode.** *Easy* needs four steps: administrator, source, player access and finish.
   *Expert* has every step as before; changing the mode keeps the entries. **Test source** checks address and
   login and names the problem. The server then starts without a manual restart and loads the playlist once, and

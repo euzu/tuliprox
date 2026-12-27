@@ -152,13 +152,13 @@ first accepted manifest. Binding replacement or polling without a new allocation
 When a start exhausts its admission retry budget and has neither a usable window nor preparation still in flight, Tuliprox
 wakes waiting requests and releases its reservation immediately. Capacity denial uses `provider_connections_exhausted`:
 enabled custom video with an asset returns a finite manifest with accessible media; disabled video uses
-`custom_stream_response_error_status` (default `502`); an enabled but missing asset falls back to `503`. Repeated access to
+`custom_stream_response.error_status` (default `502`); an enabled but missing asset falls back to `503`. Repeated access to
 that failed lease does not start new retries. A fresh master may start again after capacity becomes available. Cancelling
 one viewer does not terminate another viewer's shared work, and stale cleanup cannot release a successor binding.
 Running account provisioning is a provisional result and keeps Pending/Idle leases retryable, including when
 provisioning media is unavailable. Only an explicit capacity failure selects the provider-exhausted video; generic
 preparation failures use the channel-unavailable response. Without a usable custom video, a pending start answers
-HTTP `503 Service Unavailable` with `Retry-After: 2` while it still runs, and `custom_stream_response_error_status`
+HTTP `503 Service Unavailable` with `Retry-After: 2` while it still runs, and `custom_stream_response.error_status`
 (default `502`) after it has failed.
 
 The resource deadline is captured from the existing resource retry budget. Playlist polling, additional viewers and

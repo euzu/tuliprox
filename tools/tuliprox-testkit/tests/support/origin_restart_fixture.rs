@@ -435,7 +435,7 @@ impl Fixture {
         std::fs::create_dir(&responses)?;
         std::fs::write(responses.join("channel_unavailable.ts"), bytes(9, 0))?;
         let original = std::fs::read_to_string(&paths.config_file)?;
-        std::fs::write(&paths.config_file, format!("custom_stream_response_enabled: true\ncustom_stream_response_path: '{}'\ncustom_stream_response_error_status: 502\nconnect_timeout_secs: 1\n{original}    origin_manifest_timeout_ms: 3000\n    initial_manifest_wait_timeout_secs: 15\n    max_segments_prefetch: 0\n    segment_repair:\n      max_level: off\n", responses.display().to_string().replace('\'', "''")))?;
+        std::fs::write(&paths.config_file, format!("custom_stream_response:\n  enabled: true\n  path: '{}'\n  error_status: 502\nconnect_timeout_secs: 1\n{original}    origin_manifest_timeout_ms: 3000\n    initial_manifest_wait_timeout_secs: 15\n    max_segments_prefetch: 0\n    segment_repair:\n      max_level: off\n", responses.display().to_string().replace('\'', "''")))?;
         if let Some((sanitize, case)) = provider {
             configure_provider(&paths, address, sanitize, case)?;
         }

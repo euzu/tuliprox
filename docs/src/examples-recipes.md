@@ -181,7 +181,7 @@ sources:
 ## 3. Generating Custom Fallback Videos (FFmpeg)
 
 If a provider stream returns a 404 or the user hits their connection limit, it is much more elegant to play an info video ("Channel Offline") than letting
-the player hang endlessly on a dropped HTTP connection. Tuliprox searches the `custom_stream_response_path` folder for exactly named `.ts` files
+the player hang endlessly on a dropped HTTP connection. Tuliprox searches the `custom_stream_response.path` folder for exactly named `.ts` files
 (MPEG-TS).
 
 You can turn a simple image (`blank_screen.jpg`) into a clean, 10-second fallback stream with a silent audio track (crucial for player A/V
@@ -195,7 +195,7 @@ ffmpeg -y -nostdin -loop 1 -framerate 30 -i blank_screen.jpg -f lavfi \
 ```
 
 Move `channel_unavailable.ts` into your resources folder. Tuliprox will loop this file from RAM until the user switches channels or the
-`custom_stream_response_timeout_secs` limit is reached.
+`custom_stream_response.timeout_secs` limit is reached.
 
 ---
 
