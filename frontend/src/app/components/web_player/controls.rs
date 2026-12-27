@@ -114,7 +114,7 @@ pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction>
 }
 
 /// One shortcut row of the help dialog: the keys and the i18n key of the action.
-pub(super) const SHORTCUT_HELP: [(&str, &str); 9] = [
+const SHORTCUT_HELP: [(&str, &str); 9] = [
     ("Space, K", "LABEL.WEB_PLAYER_KEY_PAUSE"),
     ("F", "LABEL.WEB_PLAYER_FULLSCREEN"),
     ("Double-click", "LABEL.WEB_PLAYER_KEY_DOUBLE_CLICK"),
@@ -125,6 +125,16 @@ pub(super) const SHORTCUT_HELP: [(&str, &str); 9] = [
     ("C", "LABEL.WEB_PLAYER_KEY_CHANNELS"),
     ("Esc", "LABEL.WEB_PLAYER_KEY_ESCAPE"),
 ];
+
+/// The shortcuts that do something for what plays: a live channel has no position to jump in, a title no channels.
+pub(super) fn shortcut_help(is_live: bool, channel_step: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    SHORTCUT_HELP.into_iter().filter(move |(_, label)| match *label {
+        "LABEL.WEB_PLAYER_KEY_SEEK" => !is_live,
+        "LABEL.WEB_PLAYER_KEY_CHANNEL" => is_live || channel_step,
+        "LABEL.WEB_PLAYER_KEY_CHANNELS" => is_live,
+        _ => true,
+    })
+}
 
 /// Countdown to the next episode. Ticking is driven by the view, one step per second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -390,5 +400,15 @@ mod tests {
         assert_eq!(channel_step_for_swipe(0.0, -120.0, 1, true), None, "bar, list or lower edge");
         assert_eq!(channel_step_for_swipe(f64::NAN, -120.0, 1, false), None);
         assert_eq!(channel_step_for_swipe(0.0, f64::INFINITY, 1, false), None);
+    }
+
+    #[test]
+    fn the_help_lists_only_keys_that_work() {
+        let keys = |is_live, step| shortcut_help(is_live, step).map(|(keys, _)| keys).collect::<Vec<_>>();
+        let (seek, channel, list) = ("\u{2190} \u{2192}", "PageUp, PageDown", "C");
+        let shown = |is_live, step| [seek, channel, list].map(|key| keys(is_live, step).contains(&key));
+        assert_eq!(shown(true, true), [false, true, true], "live");
+        assert_eq!(shown(false, false), [true, false, false], "film");
+        assert_eq!(shown(false, true), [true, true, false], "past programme");
     }
 }

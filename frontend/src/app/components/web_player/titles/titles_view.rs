@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{
     app::components::{
-        menu_item::MenuItem, select::Select, AppIcon, DropDownOption, DropDownSelection, LoadingIndicator, NoContent,
-        Search, TextButton,
+        menu_item::MenuItem, select::Select, web_player::lazy_picture::LazyPicture, AppIcon, DropDownOption,
+        DropDownSelection, LoadingIndicator, NoContent, Search, TextButton,
     },
     i18n::{use_active_locale, use_translation},
     services::{CatalogPageFilter, TitleKind, WebCatalogService},
@@ -77,15 +77,6 @@ impl PartialEq for PosterCardProps {
 
 #[component]
 fn PosterCard(props: &PosterCardProps) -> Html {
-    let broken = use_state(|| false);
-    {
-        let broken = broken.clone();
-        use_effect_with(props.item.poster.clone(), move |_| {
-            broken.set(false);
-            || ()
-        });
-    }
-
     let item = &props.item;
     let poster_url = item.poster.as_deref().map(str::trim).filter(|url| !url.is_empty());
     let rating = format_rating(item.rating);
@@ -114,9 +105,10 @@ fn PosterCard(props: &PosterCardProps) -> Html {
         let index = props.index;
         Callback::from(move |event: KeyboardEvent| on_keydown.emit((index, event)))
     };
-    let onerror = {
-        let broken = broken.clone();
-        Callback::from(move |_: Event| broken.set(true))
+    let fallback = html! {
+        <div class="tp__web-titles__poster-fallback" aria-hidden="true">
+            <AppIcon name="Movie" />
+        </div>
     };
 
     html! {
@@ -132,12 +124,10 @@ fn PosterCard(props: &PosterCardProps) -> Html {
             {onkeydown}
         >
             <div class="tp__web-titles__poster">
-                if let Some(url) = poster_url.filter(|_| !*broken) {
-                    <img src={url.to_string()} alt="" loading="lazy" decoding="async" {onerror} />
+                if let Some(url) = poster_url {
+                    <LazyPicture url={url.to_string()} fallback={fallback.clone()} />
                 } else {
-                    <div class="tp__web-titles__poster-fallback" aria-hidden="true">
-                        <AppIcon name="Movie" />
-                    </div>
+                    { fallback }
                 }
             </div>
             <span class="tp__web-titles__card-caption" aria-hidden="true">

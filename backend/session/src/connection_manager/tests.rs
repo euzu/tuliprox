@@ -116,13 +116,20 @@ fn create_test_connection_manager() -> Arc<ConnectionManager> { create_test_conn
 fn create_test_connection_manager_with_history(
     history_config: Option<&tuliprox_core::model::StreamHistoryConfig>,
 ) -> Arc<ConnectionManager> {
+    create_test_connection_manager_with_geo_ip(history_config, None)
+}
+
+fn create_test_connection_manager_with_geo_ip(
+    history_config: Option<&tuliprox_core::model::StreamHistoryConfig>,
+    geo_ip: Option<GeoIp>,
+) -> Arc<ConnectionManager> {
     let app_cfg = create_test_app_config();
     let event_manager = Arc::new(EventManager::new());
     let provider_manager = Arc::new(ActiveProviderManager::new(&app_cfg, &event_manager));
     let shared_manager = Arc::new(SharedStreamManager::new(Arc::clone(&provider_manager)));
     provider_manager.set_shared_stream_manager(&shared_manager);
 
-    let geo_ip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let geo_ip = Arc::new(ArcSwapOption::from(geo_ip.map(Arc::new)));
     let config = app_cfg.config.load();
     let user_manager = Arc::new(ActiveUserManager::new(&config, &geo_ip, &event_manager));
 

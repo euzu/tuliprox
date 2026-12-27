@@ -662,7 +662,7 @@ impl ActiveUserManager {
 
     pub fn shutdown(&self) { self.adaptive_expiry_cancel.cancel(); }
 
-    pub(super) fn lookup_country(&self, client_ip: &str) -> Option<String> {
+    pub(crate) fn lookup_country(&self, client_ip: &str) -> Option<String> {
         let geoip = self.geo_ip.load();
         (*geoip).as_ref().and_then(|geoip_db| geoip_db.lookup(&strip_port(client_ip)))
     }

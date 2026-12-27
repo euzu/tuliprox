@@ -2,8 +2,8 @@ use super::{
     avoid_sources::{forget_avoid_source, played_long_enough, remember_avoid_source, stored_avoid_source_ids},
     channels::ChannelStep,
     controls::{
-        action_for_key, channel_step_for_swipe, AutoplayCountdown, BarVisibility, KeyGuard, PlayerAction,
-        NEXT_EPISODE_COUNTDOWN_SECS, SHORTCUT_HELP,
+        action_for_key, channel_step_for_swipe, shortcut_help, AutoplayCountdown, BarVisibility, KeyGuard,
+        PlayerAction, NEXT_EPISODE_COUNTDOWN_SECS,
     },
     home::is_forbidden_error,
     media::{
@@ -1100,12 +1100,14 @@ fn beside_picture(event: &MouseEvent, browser_controls: bool) -> bool {
 /// What the shortcuts dialog shows and answers.
 struct ShortcutsDialogArgs<'a> {
     translate: &'a YewI18n,
+    is_live: bool,
+    channel_step: bool,
     on_close: Callback<()>,
     on_close_named: Callback<String>,
 }
 
 fn shortcuts_dialog(args: ShortcutsDialogArgs<'_>) -> Html {
-    let ShortcutsDialogArgs { translate, on_close, on_close_named } = args;
+    let ShortcutsDialogArgs { translate, is_live, channel_step, on_close, on_close_named } = args;
     html! {
         <CustomDialog
             class="tp__content-dialog"
@@ -1117,7 +1119,7 @@ fn shortcuts_dialog(args: ShortcutsDialogArgs<'_>) -> Html {
         >
             <h2>{ translate.t("LABEL.WEB_PLAYER_SHORTCUTS") }</h2>
             <div class="tp__web-player-stage__help">
-                { for SHORTCUT_HELP.iter().map(|&(keys, label_key)| html! {
+                { for shortcut_help(is_live, channel_step).map(|(keys, label_key)| html! {
                     <>
                         <strong>{ keys }</strong>
                         <span>{ translate.t(label_key) }</span>
@@ -1996,6 +1998,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let help_dialog = if *help_open {
         shortcuts_dialog(ShortcutsDialogArgs {
             translate: &translate,
+            is_live,
+            channel_step: props.on_channel_step.is_some(),
             on_close: on_help_close,
             on_close_named: on_help_close_named,
         })

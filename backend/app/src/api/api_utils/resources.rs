@@ -23,14 +23,20 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt};
 use log::{debug, error, warn};
 use shared::{
     model::{InputFetchMethod, PlaylistItemType, ResourceOutputPolicy, StreamChannel},
     utils::sanitize_sensitive_info,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::RwLock;
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, RwLock};
 use url::Url;
 
 pub(crate) async fn force_hls_resource_response(
@@ -103,12 +109,48 @@ pub(super) fn get_mime_type(headers: &HeaderMap, resource_url: &str) -> Option<S
         })
 }
 
+/// Body stream that signals the permit holder when it ends. Dropping the stream drops the sender and signals as well.
+struct PermitBodyStream<S> {
+    inner: S,
+    release: Option<oneshot::Sender<()>>,
+}
+
+impl<S: Stream + Unpin> Stream for PermitBodyStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let result = Pin::new(&mut self.inner).poll_next(cx);
+        if matches!(result, Poll::Ready(None)) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+        result
+    }
+}
+
+/// A spawned task owns the permit until the body stream releases it or the timeout passes.
+/// The timeout starts with the response headers, so a client that never reads the body cannot hold the host permit for all users.
+fn with_permit_held<S>(stream: S, permit: Option<OwnedSemaphorePermit>) -> PermitBodyStream<S> {
+    let Some(permit) = permit else {
+        return PermitBodyStream { inner: stream, release: None };
+    };
+    let (release, released) = oneshot::channel();
+    tokio::spawn(async move {
+        // The task owns the permit until the wait ends: the body ended, was dropped, or the timeout passed.
+        let _permit = permit;
+        let _ = tokio::time::timeout(RESOURCE_ATTEMPT_TIMEOUT, released).await;
+    });
+    PermitBodyStream { inner: stream, release: Some(release) }
+}
+
 pub(super) async fn build_resource_stream_response(
     app_state: &Arc<AppState>,
     cache_key: Option<&str>,
     fetch_policy: ResourceFetchPolicy,
     resource_url: &str,
     response: reqwest::Response,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> axum::response::Response {
     let sanitized_resource_url = sanitize_sensitive_info(resource_url);
     let status = response.status();
@@ -156,6 +198,7 @@ pub(super) async fn build_resource_stream_response(
                         let writer = async_file_writer(file);
                         let add_cache_content = get_add_cache_content(cache_key, mime_type, &app_state.cache);
                         let tee = tee_stream(byte_stream, writer, &resource_path, add_cache_content);
+                        let tee = with_permit_held(tee, permit);
                         return try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(tee)));
                     }
                     Err(err) => {
@@ -173,7 +216,7 @@ pub(super) async fn build_resource_stream_response(
         }
     }
 
-    try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(byte_stream)))
+    try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(with_permit_held(byte_stream, permit))))
 }
 
 /// Whether outbound requests of this selection may leave through a proxy, including one provided by
@@ -315,7 +358,6 @@ pub(super) async fn fetch_resource_with_timeout_and_selection(
                 .await
             }
         };
-        drop(permit);
         let response = match result {
             // The single-attempt path hands HTTP error statuses back as responses; treat them as a failed
             // fetch, as the retrying path did.
@@ -364,12 +406,15 @@ pub(super) async fn fetch_resource_with_timeout_and_selection(
                 method = InputFetchMethod::GET;
             }
             current_url = next_url;
+            // A redirect hop releases its permit at once. The next hop takes the permit of its own host.
+            drop(permit);
             continue;
         }
 
         if status.is_success() {
             return Some(
-                build_resource_stream_response(app_state, cache_key, fetch_policy, resource_url, response).await,
+                build_resource_stream_response(app_state, cache_key, fetch_policy, resource_url, response, permit)
+                    .await,
             );
         }
 

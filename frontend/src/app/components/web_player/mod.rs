@@ -6,6 +6,7 @@ mod controls;
 mod favourites;
 mod guide_panel;
 mod home;
+pub(super) mod lazy_picture;
 mod live;
 pub(crate) mod media;
 mod position_bar;

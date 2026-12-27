@@ -25,6 +25,15 @@
   seven days and skips such a member at the next start of its failover group, instead of trying it again and
   failing in the browser. The browser itself also remembers a member it could not decode until that member plays
   for five seconds. A member picked by hand is always tried.
+- Fixed: the stream history shows a stream the viewer stopped or switched in the web player as closed by the client, not
+  as kicked, and has the country of the viewer also for failed connections.
+- Fixed: the shortcut help of the web player lists only the keys that work for what plays. The arrow keys jump in films,
+  episodes, recordings and past programmes, not in a live channel.
+- Fixed: posters in the web player no longer stay empty after fast scrolling. A poster is loaded only while its card is
+  visible and is tried again after a failed load. The server counts a running poster download against its limit per host
+  until the download is complete, so fast scrolling cannot flood the provider.
+- Fixed: input, select and search fields keep their height when the space runs short. On a phone the file select of the
+  mappings and templates was squeezed to nothing.
 - Fixed: Firefox shows the slim scrollbars of the theme instead of its own light ones.
 - Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
   page went back to the sign-in.

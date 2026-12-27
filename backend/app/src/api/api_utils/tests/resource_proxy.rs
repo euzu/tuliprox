@@ -1,8 +1,8 @@
 use super::{
     acquire_resource_host_permit, create_test_app_state, fetch_resource_with_timeout, get_resource_host_semaphore,
     media_server_image_error_status, resource_input_for_url, resource_proxy_response, resource_redirect_or_proxy,
-    resource_response, spawn_legacy_hls_test_origin, ResourceFetchPolicy, RESOURCE_HOST_CONCURRENCY_LIMIT,
-    RESOURCE_HOST_MAP_PRUNE_THRESHOLD,
+    resource_response, spawn_legacy_hls_test_origin, ResourceFetchPolicy, RESOURCE_ATTEMPT_TIMEOUT,
+    RESOURCE_HOST_CONCURRENCY_LIMIT, RESOURCE_HOST_MAP_PRUNE_THRESHOLD,
 };
 use crate::{
     media_server::{MediaServerError, MediaServerErrorKind},
@@ -18,16 +18,17 @@ use http_body_util::BodyExt;
 use std::{
     collections::HashMap,
     fmt::Write as _,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::RwLock,
+    sync::{oneshot, RwLock},
 };
 use url::Url;
 
@@ -730,4 +731,233 @@ async fn resource_limiter_prunes_idle_entries_above_threshold_while_keeping_acti
     assert!(acquired.is_some(), "must acquire permit once one is released");
     drop(new_permit);
     drop(more_permits);
+}
+
+/// Origin that sends response headers at once and holds each body until the test releases it.
+struct HoldingOrigin {
+    addr: SocketAddr,
+    requests: Arc<AtomicUsize>,
+    releases: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HoldingOrigin {
+    async fn wait_for_requests(&self, expected: usize) {
+        while self.requests.load(Ordering::SeqCst) < expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn release_one(&self) -> bool {
+        let mut releases = self.releases.lock().expect("release registry lock");
+        if releases.is_empty() {
+            return false;
+        }
+        releases.remove(0).send(()).is_ok()
+    }
+
+    fn release_all(&self) {
+        let mut releases = self.releases.lock().expect("release registry lock");
+        for release in releases.drain(..) {
+            let _ = release.send(());
+        }
+    }
+}
+
+async fn spawn_holding_origin() -> HoldingOrigin {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("mock origin binds");
+    let addr = listener.local_addr().expect("mock origin address");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(Mutex::new(Vec::new()));
+    let task = tokio::spawn({
+        let requests = Arc::clone(&requests);
+        let releases = Arc::clone(&releases);
+        async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let requests = Arc::clone(&requests);
+                let releases = Arc::clone(&releases);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0_u8; 1024];
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    let (sender, receiver) = oneshot::channel();
+                    releases.lock().expect("release registry lock").push(sender);
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                    let _ = receiver.await;
+                    let _ = socket.write_all(b"0123456789").await;
+                    let _ = socket.flush().await;
+                });
+            }
+        }
+    });
+    HoldingOrigin { addr, requests, releases, task }
+}
+
+fn holding_origin_client(app_state: &crate::api::model::AppState, origin: &HoldingOrigin) {
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", origin.addr)).expect("test proxy"))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("mock client");
+    install_public_resource_client(app_state, client);
+}
+
+async fn fetch_holding_response(
+    app_state: &Arc<crate::api::model::AppState>,
+    host: &str,
+    name: &str,
+) -> axum::response::Response {
+    let resource_url = format!("http://{host}/{name}.png");
+    let url = Url::parse(&resource_url).expect("valid url");
+    fetch_resource_with_timeout(
+        app_state,
+        &url,
+        ResourceFetchPolicy::Public,
+        &resource_url,
+        &HashMap::new(),
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("response headers arrive")
+}
+
+#[tokio::test]
+async fn resource_permit_is_held_until_response_body_ends() {
+    let origin = spawn_holding_origin().await;
+    let app_state = create_test_app_state();
+    holding_origin_client(&app_state, &origin);
+    let host = "8.8.8.21";
+
+    let mut fetch_tasks = Vec::new();
+    for index in 0..RESOURCE_HOST_CONCURRENCY_LIMIT {
+        let app_state = Arc::clone(&app_state);
+        fetch_tasks
+            .push(tokio::spawn(async move { fetch_holding_response(&app_state, host, &format!("img{index}")).await }));
+    }
+    let mut responses = Vec::new();
+    for fetch_task in fetch_tasks {
+        responses.push(fetch_task.await.expect("fetch task"));
+    }
+    assert_eq!(origin.requests.load(Ordering::SeqCst), RESOURCE_HOST_CONCURRENCY_LIMIT);
+    let semaphore = get_resource_host_semaphore(host).expect("host semaphore");
+    assert_eq!(semaphore.available_permits(), 0, "unfinished bodies hold every permit of the host");
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Bytes>(RESOURCE_HOST_CONCURRENCY_LIMIT);
+    for response in responses {
+        let done_tx = done_tx.clone();
+        tokio::spawn(async move {
+            let body = response.into_body().collect().await.expect("response body").to_bytes();
+            let _ = done_tx.send(body).await;
+        });
+    }
+    drop(done_tx);
+
+    let seventh_app_state = Arc::clone(&app_state);
+    let seventh = tokio::spawn(async move { fetch_holding_response(&seventh_app_state, host, "img7").await });
+    let seventh_reached = tokio::time::timeout(Duration::from_millis(300), origin.wait_for_requests(7)).await;
+    assert!(
+        seventh_reached.is_err(),
+        "seventh request must not reach the origin while six bodies are unfinished, requests={}",
+        origin.requests.load(Ordering::SeqCst)
+    );
+
+    assert!(origin.release_one(), "one held body is released");
+    let body = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .expect("one body ends")
+        .expect("body report");
+    assert_eq!(body, Bytes::from_static(b"0123456789"));
+    tokio::time::timeout(Duration::from_secs(2), origin.wait_for_requests(7))
+        .await
+        .expect("seventh request reaches the origin after one body ended");
+    assert_eq!(origin.requests.load(Ordering::SeqCst), 7);
+    assert_eq!(semaphore.available_permits(), 0, "the seventh body holds the freed permit");
+
+    origin.release_all();
+    let seventh_response = seventh.await.expect("seventh fetch task");
+    assert_eq!(
+        seventh_response.into_body().collect().await.expect("seventh body").to_bytes(),
+        Bytes::from_static(b"0123456789")
+    );
+    for _ in 1..RESOURCE_HOST_CONCURRENCY_LIMIT {
+        assert!(done_rx.recv().await.is_some(), "remaining bodies end");
+    }
+    origin.task.abort();
+}
+
+#[tokio::test]
+async fn dropping_unfinished_resource_response_releases_host_permit() {
+    let origin = spawn_holding_origin().await;
+    let app_state = create_test_app_state();
+    holding_origin_client(&app_state, &origin);
+    let host = "8.8.8.22";
+
+    let mut responses = Vec::new();
+    for index in 0..RESOURCE_HOST_CONCURRENCY_LIMIT {
+        responses.push(fetch_holding_response(&app_state, host, &format!("img{index}")).await);
+    }
+    assert_eq!(origin.requests.load(Ordering::SeqCst), RESOURCE_HOST_CONCURRENCY_LIMIT);
+    let semaphore = get_resource_host_semaphore(host).expect("host semaphore");
+    assert_eq!(semaphore.available_permits(), 0, "unfinished bodies hold every permit of the host");
+
+    drop(responses.pop());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while semaphore.available_permits() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dropping one response releases its permit");
+    assert_eq!(semaphore.available_permits(), 1);
+
+    origin.release_all();
+    drop(responses);
+    origin.task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unread_resource_body_releases_host_permit_after_attempt_timeout() {
+    let origin = spawn_holding_origin().await;
+    let app_state = create_test_app_state();
+    holding_origin_client(&app_state, &origin);
+    let host = "8.8.8.23";
+
+    let mut responses = Vec::new();
+    for index in 0..RESOURCE_HOST_CONCURRENCY_LIMIT {
+        responses.push(fetch_holding_response(&app_state, host, &format!("img{index}")).await);
+    }
+    let semaphore = get_resource_host_semaphore(host).expect("host semaphore");
+    assert_eq!(semaphore.available_permits(), 0, "unread bodies hold every permit of the host");
+
+    tokio::time::advance(RESOURCE_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
+    // Advance in steps: the paused clock may jump while the responses are fetched, so a holder can start later.
+    for _ in 0..60 {
+        if semaphore.available_permits() == RESOURCE_HOST_CONCURRENCY_LIMIT {
+            break;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        semaphore.available_permits(),
+        RESOURCE_HOST_CONCURRENCY_LIMIT,
+        "unread bodies release their permits after the attempt timeout"
+    );
+
+    origin.release_all();
+    drop(responses);
+    origin.task.abort();
 }
