@@ -54,6 +54,21 @@ pub struct EasySourceForm {
     pub epg_url: String,
 }
 
+/// Source fields the current kind does not use.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeptSourceFields {
+    username: Option<String>,
+    password: Option<String>,
+    stalker: Option<StalkerInputConfigDto>,
+}
+
+fn mac_address(stalker: Option<&StalkerInputConfigDto>) -> String {
+    stalker
+        .and_then(|stalker| stalker.device.as_ref())
+        .and_then(|device| device.mac_address.clone())
+        .unwrap_or_default()
+}
+
 impl EasySourceForm {
     pub fn from_input(input: &ConfigInputDto) -> Option<Self> {
         let kind = EasySourceKind::from_input_type(input.input_type)?;
@@ -62,12 +77,7 @@ impl EasySourceForm {
             url: input.url.clone(),
             username: input.username.clone().unwrap_or_default(),
             password: input.password.clone().unwrap_or_default(),
-            mac_address: input
-                .stalker
-                .as_ref()
-                .and_then(|stalker| stalker.device.as_ref())
-                .and_then(|device| device.mac_address.clone())
-                .unwrap_or_default(),
+            mac_address: mac_address(input.stalker.as_ref()),
             epg_url: own_epg_url(input),
         })
     }
@@ -104,11 +114,8 @@ impl EasySourceForm {
                 input.password = (!self.password.is_empty()).then(|| self.password.clone());
                 input.stalker = None;
             }
-            EasySourceKind::M3u => {
-                input.username = None;
-                input.password = None;
-                input.stalker = None;
-            }
+            // The form does not show a login for a playlist; one entered in Expert mode stays.
+            EasySourceKind::M3u => input.stalker = None,
             EasySourceKind::Stalker => {
                 input.username = non_empty_trimmed(&self.username);
                 input.password = (!self.password.is_empty()).then(|| self.password.clone());
@@ -118,6 +125,28 @@ impl EasySourceForm {
             }
         }
         apply_epg_url(input, &self.epg_url);
+    }
+
+    /// Changes the kind of the first input. What the new kind does not use goes to `kept` and comes back with a kind
+    /// that uses it, so a look at another kind loses nothing.
+    pub fn switch_kind(sources: &mut SourcesConfigDto, kind: EasySourceKind, kept: &mut KeptSourceFields) {
+        let mut form = Self::from_sources(sources);
+        if form.kind == kind {
+            return;
+        }
+        if let Some(input) = sources.inputs.first_mut() {
+            kept.username = input.username.take().or(kept.username.take());
+            kept.password = input.password.take().or(kept.password.take());
+            kept.stalker = input.stalker.take().or(kept.stalker.take());
+            if kind == EasySourceKind::Stalker {
+                input.stalker.clone_from(&kept.stalker);
+            }
+        }
+        form.kind = kind;
+        form.username = kept.username.clone().unwrap_or_default();
+        form.password = kept.password.clone().unwrap_or_default();
+        form.mac_address = mac_address(kept.stalker.as_ref());
+        form.write_to_sources(sources);
     }
 
     /// The input the test endpoint receives: the stored first input with the form applied,
@@ -175,6 +204,14 @@ pub fn default_easy_target() -> ConfigTargetDto {
         ],
         ..ConfigTargetDto::default()
     }
+}
+
+fn own_epg_source_count(input: &ConfigInputDto) -> usize {
+    input
+        .epg
+        .as_ref()
+        .and_then(|epg| epg.sources.as_ref())
+        .map_or(0, |sources| sources.iter().filter(|source| source.source.is_none()).count())
 }
 
 fn own_epg_url(input: &ConfigInputDto) -> String {
@@ -265,7 +302,7 @@ impl ServerAddressForm {
         (protocol == "http" || protocol == "https")
             && !host.is_empty()
             && !host.chars().any(|c| c.is_whitespace() || c == '/')
-            && (port.is_empty() || port.parse::<u16>().is_ok())
+            && (port.is_empty() || port.parse::<u16>().is_ok_and(|port| port != 0))
     }
 }
 
@@ -360,7 +397,9 @@ fn write_player_credential(username: &str, password: &str, target: &str, api_use
         });
         return;
     }
-    if let Some(first) = api_users.first_mut() {
+    // The form reads the first existing credential, which can belong to a later entry.
+    let index = api_users.iter().position(|user| !user.credentials.is_empty()).unwrap_or_default();
+    if let Some(first) = api_users.get_mut(index) {
         if first.credentials.is_empty() {
             first.credentials.push(ProxyUserCredentialsDto {
                 username: username.to_string(),
@@ -398,13 +437,14 @@ fn write_server_entry(server: &ServerAddressForm, api_proxy: &mut ApiProxyConfig
     }
 }
 
-/// Whether the entries fit the short forms: at most one plain input without aliases,
+/// Whether the entries fit the short forms: at most one plain input without aliases and with at most one own guide,
 /// at most one source with at most one target, at most one player user.
 pub fn easy_fits(sources: &SourcesConfigDto, api_users: &[TargetUserDto]) -> bool {
     let input_fits = sources.inputs.len() <= 1
         && sources.inputs.iter().all(|input| {
             EasySourceKind::from_input_type(input.input_type).is_some()
                 && input.aliases.as_ref().is_none_or(Vec::is_empty)
+                && own_epg_source_count(input) <= 1
         });
     let source_fits = sources.sources.len() <= 1 && sources.sources.iter().all(|source| source.targets.len() <= 1);
     let player_count: usize = api_users.iter().map(|user| user.credentials.len()).sum();
@@ -421,10 +461,20 @@ pub struct PlayerData {
     pub guide_url: String,
 }
 
+/// A host as it stands in an address: an IPv6 address needs brackets.
+fn url_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('/');
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
 /// `protocol://host[:port][/path]` from a server entry, without a trailing slash.
 pub fn server_base_url(protocol: &str, host: &str, port: Option<&str>, path: Option<&str>) -> String {
     let protocol = protocol.trim().trim_end_matches(':').trim_end_matches('/').to_ascii_lowercase();
-    let host = host.trim().trim_end_matches('/');
+    let host = url_host(host);
     let port = port.map(str::trim).filter(|port| !port.is_empty());
     let path = path.map(normalize_web_path).filter(|path| path != "/");
     let mut url = format!("{protocol}://{host}");
@@ -504,7 +554,7 @@ pub fn web_address_after_setup(page: &PageLocation, setup_port: u16, new_port: u
 /// The web UI address after the setup, on the host the wizard page was reached at.
 pub fn web_ui_url(protocol: &str, host: &str, port: u16, path: &str) -> String {
     let protocol = protocol.trim().trim_end_matches(':').trim_end_matches('/').to_ascii_lowercase();
-    let host = host.trim().trim_end_matches('/');
+    let host = url_host(host);
     let normalized = normalize_web_path(path);
     let port_part = if port == 0 || port == default_port_for(&protocol) { String::new() } else { format!(":{port}") };
     format!("{protocol}://{host}{port_part}{normalized}")
@@ -637,15 +687,15 @@ mod tests {
     }
 
     #[test]
-    fn m3u_form_round_trip_clears_credentials_and_keeps_hidden_fields() {
+    fn m3u_form_round_trip_keeps_hidden_fields() {
         let original = input(InputType::M3u);
         let form = EasySourceForm::from_input(&original).expect("m3u input fits the form");
         let mut written = original.clone();
         form.apply_to_input(&mut written);
 
         assert_eq!(written.input_type, InputType::M3u);
-        assert_eq!(written.username, None);
-        assert_eq!(written.password, None);
+        assert_eq!(written.username, original.username);
+        assert_eq!(written.password, original.password);
         assert_eq!(written.headers, original.headers);
         assert_eq!(written.priority, 7);
     }
@@ -851,6 +901,69 @@ mod tests {
     fn expiry_date_is_formatted_as_iso_day() {
         assert_eq!(format_expiry_date(1_893_456_000), "2030-01-01");
         assert_eq!(format_expiry_date(i64::MAX), "");
+    }
+
+    #[test]
+    fn a_look_at_another_kind_loses_nothing() {
+        let mut stalker = input(InputType::Stalker);
+        stalker.username = Some("user".to_string());
+        stalker.password = Some("secret".to_string());
+        stalker.stalker = Some(StalkerInputConfigDto {
+            device: Some(StalkerDeviceProfileDto {
+                mac_address: Some("00:1A:79:00:00:01".to_string()),
+                ..StalkerDeviceProfileDto::default()
+            }),
+            ..StalkerInputConfigDto::default()
+        });
+        let mut sources = SourcesConfigDto { inputs: vec![stalker.clone()], ..SourcesConfigDto::default() };
+        let mut kept = KeptSourceFields::default();
+
+        EasySourceForm::switch_kind(&mut sources, EasySourceKind::M3u, &mut kept);
+        let playlist = &sources.inputs[0];
+        assert_eq!(playlist.input_type, InputType::M3u);
+        assert_eq!((&playlist.username, &playlist.password, &playlist.stalker), (&None, &None, &None));
+
+        EasySourceForm::switch_kind(&mut sources, EasySourceKind::Xtream, &mut kept);
+        assert_eq!(sources.inputs[0].username.as_deref(), Some("user"));
+        assert_eq!(sources.inputs[0].stalker, None);
+
+        EasySourceForm::switch_kind(&mut sources, EasySourceKind::Stalker, &mut kept);
+        assert_eq!(sources.inputs[0], stalker);
+    }
+
+    #[test]
+    fn easy_fits_rejects_a_second_own_guide() {
+        let guide = |url: &str| EpgSourceDto { url: url.to_string(), ..EpgSourceDto::default() };
+        let mut source = input(InputType::M3u);
+        source.epg = Some(EpgConfigDto {
+            sources: Some(vec![guide("http://one.example"), guide("http://two.example")]),
+            ..EpgConfigDto::default()
+        });
+        assert!(!easy_fits(&SourcesConfigDto { inputs: vec![source], ..SourcesConfigDto::default() }, &[]));
+    }
+
+    #[test]
+    fn the_player_is_written_where_it_was_read() {
+        let user = |username: &str| ProxyUserCredentialsDto {
+            username: username.to_string(),
+            ..ProxyUserCredentialsDto::default()
+        };
+        let mut users = vec![
+            TargetUserDto { target: "one".to_string(), credentials: Vec::new() },
+            TargetUserDto { target: "two".to_string(), credentials: vec![user("old")] },
+        ];
+        write_player_credential("new", "secret", "one", &mut users);
+        assert!(users[0].credentials.is_empty());
+        assert_eq!(users[1].credentials.len(), 1);
+        assert_eq!(users[1].credentials[0].username, "new");
+    }
+
+    #[test]
+    fn addresses_put_ipv6_in_brackets_and_refuse_port_zero() {
+        assert_eq!(server_base_url("http", "2001:db8::1", Some("8901"), None), "http://[2001:db8::1]:8901");
+        assert_eq!(server_base_url("http", "[2001:db8::1]", None, None), "http://[2001:db8::1]");
+        assert_eq!(web_ui_url("http:", "2001:db8::1", 8901, "/"), "http://[2001:db8::1]:8901/");
+        assert!(!ServerAddressForm::from_location_parts("http", "nas", "0").is_valid());
     }
 
     #[test]

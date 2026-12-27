@@ -1,7 +1,8 @@
 use super::{
-    step_api_users::ApiUsersStep, step_config::ConfigStep, step_easy_player::EasyPlayerStep,
-    step_easy_source::EasySourceStep, step_finish::FinishStep, step_plugins::PluginsStep, step_sources::SourcesStep,
-    step_welcome::WelcomeStep, SetupConfigFormState, SetupContext, SetupMode, SetupStep,
+    setup_easy::easy_fits, setup_helpers::switch_setup_mode, step_api_users::ApiUsersStep, step_config::ConfigStep,
+    step_easy_player::EasyPlayerStep, step_easy_source::EasySourceStep, step_finish::FinishStep,
+    step_plugins::PluginsStep, step_sources::SourcesStep, step_welcome::WelcomeStep, SetupConfigFormState,
+    SetupContext, SetupMode, SetupStep,
 };
 use crate::{
     app::{
@@ -100,6 +101,16 @@ pub fn Setup() -> Html {
         is_completed: is_completed.clone(),
         submit_error: submit_error.clone(),
     };
+
+    {
+        // An existing configuration can hold more than the short forms show.
+        let context = context.clone();
+        use_effect_with(easy_fits(&sources, &api_users), move |fits| {
+            if !*fits {
+                switch_setup_mode(&context, SetupMode::Expert);
+            }
+        });
+    }
 
     let step = *active_step;
     let value = step.intern();

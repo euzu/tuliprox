@@ -46,15 +46,18 @@ Open `http://<your-host>:8901` afterward. Without a configuration the server sho
 
 1. **Welcome**: name and password of the administrator of the Web UI.
 2. **Source**: an Xtream account, an M3U address or a Stalker portal, and optionally the address of a TV guide.
-   **Test source** sends one request to the provider and tells whether the address and the login work.
+   **Test source** asks the provider once and tells whether the address and the login work. A Stalker portal can need a
+   few requests until its address is found.
 3. **Player access**: name and password for your player, and the address the player uses to reach the server. The
    address of the page you have open is filled in. If that is `localhost`, enter the IP address or the domain of the
-   server, because `localhost` works only on the same computer. Behind a reverse proxy, enter its public address.
+   server, because `localhost` works only on the same computer. Behind a reverse proxy, enter its public protocol,
+   host and port; an address with a path needs *Expert* mode.
 4. **Finish**: saves the configuration. The server starts normally and loads the playlist once. The page then shows
    the Xtream login, the M3U address and the guide address for your player.
 
 *Expert* mode goes through every setting. You can change the mode at any time, your entries stay. The way back to
-*Easy* is offered as long as there is not more than one source, one target and one player user.
+*Easy* is offered as long as there is not more than one Xtream, M3U or Stalker source without aliases, one
+target and one player user.
 
 The wizard does not set up regular updates. Add a [schedule](configuration/config.md) or set `update_on_boot` so that the
 playlist stays current.

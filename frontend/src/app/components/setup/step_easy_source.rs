@@ -1,5 +1,5 @@
 use super::{
-    setup_easy::{format_expiry_date, EasySourceForm, EasySourceKind},
+    setup_easy::{format_expiry_date, EasySourceForm, EasySourceKind, KeptSourceFields},
     setup_helpers::{move_to_next_step, move_to_previous_step, prepare_setup_config},
     ModeSwitchButton,
 };
@@ -12,7 +12,7 @@ use crate::{
     i18n::{use_translation, YewI18n},
     services::SetupSourceTestError,
 };
-use shared::model::SetupSourceTestResult;
+use shared::model::{SetupSourceTestResult, SourcesConfigDto};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -100,18 +100,25 @@ pub fn EasySourceStep() -> Html {
 
     // Every edit writes the form into the sources DTO, clears the shown test result
     // and invalidates an answer that is still on its way.
-    let apply_form = {
+    let apply_sources = {
         let setup_ctx = setup_ctx.clone();
         let test_counter = test_counter.clone();
         let test_running = test_running.clone();
         let test_outcome = test_outcome.clone();
-        Callback::from(move |edited: EasySourceForm| {
-            let mut sources = (*setup_ctx.sources).clone();
-            edited.write_to_sources(&mut sources);
+        Callback::from(move |sources: SourcesConfigDto| {
             setup_ctx.sources.set(sources);
             test_counter.set(*test_counter + 1);
             test_running.set(false);
             test_outcome.set(None);
+        })
+    };
+    let apply_form = {
+        let setup_ctx = setup_ctx.clone();
+        let apply_sources = apply_sources.clone();
+        Callback::from(move |edited: EasySourceForm| {
+            let mut sources = (*setup_ctx.sources).clone();
+            edited.write_to_sources(&mut sources);
+            apply_sources.emit(sources);
         })
     };
 
@@ -129,14 +136,14 @@ pub fn EasySourceStep() -> Html {
         }
     };
 
+    let kept_fields = use_mut_ref(KeptSourceFields::default);
     let handle_kind_select = {
-        let apply_form = apply_form.clone();
-        let form = form.clone();
+        let setup_ctx = setup_ctx.clone();
         Callback::from(move |selected: Rc<Vec<String>>| {
             if let Some(value) = selected.first() {
-                let mut edited = form.clone();
-                edited.kind = kind_from_value(value);
-                apply_form.emit(edited);
+                let mut sources = (*setup_ctx.sources).clone();
+                EasySourceForm::switch_kind(&mut sources, kind_from_value(value), &mut kept_fields.borrow_mut());
+                apply_sources.emit(sources);
             }
         })
     };

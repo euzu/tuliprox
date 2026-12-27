@@ -4393,6 +4393,7 @@
       "WEBUI_USERNAME_REQUIRED": "Le nom d'utilisateur WebUI est requis",
       "WELCOME": "Bienvenue dans l'assistant de configuration tuliprox. Cet assistant vous guidera tout au long du processus de configuration initiale.",
       "EASY_MODE_DESC": "Le chemin court : source, accès du lecteur et fin.",
+      "EASY_MODE_TOO_SMALL": "Le mode facile est prévu pour une source, une cible et un utilisateur de lecteur. Vos saisies vont au-delà.",
       "EXPERT_MODE_DESC": "Tous les réglages de l'assistant complet, étape par étape.",
       "SOURCE_TEST_OK": "Test de la source réussi.",
       "SOURCE_TEST_OK_EXPIRES": "Test de la source réussi. Expire le {date}.",

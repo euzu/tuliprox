@@ -3,8 +3,8 @@
 ## Unreleased
 
 - **Setup wizard with Easy and Expert mode.** *Easy* needs four steps: administrator, source, player access and finish.
-  *Expert* has every step as before; changing the mode keeps the entries. **Test source** checks address and login with
-  one request and names the problem. The server then starts without a manual restart and loads the playlist once, and
+  *Expert* has every step as before; changing the mode keeps the entries. **Test source** checks address and
+  login and names the problem. The server then starts without a manual restart and loads the playlist once, and
   the last page shows the address and login for the player.
 - **The setup wizard shows up again.** On a new installation the page stayed empty, because the setup server did not
   deliver the scripts folder of the web UI. Affected are builds since 2026-12-24.

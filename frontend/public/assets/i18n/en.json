@@ -4393,6 +4393,7 @@
       "WEBUI_USERNAME_REQUIRED": "WebUI username is required",
       "WELCOME": "Welcome to tuliprox setup. This wizard will guide you through the initial setup process.",
       "EASY_MODE_DESC": "The short way: source, player access and finish.",
+      "EASY_MODE_TOO_SMALL": "Easy mode is for one source, one target and one player user. Your entries go beyond that.",
       "EXPERT_MODE_DESC": "Every setting of the full wizard, step by step.",
       "SOURCE_TEST_OK": "Source test passed.",
       "SOURCE_TEST_OK_EXPIRES": "Source test passed. Expires on {date}.",

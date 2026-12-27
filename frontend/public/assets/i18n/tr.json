@@ -4393,6 +4393,7 @@
       "WEBUI_USERNAME_REQUIRED": "WebUI username is required",
       "WELCOME": "Welcome to tuliprox setup. This wizard will guide you through the initial setup process.",
       "EASY_MODE_DESC": "Kısa yol: kaynak, oynatıcı erişimi ve bitirme.",
+      "EASY_MODE_TOO_SMALL": "Kolay mod bir kaynak, bir hedef ve bir oynatıcı kullanıcısı içindir. Girdileriniz bunu aşıyor.",
       "EXPERT_MODE_DESC": "Tam sihirbazın tüm ayarları, adım adım.",
       "SOURCE_TEST_OK": "Kaynak testi başarılı.",
       "SOURCE_TEST_OK_EXPIRES": "Kaynak testi başarılı. Bitiş tarihi {date}.",

@@ -4385,6 +4385,7 @@
       "WEBUI_USERNAME_REQUIRED": "Se requiere el nombre de usuario de WebUI",
       "WELCOME": "Bienvenido a la instalación de tuliprox. Este asistente le guiará por el proceso de configuración inicial.",
       "EASY_MODE_DESC": "El camino corto: fuente, acceso del reproductor y finalizar.",
+      "EASY_MODE_TOO_SMALL": "El modo sencillo es para una fuente, un destino y un usuario de reproductor. Tus datos van más allá.",
       "EXPERT_MODE_DESC": "Todos los ajustes del asistente completo, paso a paso.",
       "SOURCE_TEST_OK": "Prueba de la fuente superada.",
       "SOURCE_TEST_OK_EXPIRES": "Prueba de la fuente superada. Caduca el {date}.",

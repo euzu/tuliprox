@@ -363,28 +363,7 @@ async fn main() {
         info!("Build time: {bts}");
     }
 
-    let mut setup_completed = false;
-    if args.server {
-        let missing_files = missing_required_setup_files(&config_paths);
-        if !missing_files.is_empty() {
-            warn!(
-                "Missing required config files for normal startup ({}). Entering setup mode.",
-                missing_files.join(", ")
-            );
-            if let Err(err) = api::setup_api::start_setup_server(&config_paths, &missing_files).await {
-                exit!("Can't start setup server: {err}");
-            }
-            let still_missing = missing_required_setup_files(&config_paths);
-            if !still_missing.is_empty() {
-                exit!("Setup completed but required config files are still missing ({}).", still_missing.join(", "));
-            }
-            info!("Setup completed. Continuing with normal startup.");
-            setup_completed = true;
-            // The logger and the migrations ran before the config file existed, so both see it only now.
-            init_logger(args.log_level.as_deref(), config_paths.config_file_path.as_str());
-            run_startup_migrations(&config_paths);
-        }
-    }
+    let setup_completed = args.server && run_setup_if_needed(&config_paths, args.log_level.as_deref()).await;
 
     // The Plugin Manager needs the `plugins:` section; the server adds a minimal one when it is missing.
     #[cfg(feature = "plugins")]
@@ -564,6 +543,27 @@ fn get_file_paths(args: &Args) -> ConfigPaths {
         api_proxy_file_path: api_proxy_file,
         custom_stream_response_path: None,
     }
+}
+
+/// Runs the setup server when a required config file is missing. Returns whether a setup was completed.
+async fn run_setup_if_needed(config_paths: &ConfigPaths, log_level: Option<&str>) -> bool {
+    let missing_files = missing_required_setup_files(config_paths);
+    if missing_files.is_empty() {
+        return false;
+    }
+    warn!("Missing required config files for normal startup ({}). Entering setup mode.", missing_files.join(", "));
+    if let Err(err) = api::setup_api::start_setup_server(config_paths, &missing_files).await {
+        exit!("Can't start setup server: {err}");
+    }
+    let still_missing = missing_required_setup_files(config_paths);
+    if !still_missing.is_empty() {
+        exit!("Setup completed but required config files are still missing ({}).", still_missing.join(", "));
+    }
+    info!("Setup completed. Continuing with normal startup.");
+    // The logger and the migrations ran before the config file existed, so both see it only now.
+    init_logger(log_level, config_paths.config_file_path.as_str());
+    run_startup_migrations(config_paths);
+    true
 }
 
 fn missing_required_setup_files(paths: &ConfigPaths) -> Vec<String> {

@@ -1,4 +1,5 @@
-//! One-shot source test for the setup wizard: one click sends one request, never a retry.
+//! One-shot source test for the setup wizard: one click sends one request, never a retry. Only a Stalker portal can need
+//! more, until the path of its API is found.
 
 use crate::{
     api::setup_api::SetupModeState,
@@ -98,8 +99,9 @@ fn send_get(client: &reqwest::Client, input: &ConfigInputDto, url: &Url) -> reqw
     get_client_request(client, InputFetchMethod::GET, Some(&input.headers), url, None, None, None)
 }
 
-fn log_request_error(kind: &str, err: &reqwest::Error) {
-    warn!("Setup source test {kind} request failed: {}", sanitize_sensitive_info(&err.to_string()));
+/// The address can hold a login or a token anywhere, so it is not logged.
+fn log_request_error(kind: &str, err: reqwest::Error) {
+    warn!("Setup source test {kind} request failed: {}", err.without_url());
 }
 
 async fn read_body_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, reqwest::Error> {
@@ -131,7 +133,7 @@ async fn test_xtream(client: &reqwest::Client, input: &ConfigInputDto) -> SetupS
     let response = match send_get(client, input, &parsed_url).send().await {
         Ok(response) => response,
         Err(err) => {
-            log_request_error("xtream", &err);
+            log_request_error("xtream", err);
             return simple(SetupSourceTestResult::NotReachable);
         }
     };
@@ -145,7 +147,7 @@ async fn test_xtream(client: &reqwest::Client, input: &ConfigInputDto) -> SetupS
     let body = match read_body_limited(response, XTREAM_BODY_LIMIT).await {
         Ok(body) => body,
         Err(err) => {
-            log_request_error("xtream body", &err);
+            log_request_error("xtream body", err);
             return simple(SetupSourceTestResult::NotReachable);
         }
     };
@@ -189,7 +191,7 @@ async fn test_m3u(client: &reqwest::Client, input: &ConfigInputDto) -> SetupSour
     let response = match send_get(client, input, &url).send().await {
         Ok(response) => response,
         Err(err) => {
-            log_request_error("m3u", &err);
+            log_request_error("m3u", err);
             return simple(SetupSourceTestResult::NotReachable);
         }
     };
@@ -212,7 +214,7 @@ async fn test_m3u(client: &reqwest::Client, input: &ConfigInputDto) -> SetupSour
             }
         }
         Err(err) => {
-            log_request_error("m3u body", &err);
+            log_request_error("m3u body", err);
             simple(SetupSourceTestResult::NotReachable)
         }
     }

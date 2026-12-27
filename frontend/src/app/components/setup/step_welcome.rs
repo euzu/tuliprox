@@ -1,4 +1,7 @@
-use super::setup_helpers::{move_to_next_step, validate_credentials};
+use super::{
+    setup_easy::easy_fits,
+    setup_helpers::{move_to_next_step, switch_setup_mode, validate_credentials},
+};
 use crate::{
     app::components::{input::Input, Card, NoSubmitForm, SetupContext, SetupMode, SetupStep, TextButton},
     hooks::use_service_context,
@@ -38,15 +41,16 @@ pub fn WelcomeStep() -> Html {
     };
     let select_easy = {
         let setup_ctx = setup_ctx.clone();
-        Callback::from(move |_| setup_ctx.mode.set(SetupMode::Easy))
+        Callback::from(move |_| switch_setup_mode(&setup_ctx, SetupMode::Easy))
     };
     let select_expert = {
         let setup_ctx = setup_ctx.clone();
-        Callback::from(move |_| setup_ctx.mode.set(SetupMode::Expert))
+        Callback::from(move |_| switch_setup_mode(&setup_ctx, SetupMode::Expert))
     };
     let step_message = setup_ctx.step_message(&translate, SetupStep::Welcome);
     let next_title = setup_ctx.next_title(&translate, SetupStep::Welcome);
     let mode = *setup_ctx.mode;
+    let easy_offered = easy_fits(&setup_ctx.sources, &setup_ctx.api_users);
 
     html! {
         <div class="tp__setup__step tp__setup__step-welcome">
@@ -63,11 +67,12 @@ pub fn WelcomeStep() -> Html {
                     <div class="tp__setup__mode-cards">
                         <Card class={classes!("tp__setup__mode-card", (mode == SetupMode::Easy).then_some("active"))}>
                             <h2>{translate.t("SETUP.LABEL.EASY")}</h2>
-                            <p>{translate.t("SETUP.MSG.EASY_MODE_DESC")}</p>
+                            <p>{translate.t(if easy_offered { "SETUP.MSG.EASY_MODE_DESC" } else { "SETUP.MSG.EASY_MODE_TOO_SMALL" })}</p>
                             <TextButton
                                 name="setup_mode_easy"
                                 title={translate.t("SETUP.LABEL.EASY")}
                                 aria_pressed={Some((mode == SetupMode::Easy).to_string())}
+                                disabled={!easy_offered}
                                 onclick={select_easy}
                             />
                         </Card>

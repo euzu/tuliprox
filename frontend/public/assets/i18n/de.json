@@ -4332,7 +4332,7 @@
       "PLUGINS": "Konfiguriere die installierten Plugins.",
       "MCP": "Konfiguriere den MCP-Server für KI-Assistenten.",
       "EASY_SOURCE": "Geben Sie Ihre Anbieterquelle ein. Sie können sie vor dem Weitergehen testen.",
-      "PLAYER_ACCESS": "Erstellen Sie den Spielerbenutzer und die Adresse, über die sich Ihr Player verbindet."
+      "PLAYER_ACCESS": "Erstellen Sie den Player-Benutzer und die Adresse, über die sich Ihr Player verbindet."
     },
     "LABEL": {
       "API": "API",
@@ -4370,7 +4370,7 @@
       "EASY_MODE": "Einfacher Modus",
       "EXPERT_MODE": "Expertenmodus",
       "EASY_SOURCE": "Quelle",
-      "PLAYER_ACCESS": "Spielerzugang",
+      "PLAYER_ACCESS": "Player-Zugang",
       "SOURCE_TYPE": "Quellentyp",
       "SOURCE_XTREAM": "Xtream",
       "SOURCE_M3U": "M3U",
@@ -4380,7 +4380,7 @@
       "TEST_SOURCE": "Quelle testen",
       "GENERATE_PASSWORD": "Neues Passwort erzeugen",
       "SERVER_ADDRESS": "Serveradresse",
-      "PLAYER_DATA": "Spielerdaten",
+      "PLAYER_DATA": "Player-Daten",
       "XTREAM_ACCESS": "Xtream-Zugang",
       "M3U_ADDRESS": "M3U-Adresse",
       "OPEN_WEB_UI": "Weboberfläche öffnen"
@@ -4392,7 +4392,8 @@
       "WEBUI_PASSWORD_REQUIRED": "WebUI password is required",
       "WEBUI_USERNAME_REQUIRED": "WebUI username is required",
       "WELCOME": "Welcome to tuliprox setup. This wizard will guide you through the initial setup process.",
-      "EASY_MODE_DESC": "Der kurze Weg: Quelle, Spielerzugang und Fertigstellen.",
+      "EASY_MODE_DESC": "Der kurze Weg: Quelle, Player-Zugang und Fertigstellen.",
+      "EASY_MODE_TOO_SMALL": "Der einfache Modus ist für eine Quelle, ein Ziel und einen Player-Benutzer. Ihre Einträge gehen darüber hinaus.",
       "EXPERT_MODE_DESC": "Alle Einstellungen des vollständigen Assistenten, Schritt für Schritt.",
       "SOURCE_TEST_OK": "Quellentest bestanden.",
       "SOURCE_TEST_OK_EXPIRES": "Quellentest bestanden. Läuft ab am {date}.",
