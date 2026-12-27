@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Plugin runtime update.** wasmtime moves to 50.0.5, which closes several security holes in the plugin sandbox, among
+  them RUSTSEC-2026-0634 and RUSTSEC-2026-0637.
 - **Favourite teams on the shelf.** Users with `web_player` can save up to 100 favourite teams under
   `/api/v1/me/shelf/teams` by their Matchday team key (`espn:football:12`), with the name and league of the team. A user
   moved to another target keeps them; a deleted user loses them. The new **Sports** page of the web player shows the
