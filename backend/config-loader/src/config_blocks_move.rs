@@ -3,13 +3,13 @@
 //! The file is changed as text where possible, so comments and env references stay.
 
 use crate::source_patch::{
-    apply_scalar_edits, comment_starts_in, detect_newline, flow_mapping_start_at, line_end_offset, sibling_key_indent,
-    span_byte_range, TextEdit,
+    apply_scalar_edits, comment_starts_in, detect_newline, flow_mapping_start_at, line_end_offset, span_byte_range,
+    TextEdit,
 };
 use log::{info, warn};
 use serde_saphyr::Spanned;
 use shared::{error::TuliproxError, model::ConfigDto};
-use std::{collections::HashSet, ops::Range, path::Path};
+use std::{ops::Range, path::Path};
 use tuliprox_core::{model::Config, utils::EnvResolvingReader};
 
 /// The old flat keys with the place they moved to, in warning order.
@@ -97,7 +97,8 @@ fn lines(text: &str) -> Vec<Line> {
 
 fn content<'a>(text: &'a str, line: &Line) -> &'a str { &text[line.start..line.content_end] }
 
-fn is_comment_only(text: &str, line: &Line) -> bool { content(text, line).trim_start().starts_with('#') }
+/// An indented comment belongs to the block above it, not to the top-level key below.
+fn is_top_level_comment(text: &str, line: &Line) -> bool { content(text, line).starts_with('#') }
 
 /// Line indexes of a top-level `key:` line.
 fn key_lines(text: &str, lines: &[Line], key: &str) -> Vec<usize> {
@@ -138,13 +139,12 @@ fn value_range(spanned: &Spanned<serde_json::Value>) -> Result<Range<usize>, Tul
     span_byte_range(spanned).map_err(|_| refused_anchor())
 }
 
-/// A field of a block that is already there, with its value when present.
-type BlockField<'a> = (&'static str, Option<&'a Spanned<serde_json::Value>>);
-
 /// One old flat key in the file, with the comment lines above it.
 struct Entry {
     new_field: &'static str,
     range: Range<usize>,
+    /// The part of `range` without the comment lines above the key.
+    key_range: Range<usize>,
     moved: String,
 }
 
@@ -172,7 +172,7 @@ fn entry(
     // The place of a missing value can be behind the line of its key.
     let end = if spanned.value.is_null() { key_line.end } else { line_end_offset(text, range.end.max(key_line.start)) };
     let mut first_index = key_index;
-    while first_index > 0 && is_comment_only(text, &lines[first_index - 1]) {
+    while first_index > 0 && is_top_level_comment(text, &lines[first_index - 1]) {
         first_index -= 1;
     }
     let entry_range = lines[first_index].start..end;
@@ -190,7 +190,11 @@ fn entry(
             moved.push_str(line);
         }
     }
-    Ok(Entry { new_field, range: entry_range, moved })
+    Ok(Entry { new_field, range: entry_range, key_range: key_line.start..end, moved })
+}
+
+fn present_fields<const N: usize>(fields: [(&'static str, bool); N]) -> Vec<&'static str> {
+    fields.into_iter().filter(|(_, is_present)| *is_present).map(|(name, _)| name).collect()
 }
 
 fn ensure_newline(text: &mut String, newline: &str) {
@@ -206,14 +210,15 @@ fn group_edits(
     lines: &[Line],
     block_name: &str,
     mut entries: Vec<Entry>,
-    block: Option<Vec<BlockField<'_>>>,
+    present: &[&str],
 ) -> Result<Vec<TextEdit>, TuliproxError> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
     entries.sort_by_key(|entry| entry.range.start);
     let newline = detect_newline(text);
-    let Some(block) = block else {
+    let headers = key_lines(text, lines, block_name);
+    if headers.is_empty() {
         let mut block_text = format!("{block_name}:{newline}");
         for entry in &entries {
             block_text.push_str(&entry.moved);
@@ -228,67 +233,50 @@ fn group_edits(
             }
         }
         return Ok(edits);
-    };
-    let headers = key_lines(text, lines, block_name);
-    if headers.len() != 1 {
+    }
+    let [header_index] = headers[..] else {
         return Err(refused("the layout of a block is not supported"));
+    };
+    let header = &lines[header_index];
+    if !header_value(text, header).is_empty() {
+        return Err(refused("a block is not written as a list of fields and is not changed"));
     }
-    let header = &lines[headers[0]];
-    let header_value_text = header_value(text, header);
-    if header_value_text.contains('{') {
-        return Err(refused("a block is a flow mapping and is not changed"));
-    }
-    if header_value_text.starts_with('&') || header_value_text.starts_with('*') {
-        return Err(refused_anchor());
-    }
-    let mut present: HashSet<&str> = HashSet::new();
-    let mut insert_at = header.end;
-    let mut indent = MOVED_INDENT.to_string();
-    for (field, spanned) in &block {
-        if let Some(spanned) = spanned {
-            present.insert(field);
-            let range = value_range(spanned)?;
-            if flow_mapping_start_at(text, &range).is_some() {
-                return Err(refused("a block is a flow mapping and is not changed"));
-            }
-            if spanned.value.is_null() {
-                return Err(refused("a block has a field without a value and is not changed"));
-            }
-            insert_at = insert_at.max(line_end_offset(text, range.end.max(header.start)));
-            indent = " ".repeat(sibling_key_indent(text, range.start));
-        }
-    }
+    let indent = lines[header_index + 1..]
+        .iter()
+        .map(|line| content(text, line))
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| &line[..line.len() - line.trim_start_matches(' ').len()])
+        .filter(|indent| !indent.is_empty())
+        .unwrap_or(MOVED_INDENT);
     let mut edits = Vec::new();
     let mut added = String::new();
     for entry in entries {
-        if !present.contains(entry.new_field) {
-            for line in entry.moved.split_inclusive('\n') {
-                added.push_str(&indent);
-                added.push_str(line.strip_prefix(MOVED_INDENT).unwrap_or(line));
-            }
-            ensure_newline(&mut added, newline);
+        if present.contains(&entry.new_field) {
+            // The comment above the key stays, it can hold a note of the user.
+            edits.push(TextEdit { range: entry.key_range, replacement: String::new() });
+            continue;
         }
+        for line in entry.moved.split_inclusive('\n') {
+            added.push_str(indent);
+            added.push_str(line.strip_prefix(MOVED_INDENT).unwrap_or(line));
+        }
+        ensure_newline(&mut added, newline);
         edits.push(TextEdit { range: entry.range, replacement: String::new() });
     }
     if !added.is_empty() {
-        if insert_at > 0 && !text[..insert_at].ends_with('\n') {
-            added = format!("{newline}{added}");
+        if header.end == header.content_end {
+            added.insert_str(0, newline);
         }
-        edits.push(TextEdit { range: insert_at..insert_at, replacement: added });
+        edits.push(TextEdit { range: header.end..header.end, replacement: added });
     }
     Ok(edits)
 }
 
 fn parse_config(text: &str) -> Result<ConfigDto, TuliproxError> {
-    let parse_error = |err: &dyn std::fmt::Display| {
-        refused(&format!(
-            "can not be read without its env values: {}",
-            shared::utils::sanitize_sensitive_info(&err.to_string())
-        ))
-    };
-    let reader = EnvResolvingReader::new(std::io::BufReader::new(std::io::Cursor::new(text.as_bytes().to_vec())));
-    let config: ConfigDto = shared::utils::yaml_from_reader(reader).map_err(|err| parse_error(&err))?;
-    Ok(config)
+    let reader = EnvResolvingReader::new(std::io::BufReader::new(text.as_bytes()));
+    // The parser quotes the text around an error, with the env values filled in.
+    shared::utils::yaml_from_reader(reader)
+        .map_err(|err| refused(&format!("can not be read: {}", crate::yaml_error_without_content(&err))))
 }
 
 fn is_top_level_flow(text: &str, lines: &[Line]) -> bool {
@@ -362,14 +350,18 @@ fn moved_text(text: &str) -> Result<Option<String>, TuliproxError> {
     if let Some(spanned) = &document.custom_stream_response_error_status {
         custom_entries.push(entry(text, &file_lines, "custom_stream_response_error_status", "error_status", spanned)?);
     }
-    let custom_block = document.custom_stream_response.as_ref().map(|block| {
-        vec![
-            ("enabled", block.enabled.as_ref()),
-            ("path", block.path.as_ref()),
-            ("timeout_secs", block.timeout_secs.as_ref()),
-            ("error_status", block.error_status.as_ref()),
-        ]
-    });
+    let custom_present = document
+        .custom_stream_response
+        .as_ref()
+        .map(|block| {
+            present_fields([
+                ("enabled", block.enabled.is_some()),
+                ("path", block.path.is_some()),
+                ("timeout_secs", block.timeout_secs.is_some()),
+                ("error_status", block.error_status.is_some()),
+            ])
+        })
+        .unwrap_or_default();
     let mut interner_entries = Vec::new();
     if let Some(spanned) = &document.interner_gc_interval_secs {
         interner_entries.push(entry(text, &file_lines, "interner_gc_interval_secs", "interval_secs", spanned)?);
@@ -377,11 +369,18 @@ fn moved_text(text: &str) -> Result<Option<String>, TuliproxError> {
     if let Some(spanned) = &document.interner_gc_min_pool_size {
         interner_entries.push(entry(text, &file_lines, "interner_gc_min_pool_size", "min_pool_size", spanned)?);
     }
-    let interner_block = document.interner_gc.as_ref().map(|block| {
-        vec![("interval_secs", block.interval_secs.as_ref()), ("min_pool_size", block.min_pool_size.as_ref())]
-    });
-    let mut edits = group_edits(text, &file_lines, "custom_stream_response", custom_entries, custom_block)?;
-    edits.extend(group_edits(text, &file_lines, "interner_gc", interner_entries, interner_block)?);
+    let interner_present = document
+        .interner_gc
+        .as_ref()
+        .map(|block| {
+            present_fields([
+                ("interval_secs", block.interval_secs.is_some()),
+                ("min_pool_size", block.min_pool_size.is_some()),
+            ])
+        })
+        .unwrap_or_default();
+    let mut edits = group_edits(text, &file_lines, "custom_stream_response", custom_entries, &custom_present)?;
+    edits.extend(group_edits(text, &file_lines, "interner_gc", interner_entries, &interner_present)?);
     let edited = apply_scalar_edits(text, edits)?;
     let after = parse_config(&edited)?;
     if after != before {
@@ -477,7 +476,7 @@ mod tests {
              custom_stream_response_timeout_secs: 5\ninterner_gc_interval_secs: 30\n"
         );
         let expected = format!(
-            "{API}custom_stream_response:\n  enabled: true\n  timeout_secs: 5\ninterner_gc:\n  interval_secs: 30\n"
+            "{API}custom_stream_response:\n  timeout_secs: 5\n  enabled: true\ninterner_gc:\n  interval_secs: 30\n"
         );
         let moved = moved_text(&text).expect("moved").expect("something to move");
         assert_eq!(moved, expected);
@@ -504,8 +503,42 @@ mod tests {
             "custom_stream_response:\n    enabled: false\n{API}# seconds\ncustom_stream_response_timeout_secs: 5\n"
         );
         let expected =
-            format!("custom_stream_response:\n    enabled: false\n    # seconds\n    timeout_secs: 5\n{API}");
+            format!("custom_stream_response:\n    # seconds\n    timeout_secs: 5\n    enabled: false\n{API}");
         assert_eq!(moved_text(&text).expect("moved").expect("something to move"), expected);
+    }
+
+    #[test]
+    fn a_block_with_an_empty_path_or_without_fields_takes_the_old_keys() {
+        for (block, moved_block) in [
+            ("\n  path: null\n", "\n  enabled: false\n  path: null\n"),
+            ("\n  path:\n    /srv/res\n", "\n  enabled: false\n  path:\n    /srv/res\n"),
+            (" # later\n", " # later\n  enabled: false\n"),
+        ] {
+            let text = format!("custom_stream_response:{block}{API}custom_stream_response_enabled: false\n");
+            let expected = format!("custom_stream_response:{moved_block}{API}");
+            assert_eq!(moved_text(&text).expect("moved").expect("something to move"), expected);
+        }
+    }
+
+    #[test]
+    fn comments_of_other_blocks_and_of_dropped_keys_stay() {
+        let text = format!(
+            "custom_stream_response:\n  enabled: true\n{API}  # listen_backlog: 64\n\
+             custom_stream_response_timeout_secs: 5\n# off behind nginx\ncustom_stream_response_enabled: false\n"
+        );
+        let expected = format!(
+            "custom_stream_response:\n  timeout_secs: 5\n  enabled: true\n{API}  # listen_backlog: 64\n\
+             # off behind nginx\n"
+        );
+        assert_eq!(moved_text(&text).expect("moved").expect("something to move"), expected);
+    }
+
+    #[test]
+    fn an_error_does_not_quote_the_file() {
+        let text = format!("{API}default_user_agent: top-secret\nconnect_timeout_secs: top-secret\n");
+        let error = parse_config(&text).expect_err("wrong type").to_string();
+        assert!(!error.contains("top-secret"), "{error}");
+        assert!(error.contains("line 6"), "{error}");
     }
 
     #[test]

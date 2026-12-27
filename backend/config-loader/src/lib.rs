@@ -1509,7 +1509,7 @@ fn take_env_scalars(value: &mut Value, scalars: &mut Vec<String>) {
 /// Position of a YAML error, with the field name for a missing field. The parser quotes the text around an
 /// error, the values it stumbled over and unknown field names; all of them can be a password of the file, or
 /// one that an env reference resolved to, and are left out.
-fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
+pub(crate) fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
     let message = err.render_with_options(serde_saphyr::render_options! { snippets: serde_saphyr::SnippetMode::Off });
     // The parser takes the name of a missing field from the schema. Behind any other reason the same words can
     // come from a value of the file.
