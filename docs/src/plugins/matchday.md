@@ -593,7 +593,7 @@ The plugin answers with one object per event:
   "from": "2026-11-29",
   "to": "2026-11-30",
   "leagues": [
-    {"code": "nfl", "name": "National Football League", "short_name": "NFL", "logo": "https://…"}
+    {"code": "nfl", "name": "National Football League", "short_name": "NFL", "logo": "https://…", "team_data": true}
   ],
   "events": [
     {
@@ -625,7 +625,9 @@ The plugin answers with one object per event:
   `period` is the numeric period and `clock` the provider's clock text.
 - `leagues` lists every league the call reads, in read order, also when a league has no event in the range. Each entry
   carries `code` and `name`, plus the optional `short_name` and `logo` of the built-in table. A code the table does not
-  know uses the code as its name and has neither short name nor logo.
+  know uses the code as its name and has neither short name nor logo. `team_data: true` is present only on an ESPN
+  league with team endpoints: the leagues that can have a table (`get-player-standings`) and team seasons
+  (`get-player-team-season`).
 - `home` and `away` carry `id`, `name`, `abbreviation`, `logo` and `score`, each omitted when the provider has none. They are
   absent for a single-entry event (a race weekend, a tournament day), where the two sides are the event itself.
 - `id` of a side is the stable team key `<provider>:<sport>:<provider team id>` (the team's sport, else the event's). It holds

@@ -3675,7 +3675,7 @@
     "WEB_PLAYER_SPORTS_POSTPONED": "مؤجل",
     "WEB_PLAYER_SPORTS_CANCELLED": "ملغى",
     "WEB_PLAYER_SPORTS_NO_CHANNELS": "ليس في قنواتك",
-    "WEB_PLAYER_SPORTS_CHANNELS": "{count} قناة",
+    "WEB_PLAYER_SPORTS_CHANNELS": "القنوات: {count}",
     "WEB_PLAYER_SPORTS_EMPTY_DAY": "لا توجد أحداث في هذا اليوم.",
     "WEB_PLAYER_SPORTS_NO_LEAGUES": "لا توجد دوريات مُعدة بعد.",
     "WEB_PLAYER_SPORTS_LOAD_FAILED": "تعذر تحميل الأحداث الرياضية",

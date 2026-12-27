@@ -878,13 +878,7 @@ struct StandingsRefresh {
 fn refresh_standings(provider: &espn::Provider, settings: &Settings, deadline: i64) -> StandingsRefresh {
     let mut out = StandingsRefresh::default();
     for code in crate::rpc::player_league_codes(settings) {
-        if ProviderKind::of(&code) != Some(ProviderKind::Espn) {
-            continue;
-        }
-        let Some(route) = leagues::route(&code) else {
-            continue;
-        };
-        if espn::team_endpoints_absent(&route) || cache::is_standings_fresh(&code) {
+        if !crate::rpc::league_has_team_data(&code) || cache::is_standings_fresh(&code) {
             continue;
         }
         if clock::now_unix() >= deadline {

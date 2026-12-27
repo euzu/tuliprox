@@ -103,6 +103,9 @@ pub struct SportsLeague {
     pub short_name: Option<String>,
     #[serde(default)]
     pub logo: Option<String>,
+    /// Whether the league can have tables and team seasons; an older plugin sends nothing.
+    #[serde(default)]
+    pub team_data: bool,
 }
 
 impl SportsLeague {
@@ -513,6 +516,14 @@ mod tests {
         assert_eq!(answer, SportsEventsAnswer::default());
         assert_eq!(parse_player_events_response(&raw(200, "not json", None)), Err(PlayerEventsError::Failed));
         assert_eq!(parse_player_events_response(&raw(500, "{}", None)), Err(PlayerEventsError::Failed));
+    }
+
+    #[test]
+    fn a_league_without_the_team_data_field_reads_as_false() {
+        let body =
+            r#"{"leagues": [{"code": "nfl", "name": "NFL", "team_data": true}, {"code": "ufc", "name": "UFC"}]}"#;
+        let answer = parse_player_events_response(&raw(200, body, None)).expect("the answer parses");
+        assert_eq!(answer.leagues.iter().map(|league| league.team_data).collect::<Vec<_>>(), vec![true, false]);
     }
 
     #[test]

@@ -61,6 +61,10 @@
       padding: var(--padding-micro) var(--padding-mini);
       border-radius: var(--border-radius);
     }
+
+    .tp__mappings__dirty-dot {
+      background-color: var(--warn-color);
+    }
   }
 
   &--readonly &-wrapper {

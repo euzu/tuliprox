@@ -45,6 +45,29 @@ pub fn sports_days(today: NaiveDate) -> Vec<SportsDay> {
         .collect()
 }
 
+/// The local date of the unix second `now` in the named time zone.
+pub fn local_today(now: i64, timezone: &str) -> Option<NaiveDate> {
+    let tz: chrono_tz::Tz = timezone.trim().parse().ok()?;
+    chrono::TimeZone::timestamp_opt(&tz, now, 0).single().map(|time| time.date_naive())
+}
+
+/// The plugin's today of one answer, from its `now` and `timezone`; an answer
+/// without a usable clock reading keeps the day in its `from` field.
+pub fn answer_today(answer: &SportsEventsAnswer) -> Option<NaiveDate> {
+    local_today(answer.now, &answer.timezone).or_else(|| plugin_today(answer))
+}
+
+/// The shown day after the plugin day moved from `previous_today` to `new_today`:
+/// today moves on to the new today, a hand-picked day keeps its date.
+pub fn rolled_selection(selected: SportsDay, previous_today: NaiveDate, new_today: NaiveDate) -> SportsDay {
+    if selected.date == previous_today {
+        return SportsDay { date: new_today, offset: 0 };
+    }
+    let days = (selected.date - new_today).num_days();
+    let offset = i32::try_from(days).unwrap_or(if days < 0 { i32::MIN } else { i32::MAX });
+    SportsDay { date: selected.date, offset }
+}
+
 /// The known status of one event. Unknown text stays unknown so one odd event cannot break sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
@@ -241,26 +264,43 @@ fn score_subtitle(home_score: Option<i64>, away_score: Option<i64>) -> Option<St
     }
 }
 
-/// Live two-sided events with at least one channel: favourites first, then by start time.
+/// Live events with at least one channel: favourites first, then by start time.
+/// A two-sided event reads as its teams, any other live event by its own name;
+/// scores and logos are whatever sides the event carries.
 pub fn live_sport_cards(events: &[SportsEvent], favourite_ids: &HashSet<String>) -> Vec<LiveSportCard> {
     let mut decorated: Vec<(bool, LiveSportCard)> = Vec::new();
     for event in events {
         if status_kind(&event.status) != StatusKind::Live {
             continue;
         }
-        let (Some(home), Some(away)) = (&event.home, &event.away) else {
-            continue;
-        };
         let channels = playable_channels(event);
         let Some(channel) = channels.first() else {
             continue;
         };
-        let image_url = trimmed_non_empty(home.logo.as_deref()).or_else(|| trimmed_non_empty(away.logo.as_deref()));
+        let parts = match (&event.home, &event.away) {
+            (Some(home), Some(away)) => Some((
+                format!("{} - {}", home.name, away.name),
+                score_subtitle(home.score, away.score),
+                trimmed_non_empty(home.logo.as_deref()).or_else(|| trimmed_non_empty(away.logo.as_deref())),
+            )),
+            (home, away) => trimmed_non_empty(Some(event.name.as_str())).map(|name| {
+                let image_url = trimmed_non_empty(home.as_ref().and_then(|team| team.logo.as_deref()))
+                    .or_else(|| trimmed_non_empty(away.as_ref().and_then(|team| team.logo.as_deref())));
+                let subtitle = score_subtitle(
+                    home.as_ref().and_then(|team| team.score),
+                    away.as_ref().and_then(|team| team.score),
+                );
+                (name, subtitle, image_url)
+            }),
+        };
+        let Some((title, subtitle, image_url)) = parts else {
+            continue;
+        };
         decorated.push((
             is_favourite_event(event, favourite_ids),
             LiveSportCard {
-                title: format!("{} - {}", home.name, away.name),
-                subtitle: score_subtitle(home.score, away.score),
+                title,
+                subtitle,
                 image_url,
                 virtual_id: channel.virtual_id,
                 channel_name: channel.name.clone(),
@@ -319,6 +359,31 @@ pub fn league_request_for_chip(
         (Some(selected), Some(asked)) if selected != asked => Some(selected.to_string()),
         _ => None,
     }
+}
+
+/// The league a cut-short unfiltered answer is followed up with: the league chosen
+/// meanwhile, asked once on its own. `None` keeps the shown answer as the last one.
+pub fn follow_up_league(asked: Option<&str>, truncated: bool, chosen: Option<&str>) -> Option<String> {
+    match (asked, chosen) {
+        (None, Some(league)) if truncated && !league.is_empty() => Some(league.to_string()),
+        _ => None,
+    }
+}
+
+/// The chips of the leagues that can have tables and team seasons.
+pub fn table_leagues(chips: &[SportsLeague]) -> Vec<SportsLeague> {
+    chips.iter().filter(|league| league.team_data).cloned().collect()
+}
+
+/// The table league to show: the shared choice when it can have a table, else the
+/// first league that can. `None` when no league can.
+pub fn effective_table_league(selected: Option<&str>, chips: &[SportsLeague]) -> Option<String> {
+    let tables = table_leagues(chips);
+    tables
+        .iter()
+        .find(|league| selected == Some(league.code.as_str()))
+        .or_else(|| tables.first())
+        .map(|league| league.code.clone())
 }
 
 /// The chips to show after an answer: an answer asked with a league lists only that league,
@@ -545,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn live_home_cards_need_two_sides_and_a_channel() {
+    fn live_home_cards_carry_two_sides_or_the_event_name() {
         let mut live = event("1", "nfl", 200, "live");
         with_channel(&mut live, 7, "Main TV");
         let mut no_channel = event("2", "nfl", 100, "live");
@@ -558,16 +623,28 @@ mod tests {
         let mut favourite_live = event("5", "nfl", 900, "live");
         favourite_live.away = Some(team(Some("espn:football:99"), "Fav Away", None));
         with_channel(&mut favourite_live, 11, "Fav TV");
+        let mut race = event("6", "f1", 75, "live");
+        race.name = "Grand Prix of Spa".to_string();
+        race.home = None;
+        race.away = None;
+        with_channel(&mut race, 12, "Race TV");
 
         let favourites: HashSet<String> = ["espn:football:99".to_string()].into_iter().collect();
-        let cards = live_sport_cards(&[live.clone(), no_channel, single, finished, favourite_live], &favourites);
-        assert_eq!(cards.len(), 2);
+        let cards = live_sport_cards(&[live.clone(), no_channel, single, finished, favourite_live, race], &favourites);
+        assert_eq!(cards.len(), 4, "no-channel and finished events stay out, single-entry events join in");
         assert_eq!(cards[0].title, "Home FC - Fav Away");
         assert_eq!(cards[0].subtitle.as_deref(), Some("2"), "only the home side carries a score");
         assert_eq!(cards[0].virtual_id, 11);
-        assert_eq!(cards[1].title, "Home FC - Away FC");
-        assert_eq!(cards[1].subtitle.as_deref(), Some("2 - 1"));
-        assert_eq!(cards[1].channel_name, "Main TV");
+        assert_eq!(cards[1].title, "Event 3", "a one-sided event reads by its own name");
+        assert_eq!(cards[1].subtitle.as_deref(), Some("2"));
+        assert_eq!(cards[1].virtual_id, 8);
+        assert_eq!(cards[2].title, "Grand Prix of Spa");
+        assert_eq!(cards[2].subtitle, None, "a single-entry event carries no score");
+        assert_eq!(cards[2].image_url, None, "a single-entry event carries no logo");
+        assert_eq!(cards[2].virtual_id, 12);
+        assert_eq!(cards[3].title, "Home FC - Away FC");
+        assert_eq!(cards[3].subtitle.as_deref(), Some("2 - 1"));
+        assert_eq!(cards[3].channel_name, "Main TV");
     }
 
     #[test]
@@ -642,5 +719,71 @@ mod tests {
         assert!(!guard.is_current(second, "2026-11-30", None));
         guard.invalidate();
         assert!(!guard.is_current(league_load, "2026-11-30", Some("nfl")), "unmounting stale-ifies the answer");
+    }
+
+    #[test]
+    fn the_answer_today_comes_from_its_clock_and_time_zone() {
+        use chrono::TimeZone;
+        let late_utc = chrono::Utc.with_ymd_and_hms(2026, 11, 29, 23, 30, 0).single().expect("a time").timestamp();
+        let berlin = SportsEventsAnswer {
+            now: late_utc,
+            timezone: "Europe/Berlin".to_string(),
+            from: "2026-11-29".to_string(),
+            ..SportsEventsAnswer::default()
+        };
+        assert_eq!(answer_today(&berlin), Some(day(2026, 11, 30)), "Berlin is already on the next day");
+        let utc = SportsEventsAnswer { timezone: "UTC".to_string(), ..berlin.clone() };
+        assert_eq!(answer_today(&utc), Some(day(2026, 11, 29)));
+        let dateless = SportsEventsAnswer { from: "2026-11-29".to_string(), ..SportsEventsAnswer::default() };
+        assert_eq!(answer_today(&dateless), Some(day(2026, 11, 29)), "an answer without a clock keeps its from day");
+        let odd_zone = SportsEventsAnswer { timezone: "Nowhere/Special".to_string(), ..berlin.clone() };
+        assert_eq!(answer_today(&odd_zone), Some(day(2026, 11, 29)), "an unknown zone falls back to the from day");
+    }
+
+    #[test]
+    fn a_rolled_over_day_moves_today_and_keeps_a_hand_picked_date() {
+        let previous = day(2026, 11, 29);
+        let next = day(2026, 11, 30);
+        assert_eq!(
+            rolled_selection(SportsDay { date: previous, offset: 0 }, previous, next),
+            SportsDay { date: next, offset: 0 },
+            "looking at today moves on to the new today"
+        );
+        assert_eq!(
+            rolled_selection(SportsDay { date: next, offset: 1 }, previous, next),
+            SportsDay { date: next, offset: 0 },
+            "a hand-picked tomorrow keeps its date and becomes today"
+        );
+        assert_eq!(
+            rolled_selection(SportsDay { date: day(2026, 11, 28), offset: -1 }, previous, next),
+            SportsDay { date: day(2026, 11, 28), offset: -2 },
+            "a hand-picked yesterday keeps its date"
+        );
+    }
+
+    #[test]
+    fn a_cut_short_answer_is_followed_by_the_chosen_league() {
+        assert_eq!(follow_up_league(None, true, Some("nfl")).as_deref(), Some("nfl"));
+        assert_eq!(follow_up_league(None, false, Some("nfl")), None, "a complete answer filters locally");
+        assert_eq!(follow_up_league(Some("nba"), true, Some("nfl")), None, "a filtered answer is not followed up");
+        assert_eq!(follow_up_league(None, true, None), None);
+        assert_eq!(follow_up_league(None, true, Some("")), None);
+    }
+
+    #[test]
+    fn only_leagues_with_team_data_feed_the_tables() {
+        let chips = vec![
+            SportsLeague { code: "nfl".to_string(), team_data: true, ..SportsLeague::default() },
+            SportsLeague { code: "ufc".to_string(), ..SportsLeague::default() },
+            SportsLeague { code: "nba".to_string(), team_data: true, ..SportsLeague::default() },
+        ];
+        assert_eq!(
+            table_leagues(&chips).iter().map(|league| league.code.as_str()).collect::<Vec<_>>(),
+            vec!["nfl", "nba"]
+        );
+        assert_eq!(effective_table_league(Some("ufc"), &chips).as_deref(), Some("nfl"), "falls back to the first");
+        assert_eq!(effective_table_league(Some("nba"), &chips).as_deref(), Some("nba"));
+        assert_eq!(effective_table_league(None, &chips).as_deref(), Some("nfl"));
+        assert_eq!(effective_table_league(None, &chips[1..2]), None, "no league with team data, no table league");
     }
 }

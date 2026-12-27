@@ -81,18 +81,27 @@ pub fn group_season_games(games: &[SportsEvent], month_of: impl Fn(i64) -> (i32,
     months
 }
 
-/// Whether a game has not ended at `now`: a live game never has, a game with an end
-/// has not while now is before it, and a game without an end has not until it starts.
+/// Whether a game has not ended at `now`: a final, cancelled or postponed game always
+/// has, whatever its planned times say; a live game never has; any other game follows
+/// its end, or its start while it has none.
 pub fn game_not_ended(game: &SportsEvent, now: i64) -> bool {
-    if status_kind(&game.status) == super::model::StatusKind::Live {
-        return true;
-    }
-    if game.end > 0 {
-        game.end > now
-    } else {
-        game.start >= now
+    match status_kind(&game.status) {
+        super::model::StatusKind::Final | super::model::StatusKind::Cancelled | super::model::StatusKind::Postponed => {
+            false
+        }
+        super::model::StatusKind::Live => true,
+        super::model::StatusKind::Scheduled | super::model::StatusKind::Unknown => {
+            if game.end > 0 {
+                game.end > now
+            } else {
+                game.start >= now
+            }
+        }
     }
 }
+
+/// Whether a retry may ask again: only once its wait has passed.
+pub fn retry_allowed(now_ms: i64, until_ms: i64) -> bool { now_ms >= until_ms }
 
 /// The index of the next game that has not ended, in display order.
 pub fn next_game_index(games: &[SportsEvent], now: i64) -> Option<usize> {
@@ -194,6 +203,31 @@ mod tests {
         assert_eq!(next_game_index(&no_end, now), Some(1), "without an end the start decides");
         assert!(!game_not_ended(&games[0], now));
         assert!(game_not_ended(&games[2], now));
+    }
+
+    #[test]
+    fn final_cancelled_and_postponed_games_have_ended_whatever_the_clock_says() {
+        let now = at(2026, 11, 15, 12);
+        let future_end = at(2026, 11, 20, 21);
+        let games = vec![
+            game("final-future-end", at(2026, 11, 20, 18), future_end, "final"),
+            game("cancelled-future-end", at(2026, 11, 20, 18), future_end, "cancelled"),
+            game("postponed-future", at(2026, 11, 21, 18), at(2026, 11, 21, 21), "postponed"),
+            game("next", at(2026, 11, 22, 18), at(2026, 11, 22, 21), "scheduled"),
+        ];
+        assert_eq!(next_game_index(&games, now), Some(3), "the scheduled game after the dead ones is next");
+        assert_eq!(next_game_index(&games[..3], now), None, "no live or scheduled game in the prefix");
+        for game in &games[..3] {
+            assert!(!game_not_ended(game, now), "{} has ended", game.id);
+        }
+        assert!(game_not_ended(&games[3], now));
+    }
+
+    #[test]
+    fn a_limited_retry_waits_until_its_delay_is_over() {
+        assert!(!retry_allowed(99, 100));
+        assert!(retry_allowed(100, 100), "the delay is over at its end");
+        assert!(retry_allowed(101, 100));
     }
 
     #[test]

@@ -1,15 +1,15 @@
 use super::{
     super::guide_panel::{format_date_time, format_month},
     card::{favourite_star, TeamLogo, TeamStar},
-    model::status_kind,
-    season_model::{group_season_games, next_game_index, opponent_of, score_text, SeasonSide},
+    model::{blocked_until, status_kind},
+    season_model::{group_season_games, next_game_index, opponent_of, retry_allowed, score_text, SeasonSide},
     standings_model::LoadGuard,
 };
 use crate::{
     app::components::{LoadingIndicator, NoContent, TextButton},
     hooks::use_key_down,
     i18n::{use_translation, YewI18n},
-    services::{PlayerCallError, SportsEvent, TeamSeasonAnswer, WebSportsService},
+    services::{PlayerCallError, SportsEvent, TeamSeasonAnswer, WebSportsService, RATE_LIMIT_DEFAULT_WAIT_SECS},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -37,13 +37,27 @@ fn local_month(ts: i64) -> (i32, u32) {
     }
 }
 
+/// The page clock in milliseconds, for the limited-retry wait.
+fn now_ms() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Utc::now().timestamp_millis()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum SeasonUi {
     Loading,
     Ready(Rc<TeamSeasonAnswer>),
     Unsupported,
-    Busy,
-    RateLimited,
+    /// Too many requests, by a busy answer or a `429`: retry only after `until_ms`.
+    Limited {
+        until_ms: i64,
+    },
     Failed,
 }
 
@@ -118,10 +132,14 @@ pub fn TeamSeasonView(props: &TeamSeasonViewProps) -> Html {
                     Ok(answer) if answer.available => SeasonUi::Ready(Rc::new(answer)),
                     Ok(answer) => match answer.reason.as_deref() {
                         Some("unsupported") => SeasonUi::Unsupported,
-                        Some("busy") => SeasonUi::Busy,
+                        Some("busy") => {
+                            SeasonUi::Limited { until_ms: blocked_until(now_ms(), RATE_LIMIT_DEFAULT_WAIT_SECS) }
+                        }
                         _ => SeasonUi::Failed,
                     },
-                    Err(PlayerCallError::RateLimited { .. }) => SeasonUi::RateLimited,
+                    Err(PlayerCallError::RateLimited { retry_after_secs }) => {
+                        SeasonUi::Limited { until_ms: blocked_until(now_ms(), retry_after_secs) }
+                    }
                     Err(PlayerCallError::Failed) => SeasonUi::Failed,
                 };
                 set_ui.set(next);
@@ -166,9 +184,17 @@ pub fn TeamSeasonView(props: &TeamSeasonViewProps) -> Html {
         let on_back = props.on_back.clone();
         Callback::from(move |_: String| on_back.emit(()))
     };
+    let limited_until = match &*ui {
+        SeasonUi::Limited { until_ms } => *until_ms,
+        _ => 0,
+    };
     let on_retry = {
         let tick = retry_tick.clone();
-        Callback::from(move |()| tick.set(tick.wrapping_add(1)))
+        Callback::from(move |()| {
+            if retry_allowed(now_ms(), limited_until) {
+                tick.set(tick.wrapping_add(1));
+            }
+        })
     };
 
     let body = match &*ui {
@@ -178,10 +204,7 @@ pub fn TeamSeasonView(props: &TeamSeasonViewProps) -> Html {
         SeasonUi::Unsupported => {
             html! { <NoContent icon="Calendar" text={translate.t("LABEL.WEB_PLAYER_SPORTS_SEASON_NONE")} /> }
         }
-        SeasonUi::Busy => {
-            html! { <NoContent icon="Calendar" text={translate.t("LABEL.WEB_PLAYER_SPORTS_SEASON_BUSY")} /> }
-        }
-        SeasonUi::RateLimited => html! {
+        SeasonUi::Limited { .. } => html! {
             <NoContent
                 icon="Error"
                 text={translate.t("LABEL.WEB_PLAYER_SPORTS_SEASON_BUSY")}

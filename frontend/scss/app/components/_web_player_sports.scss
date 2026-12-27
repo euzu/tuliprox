@@ -311,11 +311,6 @@
     padding: var(--padding-small) var(--padding-larger) 0;
     font-size: var(--font-size-sm);
     font-weight: 600;
-
-    &-label--idle {
-      color: var(--modest-text-color);
-      font-weight: 400;
-    }
   }
 
   &__empty {

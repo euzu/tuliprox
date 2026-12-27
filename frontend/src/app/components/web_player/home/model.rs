@@ -19,6 +19,25 @@ use yew::Reducible;
 /// Shortest trimmed query the unified search accepts.
 pub const SEARCH_MIN_CHARS: usize = 2;
 
+/// Time in the background after which the watched rows are read again.
+pub const REFRESH_AFTER_AWAY_MS: f64 = 30_000.0;
+
+/// The rows a return from `away_ms` in the background reads again. The watch-progress
+/// gate holds back only Continue watching; Live sports refreshes on its own right.
+pub fn refresh_kinds_after_away(away_ms: f64, watch_forbidden: bool, sports_available: bool) -> Vec<HomeRowKind> {
+    if away_ms < REFRESH_AFTER_AWAY_MS {
+        return Vec::new();
+    }
+    let mut kinds = Vec::new();
+    if !watch_forbidden {
+        kinds.push(HomeRowKind::ContinueWatching);
+    }
+    if sports_available {
+        kinds.push(HomeRowKind::LiveSports);
+    }
+    kinds
+}
+
 /// One home row, in the order the page shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeRowKind {
@@ -585,9 +604,9 @@ mod tests {
     use super::{
         action_for_catalog, action_for_continue, action_for_favourite, action_for_search_channel, active_search_query,
         continue_entry, favourite_entry, is_forbidden_error, newest_recording_entries, on_now_entry,
-        programme_progress_percent, progress_percent, running_programme, search_has_results, search_result_cards,
-        search_sections, HomeAction, HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState, RowStatus, RowUpdate,
-        ShelfRow,
+        programme_progress_percent, progress_percent, refresh_kinds_after_away, running_programme, search_has_results,
+        search_result_cards, search_sections, HomeAction, HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState,
+        RowStatus, RowUpdate, ShelfRow,
     };
     use crate::{error::Error, services::TitleKind};
     use shared::model::{
@@ -1211,6 +1230,21 @@ mod tests {
                     start_secs: None,
                 }),
             ))
+        );
+    }
+
+    #[test]
+    fn a_return_from_away_refreshes_sports_without_the_watch_gate() {
+        assert_eq!(refresh_kinds_after_away(29_999.0, false, true), Vec::<HomeRowKind>::new(), "too short away");
+        assert_eq!(
+            refresh_kinds_after_away(30_000.0, true, true),
+            vec![HomeRowKind::LiveSports],
+            "the forbidden watch gate holds back only Continue watching"
+        );
+        assert_eq!(refresh_kinds_after_away(30_000.0, false, false), vec![HomeRowKind::ContinueWatching]);
+        assert_eq!(
+            refresh_kinds_after_away(30_000.0, false, true),
+            vec![HomeRowKind::ContinueWatching, HomeRowKind::LiveSports]
         );
     }
 }

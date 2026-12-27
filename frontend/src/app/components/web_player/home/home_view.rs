@@ -8,9 +8,9 @@ use super::{
     },
     model::{
         active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error, live_sport_entry,
-        newest_recording_entries, search_has_results, search_result_cards, search_sections, HomeAction, HomeCardEntry,
-        HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState, OnNowGuide, RowStatus, RowUpdate,
-        SearchResultCards, SearchSectionKind, ShelfRow,
+        newest_recording_entries, refresh_kinds_after_away, search_has_results, search_result_cards, search_sections,
+        HomeAction, HomeCardEntry, HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState, OnNowGuide, RowStatus,
+        RowUpdate, SearchResultCards, SearchSectionKind, ShelfRow,
     },
     row::HomeRow,
 };
@@ -161,8 +161,6 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
 /// How far ahead the programmes of the on-now row are read.
 const ON_NOW_GUIDE_SECS: i64 = 3600;
 const ON_NOW_TICK_MS: u32 = 60_000;
-/// Time in the background after which the continue row is read again.
-const REFRESH_AFTER_AWAY_MS: f64 = 30_000.0;
 
 fn document_hidden() -> bool { web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden()) }
 
@@ -489,16 +487,13 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                         return;
                     }
                     let away_ms = away_since.take().map_or(0.0, |since| now - since);
-                    if away_ms < REFRESH_AFTER_AWAY_MS || gate.is_forbidden() {
+                    let kinds = refresh_kinds_after_away(away_ms, gate.is_forbidden(), *sports_mirror.borrow());
+                    if kinds.is_empty() {
                         return;
                     }
                     let (service, live, gate, sports) =
                         (Rc::clone(&service), Rc::clone(&live), gate.clone(), Rc::clone(&sports));
                     let (page, guards) = (dispatcher.clone(), row_guards.clone());
-                    let mut kinds = vec![HomeRowKind::ContinueWatching];
-                    if *sports_mirror.borrow() {
-                        kinds.push(HomeRowKind::LiveSports);
-                    }
                     for kind in kinds {
                         let generation = guards.borrow_mut().begin(kind);
                         let (service, live, gate, sports, page, guards) = (

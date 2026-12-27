@@ -3675,7 +3675,7 @@
     "WEB_PLAYER_SPORTS_POSTPONED": "Отложено",
     "WEB_PLAYER_SPORTS_CANCELLED": "Отменено",
     "WEB_PLAYER_SPORTS_NO_CHANNELS": "Нет в ваших каналах",
-    "WEB_PLAYER_SPORTS_CHANNELS": "{count} каналов",
+    "WEB_PLAYER_SPORTS_CHANNELS": "Каналы: {count}",
     "WEB_PLAYER_SPORTS_EMPTY_DAY": "В этот день событий нет.",
     "WEB_PLAYER_SPORTS_NO_LEAGUES": "Лиги ещё не настроены.",
     "WEB_PLAYER_SPORTS_LOAD_FAILED": "Не удалось загрузить спортивные события",

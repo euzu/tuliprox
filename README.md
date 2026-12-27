@@ -127,7 +127,7 @@ The pictures show made-up channels, titles and teams.
 A player for your users, built into the Web UI. Switch it on per user or per plan with `player_features.web_player`.
 
 - **Home page** - unfinished titles first, then favourites, what is on TV now, new movies and series, and the newest
-  recordings, with one search over everything.
+  recordings, with one search over channels, movies, and series.
 - **Live TV** - groups, an "All" view, channel search, and a programme guide you can use with the keyboard. In full
   screen the channel list lies over the picture, and a swipe changes the channel on a phone.
 - **Past programmes** - on channels with an archive, go back day by day in the guide, click a programme, and jump to
@@ -137,8 +137,8 @@ A player for your users, built into the Web UI. Switch it on per user or per pla
 - **Sports** - today's games with scores, their channels, and your favourite teams first, with the
   [Matchday](docs/src/plugins/matchday.md) plugin.
 - **Recordings** - watch finished recordings and go on where you left them.
-- **Plays what browsers normally refuse** - MKV films and unsupported sound are converted while they play. The picture
-  is never re-encoded, so this needs little CPU.
+- **Plays what browsers normally refuse** - MKV films with a video codec the browser supports, and unsupported
+  sound, are converted while they play. The picture is never re-encoded, so this needs little CPU.
 - **Finds a source that works** - if the browser cannot play one source of a failover group, the next one is tried.
   Users with the right to do so choose the source themselves.
 - **Your languages** - choose the sound track and subtitles once, and the player remembers them.

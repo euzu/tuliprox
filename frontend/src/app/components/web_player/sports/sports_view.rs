@@ -6,14 +6,15 @@ use super::{
     },
     card::{league_chip_row, SportsCard, TeamOpen, TeamStar},
     model::{
-        channel_line, chip_leagues, error_blocked_until, group_events, is_two_sided, league_request_for_chip,
-        playable_channels, plugin_today, refresh_due, sports_days, ChannelLine, DayLoadGuard, SportsDay,
+        answer_today, channel_line, chip_leagues, effective_table_league, error_blocked_until, follow_up_league,
+        group_events, is_two_sided, league_request_for_chip, playable_channels, refresh_due, rolled_selection,
+        sports_days, table_leagues, ChannelLine, DayLoadGuard, SportsDay,
     },
     season_view::TeamSeasonView,
     standings_view::StandingsView,
 };
 use crate::{
-    app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton, ToggleSwitch},
+    app::components::{CustomDialog, LoadingIndicator, NoContent, RadioButtonGroup, TextButton},
     hooks::use_service_context,
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{PlayerEventsRequest, SportsEventsAnswer, SportsLeague, TeamWriteError, WebSportsService},
@@ -24,7 +25,7 @@ use gloo_timers::callback::Interval;
 use shared::model::{PlayerTeamDto, PlayerTeamRequest};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     rc::Rc,
 };
 use wasm_bindgen::JsCast;
@@ -101,8 +102,16 @@ impl Default for Board {
 
 enum BoardAction {
     Started,
-    Booted { days: Rc<Vec<SportsDay>> },
-    Applied { answer: Rc<SportsEventsAnswer>, day_key: String, asked_league: Option<String>, loaded_at_ms: i64 },
+    Booted {
+        days: Rc<Vec<SportsDay>>,
+    },
+    Applied {
+        answer: Rc<SportsEventsAnswer>,
+        day_key: String,
+        asked_league: Option<String>,
+        loaded_at_ms: i64,
+        today: Option<NaiveDate>,
+    },
     Failed,
 }
 
@@ -114,13 +123,20 @@ impl Reducible for Board {
         match action {
             BoardAction::Started => next.status = BoardStatus::Loading,
             BoardAction::Booted { days } => next.days = days,
-            BoardAction::Applied { answer, day_key, asked_league, loaded_at_ms } => {
+            BoardAction::Applied { answer, day_key, asked_league, loaded_at_ms, today } => {
                 next.chips = Rc::new(chip_leagues(asked_league.as_deref(), &answer, &next.chips));
                 next.answer = Some(answer);
                 next.answer_day_key = Some(day_key);
                 next.asked_league = asked_league;
                 next.loaded_at_ms = Some(loaded_at_ms);
                 next.status = BoardStatus::Ready;
+                // Every answer carries the plugin clock: a new plugin day rebuilds the chips.
+                if let Some(today) = today {
+                    let shown_today = next.days.iter().find(|day| day.offset == 0).map(|day| day.date);
+                    if shown_today != Some(today) {
+                        next.days = Rc::new(sports_days(today));
+                    }
+                }
             }
             BoardAction::Failed => next.status = BoardStatus::Failed,
         }
@@ -132,6 +148,7 @@ impl Reducible for Board {
 #[derive(Clone, Default)]
 struct Selection {
     day: Option<SportsDay>,
+    today: Option<NaiveDate>,
     league: Option<String>,
     asked_league: Option<String>,
     playing: bool,
@@ -146,6 +163,7 @@ struct LoadContext {
     last_loaded: Rc<Cell<Option<i64>>>,
     selection: Rc<RefCell<Selection>>,
     dispatch: UseReducerDispatcher<Board>,
+    set_day: UseStateSetter<Option<SportsDay>>,
 }
 
 impl LoadContext {
@@ -180,6 +198,7 @@ impl LoadContext {
                             return;
                         }
                         let truncated = answer.truncated;
+                        let today = answer_today(&answer);
                         let loaded_at_ms = now_ms();
                         ctx.last_loaded.set(Some(loaded_at_ms));
                         ctx.dispatch.dispatch(BoardAction::Applied {
@@ -187,9 +206,26 @@ impl LoadContext {
                             day_key: day_key.clone(),
                             asked_league: asked.clone(),
                             loaded_at_ms,
+                            today,
                         });
-                        if asked.is_none() && truncated && chosen.is_some() {
-                            asked = chosen;
+                        // After midnight the plugin day moved: today follows it, a
+                        // hand-picked day keeps its date with its new offset.
+                        if let Some(new_today) = today {
+                            let sel = ctx.selection.borrow().clone();
+                            if let (Some(previous), Some(selected)) = (sel.today, sel.day) {
+                                if previous != new_today {
+                                    let follows = selected.date == previous;
+                                    let rolled = rolled_selection(selected, previous, new_today);
+                                    ctx.set_day.set(Some(rolled));
+                                    if follows {
+                                        ctx.spawn_day(rolled, sel.asked_league.as_ref().and(sel.league.clone()));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(league) = follow_up_league(asked.as_deref(), truncated, chosen.as_deref()) {
+                            asked = Some(league);
                             continue;
                         }
                         return;
@@ -209,7 +245,7 @@ impl LoadContext {
     /// The timer and visibility-return refresh: only a visible, idle shown today, data at
     /// least one interval old and no running `429` wait.
     fn try_refresh(&self, selection: &Selection, visible: bool) {
-        let shown_is_today = selection.day.is_some_and(|day| day.offset == 0);
+        let shown_is_today = selection.day.zip(selection.today).is_some_and(|(day, today)| day.date == today);
         if refresh_due(
             now_ms(),
             self.last_loaded.get(),
@@ -241,46 +277,73 @@ fn play_request(event: &crate::services::SportsEvent, channel: &crate::services:
     PlayRequest::new(channel.virtual_id, play_title(event), None)
 }
 
+/// The newest star click per team key, so a queued write sends the last click with its league.
+#[derive(Default)]
+struct LatestStars {
+    stars: HashMap<String, TeamStar>,
+}
+
+impl LatestStars {
+    fn record(&mut self, star: &TeamStar) { self.stars.insert(star.id.clone(), star.clone()); }
+
+    fn latest(&self, id: &str) -> Option<TeamStar> { self.stars.get(id).cloned() }
+
+    fn forget(&mut self, id: &str) { self.stars.remove(id); }
+}
+
 struct TeamToggleContext {
     service: Rc<WebSportsService>,
     model: Rc<RefCell<ToggleModel<String>>>,
+    latest: Rc<RefCell<LatestStars>>,
     alive: Rc<Cell<bool>>,
     toastr: Rc<crate::services::ToastrService>,
     translate: YewI18n,
     bump: Callback<()>,
 }
 
-fn run_team_request(ctx: TeamToggleContext, star: TeamStar, first_target: bool) {
+/// Runs one team's writes to the end, queued ones included. Leaving the page stops
+/// only the redraw and the toast, never the queued write itself.
+fn run_team_request(ctx: TeamToggleContext, first_star: TeamStar, first_target: bool) {
     spawn_local(async move {
+        let id = first_star.id.clone();
+        let mut star = first_star;
         let mut target = first_target;
         loop {
+            if let Some(newest) = ctx.latest.borrow().latest(&id) {
+                star = newest;
+            }
             let result = if target {
                 let body = PlayerTeamRequest { name: star.name.clone(), league: star.league.clone() };
                 ctx.service.add_team(&star.id, &body).await
             } else {
                 ctx.service.remove_team(&star.id).await
             };
-            if !ctx.alive.get() {
-                return;
-            }
             match result {
                 Ok(()) => {
-                    let outcome = ctx.model.borrow_mut().finish_success(&star.id, target);
-                    ctx.bump.emit(());
+                    let outcome = ctx.model.borrow_mut().finish_success(&id, target);
+                    if ctx.alive.get() {
+                        ctx.bump.emit(());
+                    }
                     match outcome {
                         FinishOutcome::NextRequest(wish) => target = wish,
-                        FinishOutcome::Settled { .. } => return,
+                        FinishOutcome::Settled { .. } => {
+                            ctx.latest.borrow_mut().forget(&id);
+                            return;
+                        }
                     }
                 }
                 Err(error) => {
-                    let outcome = ctx.model.borrow_mut().finish_error(&star.id);
-                    ctx.bump.emit(());
-                    if outcome.show_toast {
-                        let key = match error {
-                            TeamWriteError::TooManyTeams => "MESSAGES.WEB_PLAYER.TOO_MANY_TEAMS",
-                            TeamWriteError::Failed => "MESSAGES.WEB_PLAYER.FAVOURITE_UPDATE_FAILED",
-                        };
-                        ctx.toastr.error(ctx.translate.t(key));
+                    let outcome = ctx.model.borrow_mut().finish_error(&id);
+                    ctx.latest.borrow_mut().forget(&id);
+                    if ctx.alive.get() {
+                        ctx.bump.emit(());
+                        if outcome.show_toast {
+                            let key = match error {
+                                TeamWriteError::TooManyTeams => "MESSAGES.WEB_PLAYER.TOO_MANY_TEAMS",
+                                TeamWriteError::Failed => "MESSAGES.WEB_PLAYER.FAVOURITE_UPDATE_FAILED",
+                            };
+                            ctx.toastr.error(ctx.translate.t(key));
+                        }
                     }
                     return;
                 }
@@ -300,7 +363,7 @@ fn spawn_boot(ctx: LoadContext, set_day: UseStateSetter<Option<SportsDay>>) {
                 if !ctx.alive.get() {
                     return;
                 }
-                match plugin_today(&answer) {
+                match answer_today(&answer) {
                     Some(today) => {
                         let days = sports_days(today);
                         let today_day = days.iter().find(|day| day.offset == 0).copied();
@@ -362,6 +425,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
     let playing = use_state(|| None::<PlayRequest>);
     let choose_event = use_state(|| None::<Rc<crate::services::SportsEvent>>);
     let team_model = use_mut_ref(ToggleModel::<String>::new);
+    let latest_stars = use_mut_ref(LatestStars::default);
     let team_rev = use_state(|| 0u64);
     let teams_requested = use_memo((), |()| Rc::new(Cell::new(false)));
     let document_visible = use_state(|| !document_hidden());
@@ -369,6 +433,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
     let memo_service: Rc<WebSportsService> = Rc::clone(&service);
     let memo_dispatch = board.dispatcher();
     let memo_selection = selection.clone();
+    let memo_set_day = selected_day.setter();
     let load_ctx = use_memo((), move |()| LoadContext {
         service: memo_service,
         guard: Rc::new(RefCell::new(DayLoadGuard::default())),
@@ -377,6 +442,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
         last_loaded: Rc::new(Cell::new(None)),
         selection: memo_selection,
         dispatch: memo_dispatch,
+        set_day: memo_set_day,
     });
 
     {
@@ -449,9 +515,11 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
 
     let board_snapshot = (*board).clone();
     let playing_now = playing.is_some();
-    let shown_is_today = selected_day.is_some_and(|day| day.offset == 0);
+    let shown_today = board_snapshot.days.iter().find(|day| day.offset == 0).map(|day| day.date);
+    let shown_is_today = (*selected_day).zip(shown_today).is_some_and(|(day, today)| day.date == today);
     *selection.borrow_mut() = Selection {
         day: *selected_day,
+        today: shown_today,
         league: (*selected_league).clone(),
         asked_league: board_snapshot.asked_league.clone(),
         playing: playing_now,
@@ -518,12 +586,13 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
         })
     };
     let on_toggle_team = {
-        let (service, model, alive) =
-            (load_ctx_cloned.service.clone(), team_model.clone(), load_ctx_cloned.alive.clone());
+        let (service, model, alive, latest) =
+            (load_ctx_cloned.service.clone(), team_model.clone(), load_ctx_cloned.alive.clone(), latest_stars.clone());
         let toastr = Rc::clone(&services.toastr);
         let translate = translate.clone();
         let rev = team_rev.clone();
         Callback::from(move |star: TeamStar| {
+            latest.borrow_mut().record(&star);
             let start = model.borrow_mut().toggle(&star.id);
             rev.set(rev.wrapping_add(1));
             if let Some(target) = start {
@@ -531,6 +600,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                     TeamToggleContext {
                         service: service.clone(),
                         model: model.clone(),
+                        latest: latest.clone(),
                         alive: alive.clone(),
                         toastr: toastr.clone(),
                         translate: translate.clone(),
@@ -616,6 +686,8 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
     let favourite_ids: HashSet<String> = team_model.borrow().displayed_keys().cloned().collect();
     let league_labels: std::collections::HashMap<String, String> =
         board_snapshot.chips.iter().map(|league| (league.code.clone(), league.short_label().to_string())).collect();
+    let team_data_codes: HashSet<String> =
+        board_snapshot.chips.iter().filter(|league| league.team_data).map(|league| league.code.clone()).collect();
     let selected_key = (*selected_day).map(|day| day.day_key());
     let shown_answer = board_snapshot
         .answer
@@ -626,7 +698,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
         .map(|answer| group_events(&answer.events, selected_league.as_deref(), &favourite_ids))
         .unwrap_or_default();
 
-    let card_open_team = props.season_available.then_some(on_open_team.clone());
+    let season_open_team = props.season_available.then_some(on_open_team.clone());
 
     let content = if board_snapshot.status == BoardStatus::Failed && shown_answer.is_none() {
         html! {
@@ -669,6 +741,8 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                                         team.as_ref().and_then(|team| team.id.as_deref()).is_some_and(|id| favourite_ids.contains(id))
                                     };
                                     let event_id = event.id.clone();
+                                    let event_open_team =
+                                        season_open_team.clone().filter(|_| team_data_codes.contains(&event.league));
                                     html! {
                                         <SportsCard
                                             key={event_id}
@@ -678,7 +752,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                                             locale={locale.code.clone()}
                                             on_activate={on_activate_card.clone()}
                                             on_toggle_team={on_toggle_team.clone()}
-                                            on_open_team={card_open_team.clone()}
+                                            on_open_team={event_open_team}
                                             {event}
                                         />
                                     }
@@ -692,31 +766,35 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
     };
 
     let in_season = season_open.is_some();
-    let effective_league =
-        (*selected_league).clone().or_else(|| board_snapshot.chips.first().map(|league| league.code.clone()));
+    let effective_league = effective_table_league(selected_league.as_deref(), &board_snapshot.chips);
+    let table_chips = table_leagues(&board_snapshot.chips);
     let league_chips = if in_season {
         Html::default()
     } else if *view_tab == SportsTab::Tables {
-        league_chip_row(&translate, &board_snapshot.chips, effective_league.as_deref(), false, &on_tables_league)
+        league_chip_row(&translate, &table_chips, effective_league.as_deref(), false, &on_tables_league)
     } else {
         league_chip_row(&translate, &board_snapshot.chips, selected_league.as_deref(), true, &on_league_click)
     };
 
-    let view_switch = if props.standings_available && !in_season {
-        let tables = *view_tab == SportsTab::Tables;
+    let view_switch = if props.standings_available && effective_league.is_some() && !in_season {
+        let selected = Rc::new(vec![if *view_tab == SportsTab::Tables { "tables" } else { "games" }.to_string()]);
+        let on_select = {
+            let change = on_tab_change.clone();
+            Callback::from(move |chosen: Rc<Vec<String>>| change.emit(chosen.iter().any(|value| value == "tables")))
+        };
         html! {
             <div class="tp__web-player-sports__view-switch">
-                <span class={classes!(tables.then_some("tp__web-player-sports__view-switch-label--idle"))}>
-                    { translate.t("LABEL.WEB_PLAYER_SPORTS_GAMES") }
-                </span>
-                <ToggleSwitch
-                    value={tables}
-                    aria_label={Some(translate.t("LABEL.WEB_PLAYER_SPORTS_SHOW_TABLES"))}
-                    on_change={on_tab_change.clone()}
+                <RadioButtonGroup
+                    options={Rc::new(vec!["games".to_string(), "tables".to_string()])}
+                    labels={Some(Rc::new(vec![
+                        translate.t("LABEL.WEB_PLAYER_SPORTS_GAMES"),
+                        translate.t("LABEL.WEB_PLAYER_SPORTS_TABLES"),
+                    ]))}
+                    {selected}
+                    multi_select={false}
+                    none_allowed={false}
+                    on_select={on_select}
                 />
-                <span class={classes!((!tables).then_some("tp__web-player-sports__view-switch-label--idle"))}>
-                    { translate.t("LABEL.WEB_PLAYER_SPORTS_TABLES") }
-                </span>
             </div>
         }
     } else {
@@ -743,7 +821,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
         None => Html::default(),
     };
 
-    let standings_block = if props.standings_available {
+    let standings_block = if props.standings_available && effective_league.is_some() {
         html! {
             <StandingsView
                 active={!in_season && *view_tab == SportsTab::Tables}
@@ -753,7 +831,7 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                 favourite_ids={Rc::new(favourite_ids.clone())}
                 service={(*service).clone()}
                 on_toggle_team={on_toggle_team.clone()}
-                on_open_team={card_open_team.clone()}
+                on_open_team={season_open_team.clone()}
             />
         }
     } else {
@@ -872,5 +950,27 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
                 <WebPlayerWatching request={request.clone()} {on_back} on_play={on_play_again.clone()} />
             }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LatestStars;
+    use crate::app::components::web_player::sports::card::TeamStar;
+
+    fn star(league: &str) -> TeamStar {
+        TeamStar { id: "espn:football:8".to_string(), name: "Detroit Lions".to_string(), league: league.to_string() }
+    }
+
+    #[test]
+    fn the_last_star_click_wins_with_its_league() {
+        let mut stars = LatestStars::default();
+        stars.record(&star("nfl"));
+        assert_eq!(stars.latest("espn:football:8").map(|star| star.league), Some("nfl".to_string()));
+        stars.record(&star("nfc")); // the same club, clicked on a card of another league
+        assert_eq!(stars.latest("espn:football:8").map(|star| star.league), Some("nfc".to_string()));
+        assert_eq!(stars.latest("espn:football:9"), None);
+        stars.forget("espn:football:8");
+        assert_eq!(stars.latest("espn:football:8"), None);
     }
 }

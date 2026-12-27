@@ -159,6 +159,12 @@ impl<K: Clone + Eq + std::hash::Hash> ToggleModel<K> {
         let mut changed_keys = Vec::new();
         for key in keys {
             if self.touched_during_load.contains(&key) {
+                // A click still waiting for its answer keeps the loaded state as the
+                // baseline its refusal rolls back to; the display stays optimistic.
+                // A click already settled during the load is newer than this list.
+                if self.pending.contains_key(&key) {
+                    self.confirmed.insert(key);
+                }
                 continue;
             }
             self.confirmed.insert(key.clone());
@@ -780,6 +786,45 @@ mod tests {
         assert_eq!(model.finish_success(&key, false), FinishOutcome::NextRequest(true));
         assert_eq!(model.finish_error(&key), ErrorOutcome { displayed_changed: true, show_toast: true });
         assert!(!model.is_favourite(&key), "the refused re-add rolls back to the confirmed removal");
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_load_restores_the_loaded_baseline() {
+        let mut model: ToggleModel<String> = ToggleModel::new();
+        let key = "espn:football:12".to_string();
+
+        // The click starts its write while the server list is still loading.
+        assert_eq!(model.toggle(&key), Some(true));
+        assert!(model.is_favourite(&key));
+
+        // The loaded list names the team: the baseline learns it, the display stays optimistic.
+        assert_eq!(model.apply_server_keys([key.clone()]), Vec::<String>::new());
+        assert!(model.is_favourite(&key));
+        model.finish_initial_load();
+
+        // The write fails: the loaded baseline is shown again, not the pre-load empty state.
+        assert_eq!(model.finish_error(&key), ErrorOutcome { displayed_changed: false, show_toast: true });
+        assert!(model.is_favourite(&key), "the refused write restores the loaded favourite");
+    }
+
+    #[test]
+    fn a_completed_write_during_load_wins_over_the_arriving_list() {
+        let mut model: ToggleModel<String> = ToggleModel::new();
+        let key = "espn:football:12".to_string();
+
+        assert_eq!(model.toggle(&key), Some(true));
+        assert_eq!(model.finish_success(&key, true), FinishOutcome::Settled { displayed_changed: false });
+        assert_eq!(model.toggle(&key), Some(false));
+        assert_eq!(model.finish_success(&key, false), FinishOutcome::Settled { displayed_changed: false });
+
+        // The arriving list is older than the two completed writes: neither display nor baseline moves.
+        assert_eq!(model.apply_server_keys([key.clone()]), Vec::<String>::new());
+        model.finish_initial_load();
+        assert!(!model.is_favourite(&key));
+
+        assert_eq!(model.toggle(&key), Some(true));
+        model.finish_error(&key);
+        assert!(!model.is_favourite(&key), "the refusal restores the completed removal");
     }
 
     #[test]

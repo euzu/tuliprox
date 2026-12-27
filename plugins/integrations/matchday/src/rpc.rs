@@ -473,6 +473,9 @@ pub struct PlayerLeagueView {
     pub short_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
+    /// Whether the league can have tables and team seasons: an ESPN league with team endpoints.
+    #[serde(skip_serializing_if = "is_false")]
+    pub team_data: bool,
 }
 
 /// The answer of `get-player-events`.
@@ -611,16 +614,7 @@ pub fn get_player_events(settings: &Settings, request: &GetPlayerEvents) -> Resu
     };
     // A first event that shipped alone can still pass the host cap together
     // with the league list; cut channels, then events from the end, until it fits.
-    while serde_json::to_string(&answer).map_or(usize::MAX, |json| json.len()) > MAX_RESULT_BYTES {
-        match answer.events.last_mut() {
-            Some(last) if !last.channels.is_empty() => shorten_player_event(last),
-            Some(_) => {
-                answer.events.pop();
-            }
-            None => break,
-        }
-        answer.truncated = true;
-    }
+    cut_player_answer_to_cap(&mut answer);
     Ok(answer)
 }
 
@@ -673,6 +667,11 @@ fn player_team_key(team: &crate::model::Team, event_sport: &str) -> Option<Strin
     valid.then_some(key)
 }
 
+/// Whether a league can have tables and team seasons: an ESPN league with team endpoints.
+pub(crate) fn league_has_team_data(code: &str) -> bool {
+    leagues::route(code).is_some_and(|route| !crate::providers::espn::team_endpoints_absent(&route))
+}
+
 /// One read league by its code and the built-in table. A code the table does
 /// not know names itself and carries neither short name nor logo.
 fn player_league_view(code: &str) -> PlayerLeagueView {
@@ -682,8 +681,15 @@ fn player_league_view(code: &str) -> PlayerLeagueView {
             name: league.display().to_string(),
             short_name: league.league_alias.clone().filter(|alias| !alias.is_empty()),
             logo: league.logo_url.clone().filter(|url| !url.is_empty()),
+            team_data: league_has_team_data(code),
         },
-        None => PlayerLeagueView { code: code.to_string(), name: code.to_string(), short_name: None, logo: None },
+        None => PlayerLeagueView {
+            code: code.to_string(),
+            name: code.to_string(),
+            short_name: None,
+            logo: None,
+            team_data: league_has_team_data(code),
+        },
     }
 }
 
@@ -697,6 +703,21 @@ impl PlayerTeamView {
             logo: team.logo_url.clone(),
             score,
         }
+    }
+}
+
+/// Cuts an answer that still passes the host cap: the channels of the last event
+/// first, then whole events from the end, until the serialized answer fits.
+fn cut_player_answer_to_cap(answer: &mut PlayerEventsView) {
+    while serde_json::to_string(answer).map_or(usize::MAX, |json| json.len()) > MAX_RESULT_BYTES {
+        match answer.events.last_mut() {
+            Some(last) if !last.channels.is_empty() => shorten_player_event(last),
+            Some(_) => {
+                answer.events.pop();
+            }
+            None => break,
+        }
+        answer.truncated = true;
     }
 }
 
@@ -944,7 +965,7 @@ pub fn get_player_team_season(
     let supported = provider.eq_ignore_ascii_case(crate::providers::espn::PROVIDER)
         && route.as_ref().is_some_and(|route| sport.eq_ignore_ascii_case(&route.sport))
         && player_league_codes(settings).iter().any(|known| known == &code)
-        && route.as_ref().is_some_and(|route| !crate::providers::espn::team_endpoints_absent(route));
+        && league_has_team_data(&code);
     if !supported {
         empty(&mut answer, "unsupported");
         return Ok(answer);
@@ -3313,7 +3334,8 @@ mod tests {
                     "code": "nfl",
                     "name": "National Football League",
                     "short_name": "NFL",
-                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"
+                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png",
+                    "team_data": true
                 }],
                 "events": [{
                     "id": PLAYER_EVENT,
@@ -3359,6 +3381,108 @@ mod tests {
             })
         );
         assert_eq!(mock::http_requests().len(), 0, "a read call never reaches ESPN");
+    }
+
+    #[test]
+    fn only_espn_leagues_with_team_endpoints_carry_team_data() {
+        assert!(league_has_team_data("nfl"));
+        assert!(league_has_team_data("eng.1"), "a table soccer league");
+        assert!(league_has_team_data("eng.2"), "a dotted soccer slug routes to ESPN");
+        assert!(!league_has_team_data("ufc"), "a fight card has no team endpoints");
+        assert!(!league_has_team_data("f1"), "racing has no team endpoints");
+        assert!(!league_has_team_data("ger.3"), "another provider serves this league");
+        assert!(!league_has_team_data("epl"), "a bare unknown code routes nowhere");
+        assert!(player_league_view("nfl").team_data);
+        assert!(!player_league_view("ufc").team_data);
+        let with_data = serde_json::to_string(&player_league_view("nfl")).expect("the view serializes");
+        assert!(with_data.contains("\"team_data\":true"), "the flag ships when it holds: {with_data}");
+        let without_data = serde_json::to_string(&player_league_view("ufc")).expect("the view serializes");
+        assert!(!without_data.contains("team_data"), "the flag is left out when it does not hold: {without_data}");
+    }
+
+    #[test]
+    fn a_team_key_of_exactly_128_characters_is_valid_and_longer_is_not() {
+        // The key is below: espn (4) + colon + football (8) + colon + provider id.
+        let at_limit = team(&"x".repeat(114), "Exact");
+        assert_eq!(player_team_key(&at_limit, "football").map(|key| key.len()), Some(128));
+        let over_limit = team(&"x".repeat(115), "Over");
+        assert_eq!(player_team_key(&over_limit, "football"), None);
+    }
+
+    #[test]
+    fn a_multibyte_team_name_survives_the_player_answer() {
+        mock::reset();
+        mock::set_now(NOW);
+        let name = "Borussia Mönchengladbach 東京FCアントラーズ ".repeat(20);
+        let mut named = player_event(PLAYER_EVENT, NOW);
+        named.home.name = name.clone();
+        cache::store("nfl", 20261129, &[named], cache::TTL_TODAY_SECS).expect("the day is cached");
+        player_plan("target", "Main TV", vec![stored_channel("matchday-event-401547417", PLAYER_EVENT)]);
+        let settings = configured(r#"{"leagues":["nfl"]}"#);
+
+        let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29"}"#);
+        assert_eq!(answer["events"][0]["home"]["name"], serde_json::json!(name));
+        assert_eq!(answer["events"][0]["home"]["id"], serde_json::json!("espn:football:12"));
+    }
+
+    #[test]
+    fn the_cut_loop_drops_channels_then_events_until_the_cap_fits() {
+        fn answer_with(name_len: usize) -> PlayerEventsView {
+            let mut big = player_event("big", NOW);
+            big.home.name = "A".repeat(name_len);
+            let mut view = PlayerEventView::of(&big, Some(NOW));
+            view.channels = (0..50)
+                .map(|index| PlayerChannelView {
+                    kind: "event",
+                    segment: None,
+                    team: None,
+                    managed_channel_ref: ManagedChannelRef {
+                        destination: "target".to_string(),
+                        name: format!("Channel {index}"),
+                        id: format!("channel-{index}"),
+                    },
+                })
+                .collect();
+            PlayerEventsView {
+                now: NOW,
+                timezone: "UTC".to_string(),
+                from: "2026-11-29".to_string(),
+                to: "2026-11-30".to_string(),
+                leagues: (0..300)
+                    .map(|index| PlayerLeagueView {
+                        code: format!("league-{index}"),
+                        name: format!("League {index}"),
+                        short_name: None,
+                        logo: None,
+                        team_data: false,
+                    })
+                    .collect(),
+                events: vec![view],
+                truncated: false,
+                skipped_oversized: 0,
+            }
+        }
+        fn size(answer: &PlayerEventsView) -> usize {
+            serde_json::to_string(answer).expect("the answer serializes").len()
+        }
+
+        // Over the cap by less than the channels take: the event stays, its channels go.
+        let mut answer = answer_with(190_000);
+        assert!(size(&answer) > MAX_RESULT_BYTES, "the answer starts over the cap");
+        cut_player_answer_to_cap(&mut answer);
+        assert!(size(&answer) <= MAX_RESULT_BYTES, "the cut answer fits the cap");
+        assert_eq!(answer.events.len(), 1, "dropping the channels was enough");
+        assert!(answer.events[0].channels.is_empty());
+        assert!(answer.events[0].channels_truncated);
+        assert!(answer.truncated);
+
+        // Still over the cap without channels: the whole event goes.
+        let mut answer = answer_with(200_000);
+        assert!(size(&answer) > MAX_RESULT_BYTES, "the answer starts over the cap");
+        cut_player_answer_to_cap(&mut answer);
+        assert!(size(&answer) <= MAX_RESULT_BYTES, "the cut answer fits the cap");
+        assert!(answer.events.is_empty(), "the oversized first event is cut whole");
+        assert!(answer.truncated);
     }
 
     #[test]
@@ -3765,13 +3889,15 @@ mod tests {
                     "code": "nfl",
                     "name": "National Football League",
                     "short_name": "NFL",
-                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png"
+                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png",
+                    "team_data": true
                 },
                 {
                     "code": "nba",
                     "name": "National Basketball Association",
                     "short_name": "NBA",
-                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png"
+                    "logo": "https://a.espncdn.com/i/teamlogos/leagues/500/nba.png",
+                    "team_data": true
                 }
             ])
         );
@@ -3785,7 +3911,11 @@ mod tests {
         let settings = configured(r#"{"leagues":["nfl"]}"#);
 
         let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29","league":"xyz.9"}"#);
-        assert_eq!(answer["leagues"], serde_json::json!([{"code": "xyz.9", "name": "xyz.9"}]));
+        assert_eq!(
+            answer["leagues"],
+            serde_json::json!([{"code": "xyz.9", "name": "xyz.9", "team_data": true}]),
+            "a dotted slug routes to ESPN soccer and carries team endpoints"
+        );
         assert_eq!(answer["events"], serde_json::json!([]));
         assert_eq!(answer["truncated"], false);
     }
@@ -3808,7 +3938,7 @@ mod tests {
 
         let answer = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29","limit":500}"#);
         assert_eq!(answer["leagues"].as_array().map(Vec::len), Some(41), "40 configured plus the team league");
-        assert_eq!(answer["leagues"][0], serde_json::json!({"code": "lg.1", "name": "lg.1"}));
+        assert_eq!(answer["leagues"][0], serde_json::json!({"code": "lg.1", "name": "lg.1", "team_data": true}));
         assert_eq!(answer["leagues"][40]["code"], "nba");
         assert_eq!(answer["truncated"], true);
         let size = serde_json::to_string(&answer).expect("the answer serializes").len();
