@@ -953,7 +953,7 @@ mod tests {
             TargetUserDto { target: "two".to_string(), credentials: vec![user("old")] },
         ];
         write_player_credential("new", "secret", "one", &mut users);
-        assert!(users[0].credentials.is_empty());
+        assert_eq!(users[0].credentials, []);
         assert_eq!(users[1].credentials.len(), 1);
         assert_eq!(users[1].credentials[0].username, "new");
     }
