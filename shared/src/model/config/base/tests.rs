@@ -72,21 +72,27 @@ fn prepare_rejects_an_extension_in_both_library_lists() {
 fn default_uses_connect_timeout_default_value() {
     let cfg = ConfigDto::default();
     assert_eq!(cfg.connect_timeout_secs, default_connect_timeout_secs());
-    assert_eq!(cfg.interner_gc_interval_secs, default_interner_gc_interval_secs());
-    assert_eq!(cfg.interner_gc_min_pool_size, default_interner_gc_min_pool_size());
+    assert_eq!(cfg.interner_gc.interval_secs, default_interner_gc_interval_secs());
+    assert_eq!(cfg.interner_gc.min_pool_size, default_interner_gc_min_pool_size());
 }
 
 #[test]
 fn custom_video_stream_defaults_are_true_and_502() {
     let cfg = ConfigDto::default();
-    assert!(cfg.custom_stream_response_enabled);
-    assert_eq!(cfg.custom_stream_response_error_status, 502);
+    assert!(cfg.custom_stream_response.enabled);
+    assert_eq!(cfg.custom_stream_response.error_status, 502);
 }
 
 #[test]
 fn prepare_rejects_non_4xx_5xx_custom_stream_response_error_status() {
     for bad in [200u16, 100, 399, 600, 1000] {
-        let mut cfg = ConfigDto { custom_stream_response_error_status: bad, ..ConfigDto::default() };
+        let mut cfg = ConfigDto {
+            custom_stream_response: crate::model::CustomStreamResponseConfigDto {
+                error_status: bad,
+                ..crate::model::CustomStreamResponseConfigDto::default()
+            },
+            ..ConfigDto::default()
+        };
         let err = cfg.prepare(false).expect_err(&format!("status {bad} must be rejected"));
         let msg = format!("{err}");
         assert!(msg.contains("custom_stream_response_error_status"), "status {bad} msg: {msg}");
@@ -96,16 +102,28 @@ fn prepare_rejects_non_4xx_5xx_custom_stream_response_error_status() {
 #[test]
 fn prepare_accepts_4xx_and_5xx_custom_stream_response_error_status() {
     for ok in [400u16, 404, 500, 502, 503, 599] {
-        let mut cfg = ConfigDto { custom_stream_response_error_status: ok, ..ConfigDto::default() };
+        let mut cfg = ConfigDto {
+            custom_stream_response: crate::model::CustomStreamResponseConfigDto {
+                error_status: ok,
+                ..crate::model::CustomStreamResponseConfigDto::default()
+            },
+            ..ConfigDto::default()
+        };
         assert!(cfg.prepare(false).is_ok(), "status {ok} must be accepted");
     }
 }
 
 #[test]
 fn prepare_clamps_zero_custom_stream_response_error_status_to_default() {
-    let mut cfg = ConfigDto { custom_stream_response_error_status: 0, ..ConfigDto::default() };
+    let mut cfg = ConfigDto {
+        custom_stream_response: crate::model::CustomStreamResponseConfigDto {
+            error_status: 0,
+            ..crate::model::CustomStreamResponseConfigDto::default()
+        },
+        ..ConfigDto::default()
+    };
     cfg.prepare(false).expect("zero must be silently clamped, not rejected");
-    assert_eq!(cfg.custom_stream_response_error_status, 502);
+    assert_eq!(cfg.custom_stream_response.error_status, 502);
 }
 
 #[test]
@@ -600,4 +618,151 @@ fn web_player_block_parses_from_yaml_shape() {
         parsed.web_player,
         Some(crate::model::WebPlayerConfigDto { max_streams: 16, max_conversions: 0, progress_filter: None })
     );
+}
+
+const API_YAML: &str = "api:\n  host: 127.0.0.1\n  port: 8901\n  web_root: ./web\n";
+
+#[test]
+fn flat_keys_read_into_the_blocks() {
+    let raw = format!(
+        "{API_YAML}custom_stream_response_enabled: false\ncustom_stream_response_path: /srv/res\n\
+         custom_stream_response_timeout_secs: 7\ncustom_stream_response_error_status: 404\n\
+         interner_gc_interval_secs: 30\ninterner_gc_min_pool_size: 9\n"
+    );
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("flat config");
+    assert_eq!(
+        cfg.custom_stream_response,
+        crate::model::CustomStreamResponseConfigDto {
+            enabled: false,
+            path: Some("/srv/res".to_string()),
+            timeout_secs: 7,
+            error_status: 404,
+        }
+    );
+    assert_eq!(cfg.interner_gc, crate::model::InternerGcConfigDto { interval_secs: 30, min_pool_size: 9 });
+}
+
+#[test]
+fn blocks_read_into_the_blocks() {
+    let raw = format!(
+        "{API_YAML}custom_stream_response:\n  enabled: false\n  path: /srv/res\n  timeout_secs: 7\n  error_status: 404\n\
+         interner_gc:\n  interval_secs: 30\n  min_pool_size: 9\n"
+    );
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("block config");
+    assert_eq!(
+        cfg.custom_stream_response,
+        crate::model::CustomStreamResponseConfigDto {
+            enabled: false,
+            path: Some("/srv/res".to_string()),
+            timeout_secs: 7,
+            error_status: 404,
+        }
+    );
+    assert_eq!(cfg.interner_gc, crate::model::InternerGcConfigDto { interval_secs: 30, min_pool_size: 9 });
+}
+
+#[test]
+fn block_values_win_over_flat_keys_and_flat_keys_fill_the_gaps() {
+    let raw = format!(
+        "{API_YAML}custom_stream_response_enabled: false\ncustom_stream_response_timeout_secs: 7\n\
+         custom_stream_response_path: /flat\ncustom_stream_response:\n  enabled: true\n  timeout_secs: 0\n  path: null\n\
+         interner_gc_interval_secs: 30\ninterner_gc_min_pool_size: 9\ninterner_gc:\n  interval_secs: 180\n"
+    );
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("mixed config");
+    assert!(cfg.custom_stream_response.enabled, "block enabled wins over the flat key");
+    assert_eq!(cfg.custom_stream_response.timeout_secs, 0, "block timeout wins over the flat key");
+    assert_eq!(cfg.custom_stream_response.path, None, "block path null wins over the flat key");
+    assert_eq!(cfg.custom_stream_response.error_status, 502, "no key keeps the default");
+    assert_eq!(cfg.interner_gc.interval_secs, 180, "block interval wins over the flat key");
+    assert_eq!(cfg.interner_gc.min_pool_size, 9, "flat key fills the missing block field");
+}
+
+#[test]
+fn only_some_flat_keys_keep_the_other_defaults() {
+    let raw = format!("{API_YAML}custom_stream_response_enabled: false\ninterner_gc_min_pool_size: 5\n");
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("partial flat config");
+    assert!(!cfg.custom_stream_response.enabled);
+    assert_eq!(cfg.custom_stream_response.path.as_deref(), Some(crate::defaults::DEFAULT_CUSTOM_STREAM_RESPONSE_PATH));
+    assert_eq!(cfg.custom_stream_response.timeout_secs, 0);
+    assert_eq!(cfg.custom_stream_response.error_status, 502);
+    assert_eq!(cfg.interner_gc.interval_secs, 180);
+    assert_eq!(cfg.interner_gc.min_pool_size, 5);
+}
+
+#[test]
+fn flat_path_null_reads_as_none() {
+    let raw = format!("{API_YAML}custom_stream_response_path: null\n");
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("null path config");
+    assert_eq!(cfg.custom_stream_response.path, None);
+    let raw = format!("{API_YAML}custom_stream_response:\n  path: /block\ncustom_stream_response_path: null\n");
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("block path wins");
+    assert_eq!(cfg.custom_stream_response.path.as_deref(), Some("/block"));
+    // The config API sends JSON: an explicit null there is a block value too.
+    let json = json!({
+        "api": { "host": "127.0.0.1", "port": 8901, "web_root": "./web" },
+        "custom_stream_response": { "path": null },
+        "custom_stream_response_path": "/flat"
+    });
+    let cfg: ConfigDto = serde_json::from_value(json).expect("json block path null wins");
+    assert_eq!(cfg.custom_stream_response.path, None);
+    let json = json!({
+        "api": { "host": "127.0.0.1", "port": 8901, "web_root": "./web" },
+        "custom_stream_response_path": null
+    });
+    let cfg: ConfigDto = serde_json::from_value(json).expect("json flat path null");
+    assert_eq!(cfg.custom_stream_response.path, None);
+}
+
+#[test]
+fn default_blocks_are_not_written() {
+    let cfg = ConfigDto::default();
+    let serialized = serde_json::to_string(&cfg).expect("serialize default");
+    assert!(!serialized.contains("custom_stream_response\""), "default block omitted: {serialized}");
+    assert!(!serialized.contains("interner_gc\""), "default interner block omitted: {serialized}");
+    let yaml = serde_saphyr::to_string(&cfg).expect("serialize default yaml");
+    assert!(!yaml.contains("custom_stream_response"), "default block omitted: {yaml}");
+    assert!(!yaml.contains("interner_gc"), "default interner block omitted: {yaml}");
+    // A deserialized empty config serializes without the blocks as well.
+    let parsed: ConfigDto = serde_saphyr::from_str(API_YAML).expect("empty config");
+    let serialized = serde_saphyr::to_string(&parsed).expect("serialize parsed");
+    assert!(!serialized.contains("custom_stream_response"), "parsed defaults omitted: {serialized}");
+    assert!(!serialized.contains("interner_gc"), "parsed defaults omitted: {serialized}");
+}
+
+#[test]
+fn unknown_keys_are_refused_at_the_top_level_and_in_a_block() {
+    let raw = format!("{API_YAML}no_such_key: 1\n");
+    let err = serde_saphyr::from_str::<ConfigDto>(&raw).expect_err("unknown top level key");
+    assert!(err.to_string().contains("no_such_key"), "{err}");
+    let raw = format!("{API_YAML}custom_stream_response:\n  no_such_key: 1\n");
+    let err = serde_saphyr::from_str::<ConfigDto>(&raw).expect_err("unknown block key");
+    assert!(err.to_string().contains("no_such_key"), "{err}");
+    let raw = format!("{API_YAML}interner_gc:\n  no_such_key: 1\n");
+    let err = serde_saphyr::from_str::<ConfigDto>(&raw).expect_err("unknown interner key");
+    assert!(err.to_string().contains("no_such_key"), "{err}");
+}
+
+#[test]
+fn round_trip_never_writes_a_flat_key() {
+    let raw = format!(
+        "{API_YAML}custom_stream_response_enabled: false\ncustom_stream_response_path: /srv/res\n\
+         interner_gc_interval_secs: 30\n"
+    );
+    let cfg: ConfigDto = serde_saphyr::from_str(&raw).expect("flat config");
+    let written = serde_saphyr::to_string(&cfg).expect("write config");
+    for flat in [
+        "custom_stream_response_enabled",
+        "custom_stream_response_path",
+        "custom_stream_response_timeout_secs",
+        "custom_stream_response_error_status",
+        "interner_gc_interval_secs",
+        "interner_gc_min_pool_size",
+    ] {
+        assert!(!written.contains(flat), "flat key {flat} written: {written}");
+    }
+    assert!(written.contains("custom_stream_response:"), "{written}");
+    assert!(written.contains("interner_gc:"), "{written}");
+    let restored: ConfigDto = serde_saphyr::from_str(&written).expect("read back");
+    assert_eq!(restored.custom_stream_response, cfg.custom_stream_response);
+    assert_eq!(restored.interner_gc, cfg.interner_gc);
 }

@@ -371,6 +371,12 @@ async fn main() {
         seed::plugins::ensure_section(&config_paths.config_file_path).await;
     }
 
+    crate::config_loader::config_blocks_move::move_config_blocks_at_start(
+        &config_paths.config_file_path,
+        &config_paths.home_path,
+    )
+    .await;
+
     crate::config_loader::epg_source_move::move_epg_sources_at_start(
         &config_paths.config_file_path,
         &config_paths.home_path,

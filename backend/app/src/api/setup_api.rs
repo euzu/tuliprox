@@ -24,8 +24,9 @@ use shared::{
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
-        ApiProxyConfigDto, ApiProxyServerInfoDto, AppConfigDto, ConfigApiDto, ConfigDto, ConfigPaths, PatternTemplate,
-        SourcesConfigDto, TemplateDefinitionDto, TokenResponse, WebAuthConfigDto, WebUiConfigDto, TOKEN_NO_AUTH,
+        ApiProxyConfigDto, ApiProxyServerInfoDto, AppConfigDto, ConfigApiDto, ConfigDto, ConfigPaths,
+        CustomStreamResponseConfigDto, PatternTemplate, SourcesConfigDto, TemplateDefinitionDto, TokenResponse,
+        WebAuthConfigDto, WebUiConfigDto, TOKEN_NO_AUTH,
     },
     utils::hex_encode,
 };
@@ -213,7 +214,10 @@ fn create_default_config_dto(home_path: &str) -> ConfigDto {
             web_root: get_default_web_root_path_for_home(FsPath::new(home_path)).display().to_string(),
         },
         storage_dir: Some(DEFAULT_STORAGE_DIR.to_string()),
-        custom_stream_response_path: Some(DEFAULT_CUSTOM_STREAM_RESPONSE_PATH.to_string()),
+        custom_stream_response: CustomStreamResponseConfigDto {
+            path: Some(DEFAULT_CUSTOM_STREAM_RESPONSE_PATH.to_string()),
+            ..CustomStreamResponseConfigDto::default()
+        },
         web_ui: Some(web_ui),
         ..ConfigDto::default()
     }
@@ -297,8 +301,8 @@ fn ensure_setup_defaults(config: &mut ConfigDto, home_path: &str) {
     if config.storage_dir.as_ref().is_none_or(|dir| dir.trim().is_empty()) {
         config.storage_dir = Some(DEFAULT_STORAGE_DIR.to_string());
     }
-    if config.custom_stream_response_path.as_ref().is_none_or(|path| path.trim().is_empty()) {
-        config.custom_stream_response_path = Some(DEFAULT_CUSTOM_STREAM_RESPONSE_PATH.to_string());
+    if config.custom_stream_response.path.as_ref().is_none_or(|path| path.trim().is_empty()) {
+        config.custom_stream_response.path = Some(DEFAULT_CUSTOM_STREAM_RESPONSE_PATH.to_string());
     }
 
     if config.web_ui.is_none() {

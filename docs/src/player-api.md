@@ -2965,9 +2965,9 @@ a hard refusal for this request: show the reason, back off, and retry later. It 
 
 HTTP status depends on configuration:
 
-- With a configured custom video and `custom_stream_response_enabled: true` (the default), a fallback is served as
+- With a configured custom video and `custom_stream_response.enabled` set to `true` (the default), a fallback is served as
   `200 OK` with an MPEG-TS body or an HLS manifest, plus `X-Tuliprox-Fallback` and `Cache-Control: no-store`.
-- Without a usable custom video, the same condition answers with `custom_stream_response_error_status` (default `502`)
+- Without a usable custom video, the same condition answers with `custom_stream_response.error_status` (default `502`)
   and the same headers. The four admission reasons (`user_connections_exhausted`, `provider_connections_exhausted`,
   `low_priority_preempted`, `user_account_expired`) additionally carry `X-Tuliprox-Rejection: admission_rejected`.
 - An internal admission rejection with no fallback asset answers `503` with `X-Tuliprox-Rejection: admission_rejected`.

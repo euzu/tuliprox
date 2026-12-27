@@ -1,3 +1,4 @@
+pub mod config_blocks_move;
 pub mod epg_source_move;
 pub mod runtime_config_report;
 pub mod source_patch;

@@ -9,7 +9,7 @@ use crate::{
         DEFAULT_CUSTOM_STREAM_RESPONSE_PATH, DEFAULT_STORAGE_DIR, DEFAULT_USER_CONFIG_DIR, MAPPING_FILE, TEMPLATE_FILE,
     },
     error::TuliproxError,
-    model::VideoConfigDto,
+    model::{CustomStreamResponseConfigDto, InternerGcConfigDto, VideoConfigDto},
     utils::is_blank_optional_string,
 };
 
@@ -41,19 +41,24 @@ impl ConfigDto {
                 return Err(TuliproxError::ConfigBase("`sleep_timer_mins` must be > 0 when specified".to_string()));
             }
         }
-        if self.interner_gc_interval_secs == 0 {
-            return Err(TuliproxError::ConfigBase("`interner_gc_interval_secs` must be > 0".to_string()));
+        if self.interner_gc.interval_secs == 0 {
+            return Err(TuliproxError::ConfigBase(
+                "`interner_gc.interval_secs` (`interner_gc_interval_secs`) must be > 0".to_string(),
+            ));
         }
-        if self.interner_gc_min_pool_size == 0 {
-            return Err(TuliproxError::ConfigBase("`interner_gc_min_pool_size` must be > 0".to_string()));
+        if self.interner_gc.min_pool_size == 0 {
+            return Err(TuliproxError::ConfigBase(
+                "`interner_gc.min_pool_size` (`interner_gc_min_pool_size`) must be > 0".to_string(),
+            ));
         }
 
-        if self.custom_stream_response_error_status == 0 {
-            self.custom_stream_response_error_status = default_custom_stream_response_error_status();
-        } else if !(400..=599).contains(&self.custom_stream_response_error_status) {
+        if self.custom_stream_response.error_status == 0 {
+            self.custom_stream_response.error_status = default_custom_stream_response_error_status();
+        } else if !(400..=599).contains(&self.custom_stream_response.error_status) {
             return Err(TuliproxError::ConfigBase(format!(
-                "`custom_stream_response_error_status` must be a 4xx or 5xx HTTP status, got {}",
-                self.custom_stream_response_error_status
+                "`custom_stream_response.error_status` (`custom_stream_response_error_status`) must be a 4xx or 5xx \
+                 HTTP status, got {}",
+                self.custom_stream_response.error_status
             )));
         }
 
@@ -213,15 +218,18 @@ impl ConfigDto {
         self.mapping_path = normalize_optional_config_file_path(&main_config.mapping_path, MAPPING_FILE);
         self.template_path = normalize_optional_config_file_path(&main_config.template_path, TEMPLATE_FILE);
         self.failover_path = main_config.failover_path.as_deref().filter(|p| !p.trim().is_empty()).map(str::to_owned);
-        self.custom_stream_response_path =
-            normalize_optional_dir(&main_config.custom_stream_response_path, DEFAULT_CUSTOM_STREAM_RESPONSE_PATH);
-        self.custom_stream_response_timeout_secs = main_config.custom_stream_response_timeout_secs;
-        self.custom_stream_response_enabled = main_config.custom_stream_response_enabled;
-        self.custom_stream_response_error_status = main_config.custom_stream_response_error_status;
+        self.custom_stream_response = CustomStreamResponseConfigDto {
+            enabled: main_config.custom_stream_response_enabled,
+            path: normalize_optional_dir(&main_config.custom_stream_response_path, DEFAULT_CUSTOM_STREAM_RESPONSE_PATH),
+            timeout_secs: main_config.custom_stream_response_timeout_secs,
+            error_status: main_config.custom_stream_response_error_status,
+        };
         self.user_access_control = main_config.user_access_control;
         self.connect_timeout_secs = main_config.connect_timeout_secs;
-        self.interner_gc_interval_secs = main_config.interner_gc_interval_secs;
-        self.interner_gc_min_pool_size = main_config.interner_gc_min_pool_size;
+        self.interner_gc = InternerGcConfigDto {
+            interval_secs: main_config.interner_gc_interval_secs,
+            min_pool_size: main_config.interner_gc_min_pool_size,
+        };
         self.sleep_timer_mins = main_config.sleep_timer_mins;
         self.update_on_boot = main_config.update_on_boot;
         self.config_hot_reload = main_config.config_hot_reload;

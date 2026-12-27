@@ -138,12 +138,12 @@ fn custom_response_config(case: Case, paths: &FixturePaths) -> Result<String, Te
             tagged_transport_stream(short_channel_unavailable(), "TPX-CVS-CHANNEL_UNAVAILABLE;"),
         )?;
         return Ok(format!(
-            "custom_stream_response_enabled: true\ncustom_stream_response_path: '{}'\n",
+            "custom_stream_response:\n  enabled: true\n  path: '{}'\n",
             responses.display().to_string().replace('\'', "''")
         ));
     }
     if !matches!(case, Case::Preemption) {
-        return Ok("custom_stream_response_enabled: false\n".to_owned());
+        return Ok("custom_stream_response:\n  enabled: false\n".to_owned());
     }
     let responses = paths.root.join("responses");
     std::fs::create_dir(&responses)?;
@@ -165,7 +165,7 @@ fn custom_response_config(case: Case, paths: &FixturePaths) -> Result<String, Te
     }
     std::fs::write(&paths.api_proxy_file, serde_saphyr::to_string(&api).unwrap())?;
     Ok(format!(
-        "custom_stream_response_enabled: true\ncustom_stream_response_path: '{}'\n",
+        "custom_stream_response:\n  enabled: true\n  path: '{}'\n",
         responses.display().to_string().replace('\'', "''")
     ))
 }
@@ -395,7 +395,7 @@ impl Fixture {
         let original = std::fs::read_to_string(&paths.config_file)?;
         let custom_response = custom_response_config(case, &paths)?;
         let config = format!(
-            "{custom_response}custom_stream_response_error_status: {}\nconnect_timeout_secs: 1\n{original}    origin_segment_timeout_ms: {}\n    origin_manifest_timeout_ms: 3000\n    initial_manifest_wait_timeout_secs: 25\n    max_segments_prefetch: 0\n    segment_repair:\n      max_level: off\n",
+            "{custom_response}  error_status: {}\nconnect_timeout_secs: 1\n{original}    origin_segment_timeout_ms: {}\n    origin_manifest_timeout_ms: 3000\n    initial_manifest_wait_timeout_secs: 25\n    max_segments_prefetch: 0\n    segment_repair:\n      max_level: off\n",
             if case.is_recovery() { 502 } else { 503 }, case.timeout_ms()
         );
         std::fs::write(&paths.config_file, config)?;
