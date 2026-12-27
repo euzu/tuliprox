@@ -8,10 +8,12 @@
 // error (rust-lang/rust#159228).
 #![recursion_limit = "256"]
 
-// The system allocators keep most of the heap after a playlist update; mimalloc returns it to the OS.
-#[cfg(target_os = "linux")]
-#[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// #[cfg(target_os = "linux")]
+// #[global_allocator]
+// static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// #[cfg(not(target_env = "msvc"))]
+// #[global_allocator]
+// static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // `debug_if_enabled!`, `trace_if_enabled!`, `exit!` and the config `from_impl!`
 // family are exported by tuliprox-core; make them available unqualified as they
@@ -256,6 +258,14 @@ impl Args {
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_TIMESTAMP: &str = env!("VERGEN_BUILD_TIMESTAMP");
+
+// #[cfg(not(target_env = "msvc"))]
+// #[global_allocator]
+// static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+//
+// #[allow(non_upper_case_globals)]
+// #[export_name = "malloc_conf"]
+// pub static malloc_conf: &[u8] = b"lg_prof_interval:25,prof:true,prof_leak:true,prof_active:true,prof_prefix:/tmp/jeprof\0";
 
 async fn run_mcp_stdio(mcp_url: Option<&str>) -> i32 {
     let default_url = format!("http://127.0.0.1:{}", shared::defaults::DEFAULT_PORT);
