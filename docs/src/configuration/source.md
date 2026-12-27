@@ -259,6 +259,10 @@ Some portals also check the identity of the box. Under `stalker.device` you can 
 MAG preset is sent. Empty values are not sent, and tuliprox does not derive them from the MAC address: a portal can bind the
 MAC address to the first device ID it sees. If a portal knows your box already, enter the values of that box.
 
+An alias with a MAC address of its own is another box: it does not take `serial_number`, `device_id`, `device_id2` and
+`signature` from its parent, so set them on the alias if the portal needs them. The device profile and all other values are
+inherited. To an `http://` portal the values go in plain text, like the MAC address.
+
 #### Input URL Schemes (`inputs[].url`)
 
 Tuliprox utilizes a flexible URI-based system to define where input data originates.
@@ -1465,7 +1469,9 @@ portal_backup;https://backup.example/stalker_portal/c/;account2;secret2;;credent
 Columns are selected by the header and may appear in any order. `mac_address`, `auth_mode`, `mag_preset`, and
 `endpoint_preference` are optional per-alias Stalker fields. An alias with no Stalker-specific values inherits the
 complete parent configuration; otherwise empty enum fields use their normal defaults. Other device fields, size caps,
-and the catalog page limit are configured on the parent input in the Web UI or YAML and inherited by every CSV alias.
+and the catalog page limit are configured on the parent input in the Web UI or YAML and inherited by every CSV alias. The
+exception is an alias with a MAC address of its own: it does not inherit the serial number, the device IDs and the
+signature. Accounts that need them are configured as aliases in the Web UI or YAML.
 
 #### Field Specifications
 
