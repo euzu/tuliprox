@@ -5,9 +5,9 @@ use super::{
     panel_api_time_cache_path, panel_client_adult_content, panel_client_info, panel_client_info_raw, panel_client_new,
     panel_client_renew, parse_cached_tz, parse_panel_api_provisioning_offset_secs, persist_panel_api_time_cache,
     resolve_alias_pool_min, resolve_panel_api_optional_flags, resolve_panel_expire_mode, root_counts_towards_pool,
-    root_counts_towards_pool_at, sort_account_aliases_keep_root_first, validate_panel_api_config,
-    wait_for_panel_api_account_ready, AccountCredentials, PanelApiOptionalFlags, PanelApiTimeCacheEntry,
-    PanelApiTimeContext,
+    root_counts_towards_pool_at, sort_account_aliases_keep_root_first, time::PanelApiExpireMode,
+    validate_panel_api_config, wait_for_panel_api_account_ready, AccountCredentials, PanelApiOptionalFlags,
+    PanelApiOptionalFlagsSet, PanelApiTimeCacheEntry, PanelApiTimeContext,
 };
 use crate::{
     api::{
@@ -16,9 +16,12 @@ use crate::{
             csv_patch_batch_update_credentials, csv_patch_batch_update_exp_date,
         },
         model::AppState,
-        source_yml_patch::{derive_unique_alias_name_set, resolve_provisioned_account_base_url, SourcesYmlPatch},
+        source_yml_patch::{
+            derive_unique_alias_name_set, execute_account_source_patches, resolve_provisioned_account_base_url,
+            SourcesYmlPatch,
+        },
     },
-    model::{is_input_expired_at, ConfigInput},
+    model::{is_input_expired_at, ConfigInput, PanelApiConfig, ProxyRoute},
     repository::{get_csv_file_path, AliasExpDateSortOrder},
     utils::debug_if_enabled,
 };
@@ -63,7 +66,1063 @@ pub(super) fn resolve_batch_alias_path(batch_url: Option<&str>) -> Result<Option
     get_csv_file_path(batch_url).map(Some).map_err(|err| TuliproxError::ConfigInput(format!("{err}")))
 }
 
-#[allow(clippy::too_many_lines)]
+fn batch_type_for(input_type: InputType) -> InputType {
+    if input_type == InputType::Xtream {
+        InputType::XtreamBatch
+    } else if input_type == InputType::M3u {
+        InputType::M3uBatch
+    } else {
+        input_type
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AccountTarget {
+    name: Arc<str>,
+    is_root: bool,
+}
+
+fn target_for(input_name: &Arc<str>, account: &AccountCredentials) -> AccountTarget {
+    AccountTarget { name: Arc::clone(&account.name), is_root: &account.name == input_name }
+}
+
+fn root_target(input_name: &Arc<str>) -> AccountTarget { AccountTarget { name: Arc::clone(input_name), is_root: true } }
+
+#[derive(Debug, Clone, Copy)]
+struct RootRefreshDecision {
+    missing: bool,
+    expired: bool,
+    expiring: bool,
+}
+
+impl RootRefreshDecision {
+    fn should_refresh(self) -> bool { self.missing || self.expired || self.expiring }
+
+    fn park_old_root(self) -> bool { self.expiring && !self.expired && !self.missing }
+}
+
+fn root_refresh_decision(exp_date: Option<i64>, now: u64, offset_secs: u64) -> RootRefreshDecision {
+    let deadline = now.saturating_add(offset_secs);
+    let expired = match exp_date {
+        Some(ts) => u64::try_from(ts).map_or(true, |exp_ts| exp_ts <= now),
+        None => false,
+    };
+    let expiring = match exp_date {
+        Some(ts) => u64::try_from(ts).map_or(true, |exp_ts| exp_ts > now && exp_ts <= deadline),
+        None => false,
+    };
+    RootRefreshDecision { missing: exp_date.is_none(), expired, expiring }
+}
+
+fn desired_alias_count(min_pool: Option<u16>, root_valid: bool, alias_total: usize) -> u16 {
+    min_pool
+        .filter(|min| *min > 0)
+        .map_or_else(|| u16::try_from(alias_total).unwrap_or(u16::MAX), |min| min.saturating_sub(u16::from(root_valid)))
+}
+
+#[derive(Debug, Default)]
+struct AliasPlan {
+    refresh: Vec<usize>,
+    valid_beyond_offset: usize,
+    expiring: usize,
+    expired: usize,
+}
+
+fn alias_refresh_plan(
+    accounts: &[AccountCredentials],
+    input_name: &Arc<str>,
+    now: u64,
+    offset_secs: u64,
+    desired_aliases: u16,
+    provisioning_enabled: bool,
+) -> AliasPlan {
+    let deadline = now.saturating_add(offset_secs);
+    let is_expiring = |exp_date: Option<i64>| is_expiring_with_offset_at(exp_date, offset_secs, now);
+    let is_expired = |exp_date: Option<i64>| is_input_expired_at(exp_date, now);
+    let expiring = accounts.iter().filter(|a| a.name != *input_name && is_expiring(a.exp_date)).count();
+    let expired = accounts.iter().filter(|a| a.name != *input_name && is_expired(a.exp_date)).count();
+    let valid_beyond_offset = accounts
+        .iter()
+        .filter(|a| {
+            if a.name == *input_name || is_expired(a.exp_date) {
+                return false;
+            }
+            match a.exp_date {
+                Some(ts) => u64::try_from(ts).is_ok_and(|exp_ts| exp_ts > deadline),
+                None => false,
+            }
+        })
+        .count();
+    let mut plan = AliasPlan { refresh: Vec::new(), valid_beyond_offset, expiring, expired };
+    if !provisioning_enabled {
+        return plan;
+    }
+    let mut candidates: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            if a.name == *input_name || is_expired(a.exp_date) {
+                return false;
+            }
+            match a.exp_date {
+                None => true,
+                Some(ts) => u64::try_from(ts).map_or(true, |exp_ts| exp_ts <= deadline),
+            }
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    candidates.sort_by_key(|idx| match accounts[*idx].exp_date {
+        None => (0_u8, i64::MIN),
+        Some(ts) => (1_u8, ts),
+    });
+    let beyond_u16 = u16::try_from(valid_beyond_offset).unwrap_or(u16::MAX);
+    let needed = desired_aliases.saturating_sub(beyond_u16);
+    plan.refresh = candidates.into_iter().take(usize::from(needed)).collect();
+    plan
+}
+
+fn merged_time_context(
+    root_exp_date: Option<i64>,
+    panel_expire_raw: Option<&str>,
+    server_tz: Option<Tz>,
+    skew_secs: Option<i64>,
+    cached: Option<&PanelApiTimeCacheEntry>,
+) -> (PanelApiExpireMode, Option<Tz>, Option<i64>) {
+    let mut expire_mode = resolve_panel_expire_mode(root_exp_date, panel_expire_raw, server_tz);
+    let mut server_tz = server_tz;
+    let mut skew_secs = skew_secs.or_else(|| cached.and_then(|entry| entry.skew_secs));
+    if root_exp_date.is_none() {
+        if let Some(cached) = cached {
+            expire_mode = cached.expire_mode;
+            if server_tz.is_none() {
+                server_tz = parse_cached_tz(cached.server_tz.clone());
+            }
+            if skew_secs.is_none() {
+                skew_secs = cached.skew_secs;
+            }
+        }
+    }
+    (expire_mode, server_tz, skew_secs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProvisionKind {
+    Root,
+    Alias,
+}
+
+enum RenewNewOutcome {
+    Renewed,
+    Created { username: String, password: String, base_url: Option<String> },
+    Unchanged,
+}
+
+struct BootSync<'a> {
+    app_state: &'a Arc<AppState>,
+    input: &'a Arc<ConfigInput>,
+    panel_cfg: &'a PanelApiConfig,
+    input_route: ProxyRoute,
+    sources_path: &'a Path,
+    csv_path: Option<PathBuf>,
+    optional: PanelApiOptionalFlagsSet,
+    time_ctx: Option<PanelApiTimeContext>,
+    effective_now: u64,
+    offset_secs: u64,
+    min_pool: Option<u16>,
+    enabled_users: usize,
+    accounts: Vec<AccountCredentials>,
+    existing_names: HashSet<Arc<str>>,
+    newly_created_accounts: Vec<AccountCredentials>,
+    patches: Vec<SourcesYmlPatch>,
+    pending_sources_yml: bool,
+    source_yml_sort_requested: bool,
+    any_change: bool,
+    provisioned_root: u16,
+    provisioned_aliases: u16,
+}
+
+impl BootSync<'_> {
+    fn renew_enabled(&self) -> bool { self.optional.contains(PanelApiOptionalFlags::ClientRenew) }
+
+    fn new_enabled(&self) -> bool { self.optional.contains(PanelApiOptionalFlags::ClientNew) }
+
+    fn adult_enabled(&self) -> bool { self.optional.contains(PanelApiOptionalFlags::AdultContent) }
+
+    fn provisioning_enabled(&self) -> bool { self.renew_enabled() || self.new_enabled() }
+
+    async fn persist_expiry(
+        &mut self,
+        target: &AccountTarget,
+        old: (&str, &str),
+        active: (&str, &str),
+        creds_changed: bool,
+        exp: i64,
+    ) -> Result<(), TuliproxError> {
+        if let Some(csv_path) = self.csv_path.as_ref() {
+            let csv_lock = self.app_state.app_config.file_locks.write_lock(csv_path).await;
+            if creds_changed {
+                csv_patch_batch_update_credentials(
+                    self.app_state,
+                    &csv_lock,
+                    self.input.input_type,
+                    csv_path,
+                    &target.name,
+                    old.0,
+                    old.1,
+                    active.0,
+                    active.1,
+                    Some(exp),
+                )
+                .await?;
+            } else {
+                csv_patch_batch_update_exp_date(
+                    self.app_state,
+                    &csv_lock,
+                    self.input.input_type,
+                    csv_path,
+                    &target.name,
+                    old.0,
+                    old.1,
+                    exp,
+                )
+                .await?;
+            }
+            self.any_change = true;
+        } else if creds_changed && target.is_root {
+            self.patches.push(SourcesYmlPatch::UpdateRootCredentials {
+                input_name: Arc::clone(&self.input.name),
+                username: active.0.to_string(),
+                password: active.1.to_string(),
+                exp_date: Some(exp),
+            });
+            self.pending_sources_yml = true;
+        } else if creds_changed {
+            self.patches.push(SourcesYmlPatch::UpdateAliasCredentials {
+                input_name: Arc::clone(&self.input.name),
+                alias_name: Arc::clone(&target.name),
+                username: active.0.to_string(),
+                password: active.1.to_string(),
+                exp_date: Some(exp),
+            });
+            self.pending_sources_yml = true;
+        } else {
+            self.patches.push(SourcesYmlPatch::UpdatePanelAccountExpiry {
+                input_name: Arc::clone(&self.input.name),
+                account_name: Arc::clone(&target.name),
+                exp_date: exp,
+            });
+            self.pending_sources_yml = true;
+        }
+        Ok(())
+    }
+
+    async fn write_new_root_credentials(&mut self, old: (&str, &str), new: (&str, &str)) -> Result<(), TuliproxError> {
+        if let Some(csv_path) = self.csv_path.as_ref() {
+            let csv_lock = self.app_state.app_config.file_locks.write_lock(csv_path).await;
+            csv_patch_batch_update_credentials(
+                self.app_state,
+                &csv_lock,
+                self.input.input_type,
+                csv_path,
+                &self.input.name,
+                old.0,
+                old.1,
+                new.0,
+                new.1,
+                None,
+            )
+            .await?;
+            self.any_change = true;
+        } else {
+            self.patches.push(SourcesYmlPatch::UpdateRootCredentials {
+                input_name: Arc::clone(&self.input.name),
+                username: new.0.to_string(),
+                password: new.1.to_string(),
+                exp_date: None,
+            });
+            self.pending_sources_yml = true;
+        }
+        Ok(())
+    }
+
+    async fn append_account(
+        &mut self,
+        alias_name: &str,
+        base_url: &str,
+        username: &str,
+        password: &str,
+        exp_date: Option<i64>,
+    ) -> Result<(), TuliproxError> {
+        if let Some(csv_path) = self.csv_path.as_ref() {
+            let csv_lock = self.app_state.app_config.file_locks.write_lock(csv_path).await;
+            csv_patch_batch_append(
+                self.app_state,
+                &csv_lock,
+                csv_path,
+                batch_type_for(self.input.input_type),
+                alias_name,
+                base_url,
+                username,
+                password,
+                exp_date,
+            )
+            .await?;
+            self.any_change = true;
+        } else {
+            self.patches.push(SourcesYmlPatch::AddAlias {
+                input_name: Arc::clone(&self.input.name),
+                alias_name: Arc::from(alias_name),
+                base_url: base_url.to_string(),
+                username: username.to_string(),
+                password: password.to_string(),
+                exp_date,
+            });
+            self.pending_sources_yml = true;
+        }
+        Ok(())
+    }
+
+    async fn apply_adult_content(&mut self, route: &ProxyRoute, creds: (&str, &str), fail_suffix: &str) {
+        if !self.adult_enabled() {
+            return;
+        }
+        if let Err(err) = panel_client_adult_content(self.app_state.as_ref(), self.panel_cfg, route, Some(creds)).await
+        {
+            debug_if_enabled!(
+                "panel_api client_adult_content failed for {}: {}",
+                fail_suffix,
+                sanitize_sensitive_info(&err.to_string())
+            );
+        }
+    }
+}
+
+impl BootSync<'_> {
+    async fn provision_renew_or_new(
+        &mut self,
+        kind: ProvisionKind,
+        subject: &str,
+        renew_route: &ProxyRoute,
+        old: (&str, &str),
+    ) -> RenewNewOutcome {
+        if self.renew_enabled() {
+            match panel_client_renew(self.app_state.as_ref(), self.panel_cfg, renew_route, old.0, old.1).await {
+                Ok(()) => return RenewNewOutcome::Renewed,
+                Err(err) => {
+                    let err_text = err.to_string();
+                    let failure = sanitize_sensitive_info(&err_text);
+                    match kind {
+                        ProvisionKind::Root => debug_if_enabled!(
+                            "panel_api client_renew failed for root {}: {}",
+                            sanitize_sensitive_info(&self.input.name),
+                            failure
+                        ),
+                        ProvisionKind::Alias => debug_if_enabled!(
+                            "panel_api client_renew failed for alias {}: {}",
+                            sanitize_sensitive_info(subject),
+                            failure
+                        ),
+                    }
+                }
+            }
+        }
+        if !self.new_enabled() {
+            return RenewNewOutcome::Unchanged;
+        }
+        match panel_client_new(self.app_state.as_ref(), self.panel_cfg, &self.input_route).await {
+            Ok((username, password, base_url)) => RenewNewOutcome::Created { username, password, base_url },
+            Err(err) => {
+                let err_text = err.to_string();
+                let failure = sanitize_sensitive_info(&err_text);
+                match kind {
+                    ProvisionKind::Root => debug_if_enabled!(
+                        "panel_api client_new failed for root {}: {}",
+                        sanitize_sensitive_info(&self.input.name),
+                        failure
+                    ),
+                    ProvisionKind::Alias => debug_if_enabled!(
+                        "panel_api client_new failed for input {}: {}",
+                        sanitize_sensitive_info(&self.input.name),
+                        failure
+                    ),
+                }
+                RenewNewOutcome::Unchanged
+            }
+        }
+    }
+
+    async fn park_old_root_as_alias(&mut self, old: (&str, &str), root_exp_date: Option<i64>) {
+        let base_url = resolve_provisioned_account_base_url(self.input.url.as_str(), None, old.0, old.1);
+        let alias_name = derive_unique_alias_name_set(&self.existing_names, &self.input.name, old.0);
+        self.existing_names.insert(alias_name.clone().into());
+        if let Err(err) = self.append_account(&alias_name, &base_url, old.0, old.1, root_exp_date).await {
+            debug_if_enabled!(
+                "panel_api boot/update failed to park old root as csv alias {}: {}",
+                sanitize_sensitive_info(&alias_name),
+                err
+            );
+        }
+        self.accounts.push(AccountCredentials {
+            name: alias_name.clone().into(),
+            username: old.0.to_string(),
+            password: old.1.to_string(),
+            exp_date: root_exp_date,
+        });
+        debug_if_enabled!(
+            "panel_api boot/update parked old root credentials for input {} as new alias (exp_date={:?})",
+            sanitize_sensitive_info(&self.input.name),
+            root_exp_date
+        );
+    }
+
+    async fn persist_root_refreshed_expiry(
+        &mut self,
+        root_idx: usize,
+        old: (&str, &str),
+        active: (&str, &str),
+        creds_changed: bool,
+        refreshed_exp: Option<i64>,
+    ) {
+        let Some(new_exp) = refreshed_exp else { return };
+        let target = root_target(&self.input.name);
+        let result = self.persist_expiry(&target, old, active, creds_changed, new_exp).await;
+        match result {
+            Ok(()) => {
+                if let Some(account) = self.accounts.get_mut(root_idx) {
+                    account.exp_date = Some(new_exp);
+                }
+            }
+            Err(err) => debug_if_enabled!(
+                "panel_api boot/update failed to persist root exp_date to csv for {}: {}",
+                sanitize_sensitive_info(&self.input.name),
+                err
+            ),
+        }
+    }
+
+    async fn apply_root_outcome(
+        &mut self,
+        root_idx: usize,
+        outcome: RenewNewOutcome,
+        old: (&str, &str),
+        park_old_root: bool,
+        root_exp_date: Option<i64>,
+    ) -> (String, String, bool) {
+        match outcome {
+            RenewNewOutcome::Renewed => {
+                self.provisioned_root = 1;
+                (old.0.to_string(), old.1.to_string(), false)
+            }
+            RenewNewOutcome::Created { username: new_username, password: new_password, .. } => {
+                self.provisioned_root = 1;
+                if park_old_root {
+                    self.park_old_root_as_alias(old, root_exp_date).await;
+                }
+                if let Err(err) = self.write_new_root_credentials(old, (&new_username, &new_password)).await {
+                    debug_if_enabled!(
+                        "panel_api boot/update failed to persist new root credentials to csv for {}: {}",
+                        sanitize_sensitive_info(&self.input.name),
+                        err
+                    );
+                }
+                self.accounts[root_idx].username.clone_from(&new_username);
+                self.accounts[root_idx].password.clone_from(&new_password);
+                (new_username, new_password, true)
+            }
+            RenewNewOutcome::Unchanged => (old.0.to_string(), old.1.to_string(), false),
+        }
+    }
+
+    async fn refresh_root(&mut self) {
+        let Some(root_idx) = self.accounts.iter().position(|account| account.name == self.input.name) else {
+            debug_if_enabled!(
+                "panel_api boot/update skipped root provisioning for input {}: missing credentials",
+                sanitize_sensitive_info(&self.input.name)
+            );
+            return;
+        };
+        let root_exp_date = self.accounts[root_idx].exp_date;
+        let decision = root_refresh_decision(root_exp_date, self.effective_now, self.offset_secs);
+        let root_exp_display = root_exp_date.map_or_else(|| "None".to_string(), |ts| ts.to_string());
+        debug_if_enabled!(
+            "panel_api boot/update root status for input {} (offset={}s): exp_date={}, expired={}, expiring(offset)={}",
+            sanitize_sensitive_info(&self.input.name),
+            self.offset_secs,
+            root_exp_display,
+            decision.expired,
+            decision.expiring
+        );
+        if !decision.should_refresh() {
+            return;
+        }
+        if !self.provisioning_enabled() {
+            debug_if_enabled!(
+                "panel_api boot/update skipped root refresh for input {}: client_new/client_renew disabled",
+                sanitize_sensitive_info(&self.input.name)
+            );
+            return;
+        }
+        let old_username = self.accounts[root_idx].username.clone();
+        let old_password = self.accounts[root_idx].password.clone();
+        debug_if_enabled!(
+            "panel_api boot/update refreshing root account {} for input {} (exp_date={}, offset={}s)",
+            sanitize_sensitive_info(&old_username),
+            sanitize_sensitive_info(&self.input.name),
+            root_exp_display,
+            self.offset_secs
+        );
+        let input_name = self.input.name.to_string();
+        let outcome = self
+            .provision_renew_or_new(
+                ProvisionKind::Root,
+                &input_name,
+                &self.input_route.clone(),
+                (&old_username, &old_password),
+            )
+            .await;
+        let (active_username, active_password, creds_changed) = self
+            .apply_root_outcome(
+                root_idx,
+                outcome,
+                (&old_username, &old_password),
+                decision.park_old_root(),
+                root_exp_date,
+            )
+            .await;
+        let adult_suffix = format!("root {}", sanitize_sensitive_info(&self.input.name));
+        self.apply_adult_content(&self.input_route.clone(), (&active_username, &active_password), &adult_suffix).await;
+        let refreshed_exp = panel_client_info(
+            self.app_state.as_ref(),
+            self.panel_cfg,
+            &self.input_route,
+            active_username.as_str(),
+            active_password.as_str(),
+            self.time_ctx.as_ref(),
+        )
+        .await
+        .ok()
+        .flatten();
+        let ready = wait_for_panel_api_account_ready(
+            self.app_state,
+            self.input.as_ref(),
+            self.panel_cfg,
+            &self.input.name,
+            active_username.as_str(),
+            active_password.as_str(),
+            None,
+        )
+        .await;
+        if !ready {
+            debug_if_enabled!(
+                "panel_api boot/update probe timeout for root {}; skipping exp_date refresh",
+                sanitize_sensitive_info(&self.input.name)
+            );
+            return;
+        }
+        self.persist_root_refreshed_expiry(
+            root_idx,
+            (&old_username, &old_password),
+            (&active_username, &active_password),
+            creds_changed,
+            refreshed_exp,
+        )
+        .await;
+    }
+}
+
+impl BootSync<'_> {
+    async fn refresh_all_expiries(&mut self) {
+        for idx in 0..self.accounts.len() {
+            let account = self.accounts[idx].clone();
+            let Ok(acct_selection) = self.app_state.route_for_account(self.input, Some(account.name.as_ref())) else {
+                debug_if_enabled!(
+                    "panel_api client_info skipped for {}: no proxy route",
+                    sanitize_sensitive_info(&account.name)
+                );
+                continue;
+            };
+            let fetched = match panel_client_info(
+                self.app_state.as_ref(),
+                self.panel_cfg,
+                &acct_selection,
+                &account.username,
+                &account.password,
+                self.time_ctx.as_ref(),
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    debug_if_enabled!(
+                        "panel_api client_info failed for {}: {}",
+                        sanitize_sensitive_info(&account.name),
+                        sanitize_sensitive_info(&err.to_string())
+                    );
+                    None
+                }
+            };
+            let Some(new_exp) = fetched else { continue };
+            if account.exp_date == Some(new_exp) {
+                continue;
+            }
+            let target = target_for(&self.input.name, &account);
+            let result = self
+                .persist_expiry(
+                    &target,
+                    (&account.username, &account.password),
+                    (&account.username, &account.password),
+                    false,
+                    new_exp,
+                )
+                .await;
+            match result {
+                Ok(()) => self.accounts[idx].exp_date = Some(new_exp),
+                Err(err) => {
+                    debug_if_enabled!("panel_api boot sync failed to persist exp_date to csv: {}", err);
+                }
+            }
+        }
+    }
+
+    async fn load_time_context(&mut self) {
+        if self.panel_cfg.alias_pool.is_some()
+            && self.csv_path.is_none()
+            && self.input.aliases.as_ref().is_some_and(|aliases| aliases_need_sort_config(aliases))
+        {
+            self.patches.push(SourcesYmlPatch::SortAliases {
+                input_name: Arc::clone(&self.input.name),
+                order: AliasExpDateSortOrder::NewestFirst,
+            });
+            self.pending_sources_yml = true;
+            self.source_yml_sort_requested = true;
+        }
+        let cache_path = panel_api_time_cache_path(self.app_state.as_ref());
+        let mut time_cache = load_panel_api_time_cache(self.app_state.as_ref(), &cache_path).await;
+        let cached_entry = time_cache.inputs.get(self.input.name.as_ref()).cloned();
+        if let Some((root_username, root_password)) = extract_account_creds_from_input(self.input.as_ref()) {
+            self.load_root_time_context(
+                &mut time_cache,
+                &cache_path,
+                cached_entry.as_ref(),
+                &root_username,
+                &root_password,
+            )
+            .await;
+        } else if let Some(cached) = cached_entry.as_ref() {
+            let server_tz = parse_cached_tz(cached.server_tz.clone());
+            self.time_ctx = Some(PanelApiTimeContext { expire_mode: cached.expire_mode, server_tz });
+            self.effective_now = apply_clock_skew(get_current_timestamp(), cached.skew_secs.unwrap_or_default());
+            let server_tz_name = server_tz.as_ref().map_or("none", |tz| Tz::name(*tz));
+            debug_if_enabled!(
+                "panel_api time context fallback for input {}: expire_mode={:?}, tz={}, skew_secs={}",
+                sanitize_sensitive_info(&self.input.name),
+                cached.expire_mode,
+                server_tz_name,
+                cached.skew_secs.unwrap_or_default()
+            );
+        } else {
+            debug_if_enabled!(
+                "panel_api time context skipped for input {}: missing root credentials",
+                sanitize_sensitive_info(&self.input.name)
+            );
+        }
+    }
+
+    async fn load_root_time_context(
+        &mut self,
+        time_cache: &mut super::time::PanelApiTimeCache,
+        cache_path: &Path,
+        cached_entry: Option<&PanelApiTimeCacheEntry>,
+        root_username: &str,
+        root_password: &str,
+    ) {
+        let user_info = fetch_root_user_api_info(self.app_state, self.input.as_ref()).await;
+        let (root_exp_date, server_tz, skew_secs) = if let Ok(Some(info)) = user_info {
+            let local_now = i64::try_from(get_current_timestamp()).unwrap_or(0);
+            let skew_secs = info.server_now_ts.unwrap_or(local_now) - local_now;
+            (info.exp_date, info.server_tz, Some(skew_secs))
+        } else {
+            (None, None, None)
+        };
+        let panel_expire_raw = match panel_client_info_raw(
+            self.app_state.as_ref(),
+            self.panel_cfg,
+            &self.input_route,
+            root_username,
+            root_password,
+        )
+        .await
+        {
+            Ok(expire) => expire,
+            Err(err) => {
+                debug_if_enabled!(
+                    "panel_api root client_info (raw) failed for {}: {}",
+                    sanitize_sensitive_info(&self.input.name),
+                    sanitize_sensitive_info(&err.to_string())
+                );
+                None
+            }
+        };
+        let (expire_mode, server_tz, skew_secs) =
+            merged_time_context(root_exp_date, panel_expire_raw.as_deref(), server_tz, skew_secs, cached_entry);
+        self.time_ctx = Some(PanelApiTimeContext { expire_mode, server_tz });
+        self.effective_now = apply_clock_skew(get_current_timestamp(), skew_secs.unwrap_or_default());
+        time_cache.inputs.insert(
+            self.input.name.to_string(),
+            PanelApiTimeCacheEntry { expire_mode, server_tz: server_tz.map(|tz| tz.name().to_string()), skew_secs },
+        );
+        if let Err(err) = persist_panel_api_time_cache(self.app_state.as_ref(), cache_path, time_cache).await {
+            debug_if_enabled!(
+                "panel_api failed to persist time cache for {}: {}",
+                sanitize_sensitive_info(&self.input.name),
+                err
+            );
+        }
+        let server_tz_name = server_tz.as_ref().map_or("none", |tz| Tz::name(*tz));
+        debug_if_enabled!(
+            "panel_api time context for input {}: expire_mode={:?}, tz={}, skew_secs={}",
+            sanitize_sensitive_info(&self.input.name),
+            expire_mode,
+            server_tz_name,
+            skew_secs.unwrap_or_default()
+        );
+    }
+}
+
+impl BootSync<'_> {
+    async fn refresh_aliases(&mut self) {
+        let log_pool = alias_pool_has_min(self.panel_cfg);
+        self.enabled_users =
+            if log_pool { count_enabled_proxy_users(self.app_state.as_ref(), &self.input.name) } else { 0 };
+        let now = self.effective_now;
+        let root_valid = root_counts_towards_pool_at(&self.accounts, &self.input.name, now);
+        let alias_total = self.accounts.iter().filter(|a| a.name != self.input.name).count();
+        let desired_aliases = desired_alias_count(self.min_pool, root_valid, alias_total);
+        let plan = alias_refresh_plan(
+            &self.accounts,
+            &self.input.name,
+            now,
+            self.offset_secs,
+            desired_aliases,
+            self.provisioning_enabled(),
+        );
+        if log_pool {
+            let alias_total_u16 = u16::try_from(alias_total).unwrap_or(u16::MAX);
+            debug_if_enabled!(
+                "panel_api boot/update provisioning aliases for input {} (offset={}s): desired={}, valid_beyond_offset={}, expiring(offset)={}, expired={}, refresh_planned(offset)={}, missing={}",
+                sanitize_sensitive_info(&self.input.name),
+                self.offset_secs,
+                desired_aliases,
+                plan.valid_beyond_offset,
+                plan.expiring,
+                plan.expired,
+                plan.refresh.len(),
+                desired_aliases.saturating_sub(alias_total_u16)
+            );
+        }
+        if !plan.refresh.is_empty() {
+            let selected = plan
+                .refresh
+                .iter()
+                .filter_map(|idx| self.accounts.get(*idx))
+                .map(|acct| sanitize_sensitive_info(&acct.name).to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            debug_if_enabled!(
+                "panel_api boot/update alias refresh plan for input {}: selected={}",
+                sanitize_sensitive_info(&self.input.name),
+                selected
+            );
+        }
+        for idx in plan.refresh {
+            self.refresh_one_alias(idx).await;
+        }
+        if !self.newly_created_accounts.is_empty() {
+            self.accounts.append(&mut self.newly_created_accounts);
+        }
+    }
+
+    async fn refresh_one_alias(&mut self, idx: usize) {
+        let Some(account) = self.accounts.get(idx).cloned() else { return };
+        let account_name = Arc::clone(&account.name);
+        let Ok(acct_selection) = self.app_state.route_for_account(self.input, Some(account_name.as_ref())) else {
+            warn!(
+                "panel_api alias account {} has no proxy route; it is not refreshed",
+                sanitize_sensitive_info(&account_name)
+            );
+            return;
+        };
+        let old_username = account.username.clone();
+        let old_password = account.password.clone();
+        debug_if_enabled!(
+            "panel_api boot/update refreshing alias account {} for input {} (exp_date={:?}, offset={}s)",
+            sanitize_sensitive_info(&account_name),
+            sanitize_sensitive_info(&self.input.name),
+            account.exp_date,
+            self.offset_secs
+        );
+        let subject = account_name.to_string();
+        let outcome = self
+            .provision_renew_or_new(
+                ProvisionKind::Alias,
+                &subject,
+                &acct_selection.clone(),
+                (&old_username, &old_password),
+            )
+            .await;
+        match outcome {
+            RenewNewOutcome::Renewed => {
+                self.provisioned_aliases = self.provisioned_aliases.saturating_add(1);
+                self.finish_renewed_alias(idx, &account_name, &acct_selection, (&old_username, &old_password)).await;
+            }
+            RenewNewOutcome::Created { username: new_username, password: new_password, base_url } => {
+                self.create_refreshed_alias(new_username, new_password, base_url).await;
+            }
+            RenewNewOutcome::Unchanged => {}
+        }
+    }
+
+    async fn finish_renewed_alias(
+        &mut self,
+        idx: usize,
+        account_name: &Arc<str>,
+        acct_selection: &ProxyRoute,
+        old: (&str, &str),
+    ) {
+        let adult_suffix = sanitize_sensitive_info(account_name).into_owned();
+        self.apply_adult_content(acct_selection, old, &adult_suffix).await;
+        let refreshed_exp = panel_client_info(
+            self.app_state.as_ref(),
+            self.panel_cfg,
+            acct_selection,
+            old.0,
+            old.1,
+            self.time_ctx.as_ref(),
+        )
+        .await
+        .ok()
+        .flatten();
+        let Some(new_exp) = refreshed_exp else {
+            debug_if_enabled!(
+                "panel_api boot/update renew/create succeeded but exp_date refresh failed for {}",
+                sanitize_sensitive_info(account_name)
+            );
+            return;
+        };
+        let target = AccountTarget { name: Arc::clone(account_name), is_root: false };
+        let result = self.persist_expiry(&target, old, old, false, new_exp).await;
+        match result {
+            Ok(()) => {
+                if let Some(account) = self.accounts.get_mut(idx) {
+                    account.exp_date = Some(new_exp);
+                }
+            }
+            Err(err) => debug_if_enabled!(
+                "panel_api boot/update failed to persist exp_date to csv for {}: {}",
+                sanitize_sensitive_info(account_name),
+                err
+            ),
+        }
+    }
+
+    async fn create_refreshed_alias(
+        &mut self,
+        new_username: String,
+        new_password: String,
+        base_url_from_resp: Option<String>,
+    ) {
+        let base_url = resolve_provisioned_account_base_url(
+            self.input.url.as_str(),
+            base_url_from_resp.as_deref(),
+            &new_username,
+            &new_password,
+        );
+        let alias_name = derive_unique_alias_name_set(&self.existing_names, &self.input.name, &new_username);
+        self.existing_names.insert(alias_name.clone().into());
+        let adult_suffix = sanitize_sensitive_info(&alias_name).into_owned();
+        let input_route = self.input_route.clone();
+        self.apply_adult_content(&input_route, (&new_username, &new_password), &adult_suffix).await;
+        let exp_date = panel_client_info(
+            self.app_state.as_ref(),
+            self.panel_cfg,
+            &self.input_route,
+            new_username.as_str(),
+            new_password.as_str(),
+            self.time_ctx.as_ref(),
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Err(err) = self.append_account(&alias_name, &base_url, &new_username, &new_password, exp_date).await {
+            debug_if_enabled!(
+                "panel_api boot/update failed to append new csv account for {}: {}",
+                sanitize_sensitive_info(&alias_name),
+                err
+            );
+            return;
+        }
+        self.newly_created_accounts.push(AccountCredentials {
+            name: alias_name.into(),
+            username: new_username,
+            password: new_password,
+            exp_date,
+        });
+        self.provisioned_aliases = self.provisioned_aliases.saturating_add(1);
+    }
+
+    async fn adult_sweep(&mut self) {
+        if !self.adult_enabled() {
+            return;
+        }
+        for idx in 0..self.accounts.len() {
+            let account = self.accounts[idx].clone();
+            let Ok(acct_selection) = self.app_state.route_for_account(self.input, Some(account.name.as_ref())) else {
+                debug_if_enabled!(
+                    "panel_api client_adult_content skipped for {}: no proxy route",
+                    sanitize_sensitive_info(&account.name)
+                );
+                continue;
+            };
+            let adult_suffix = sanitize_sensitive_info(&account.name).into_owned();
+            self.apply_adult_content(&acct_selection, (&account.username, &account.password), &adult_suffix).await;
+        }
+    }
+}
+
+impl BootSync<'_> {
+    async fn ensure_pool(&mut self) {
+        if let Some(min_pool) = self.min_pool.filter(|min| *min > 0) {
+            let root_valid = root_counts_towards_pool(&self.accounts, &self.input.name);
+            let alias_min = min_pool.saturating_sub(u16::from(root_valid));
+            let (pool_changed, pool_provisioned) = ensure_alias_pool_min(
+                self.app_state,
+                self.input.as_ref(),
+                self.panel_cfg,
+                &mut self.accounts,
+                alias_min,
+                self.csv_path.as_deref(),
+                &mut self.patches,
+                self.time_ctx.as_ref(),
+                self.effective_now,
+                self.optional,
+            )
+            .await;
+            if pool_changed {
+                if self.csv_path.is_some() {
+                    self.any_change = true;
+                } else {
+                    self.pending_sources_yml = true;
+                }
+            }
+            self.provisioned_aliases = self.provisioned_aliases.saturating_add(pool_provisioned);
+        }
+        if alias_pool_has_min(self.panel_cfg) {
+            let valid_total = count_valid_accounts_at(&self.accounts, self.effective_now);
+            debug_if_enabled!(
+                "panel_api boot/update provisioning total for input {} (offset={}s): enabled_users={}, valid_accounts={}, provisioned_root={}, provisioned_aliases={}",
+                sanitize_sensitive_info(&self.input.name),
+                self.offset_secs,
+                self.enabled_users,
+                valid_total,
+                self.provisioned_root,
+                self.provisioned_aliases
+            );
+        }
+    }
+
+    async fn remove_expired_phase(&mut self) {
+        if !alias_pool_remove_expired(self.panel_cfg) {
+            return;
+        }
+        if let Some(csv_path) = self.csv_path.as_ref() {
+            let csv_lock = self.app_state.app_config.file_locks.write_lock(csv_path).await;
+            match csv_patch_batch_remove_expired(self.app_state, &csv_lock, self.input.input_type, csv_path).await {
+                Ok(true) => self.any_change = true,
+                Ok(false) => {}
+                Err(err) => debug_if_enabled!("panel_api boot sync failed to remove expired csv accounts: {}", err),
+            }
+        } else {
+            self.patches.push(SourcesYmlPatch::RemoveExpiredAliases { input_name: Arc::clone(&self.input.name) });
+            self.pending_sources_yml = true;
+        }
+    }
+
+    async fn account_info_phase(&mut self) {
+        if !self.optional.contains(PanelApiOptionalFlags::AccountInfo) {
+            return;
+        }
+        let creds = self.accounts.first().map(|acct| (acct.username.as_str(), acct.password.as_str()));
+        match account_info_route(&self.app_state.proxy_snapshot(), self.input, &self.accounts) {
+            Ok(route) => match panel_account_info(self.app_state.as_ref(), self.panel_cfg, &route, creds).await {
+                Ok(Some(credits)) => {
+                    let normalized = credits.trim().to_string();
+                    if !normalized.is_empty() {
+                        self.patches.push(SourcesYmlPatch::UpdatePanelApiCredits {
+                            input_name: Arc::clone(&self.input.name),
+                            credits: normalized,
+                        });
+                        self.pending_sources_yml = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    debug_if_enabled!(
+                        "panel_api account_info failed for {}: {}",
+                        sanitize_sensitive_info(&self.input.name),
+                        sanitize_sensitive_info(&err.to_string())
+                    );
+                }
+            },
+            Err(_) => debug_if_enabled!(
+                "panel_api account_info skipped for {}: no proxy route",
+                sanitize_sensitive_info(&self.input.name)
+            ),
+        }
+    }
+
+    async fn final_sort_phase(&mut self) {
+        if self.panel_cfg.alias_pool.is_none() {
+            return;
+        }
+        if let Some(csv_path) = self.csv_path.as_ref() {
+            let csv_lock = self.app_state.app_config.file_locks.write_lock(csv_path).await;
+            match csv_patch_batch_sort_by_exp_date(
+                self.app_state,
+                &csv_lock,
+                self.input.input_type,
+                csv_path,
+                AliasExpDateSortOrder::NewestFirst,
+            )
+            .await
+            {
+                Ok(true) => self.any_change = true,
+                Ok(false) => {}
+                Err(err) => debug_if_enabled!(
+                    "panel_api boot/update final sort failed for csv alias pool {}: {}",
+                    sanitize_sensitive_info(&self.input.name),
+                    err
+                ),
+            }
+        } else if self.pending_sources_yml && !self.source_yml_sort_requested {
+            self.patches.push(SourcesYmlPatch::SortAliases {
+                input_name: Arc::clone(&self.input.name),
+                order: AliasExpDateSortOrder::NewestFirst,
+            });
+        }
+    }
+
+    async fn persist_patches_phase(&mut self) {
+        if !self.pending_sources_yml {
+            return;
+        }
+        match execute_account_source_patches(self.app_state, self.sources_path, &self.patches).await {
+            Ok(true) => self.any_change = true,
+            Ok(false) => {}
+            Err(err) => debug_if_enabled!("panel_api boot sync failed to persist source.yml patches: {}", err),
+        }
+    }
+}
+
 pub(super) async fn sync_panel_api_for_input_on_boot(
     app_state: &Arc<AppState>,
     input: &Arc<ConfigInput>,
@@ -75,7 +1134,6 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
     if !panel_cfg.enabled || panel_cfg.url.trim().is_empty() {
         return false;
     }
-
     if let Err(err) = validate_panel_api_config(panel_cfg) {
         debug_if_enabled!(
             "panel_api boot sync skipped for {}: {}",
@@ -85,7 +1143,6 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         return false;
     }
     let optional = resolve_panel_api_optional_flags(panel_cfg, &input.name);
-    // One route for the input serves every panel request of this sync.
     let Ok(input_route) = app_state.route_for_account(input, None) else {
         warn!(
             "panel_api sync skipped for {}: the input has no proxy route in the current configuration",
@@ -93,11 +1150,8 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         );
         return false;
     };
-
-    let input_name = &input.name;
-    let _input_lock = app_state.app_config.file_locks.write_lock_str(format!("panel_api:{input_name}").as_str()).await;
-
-    let mut any_change = false;
+    let _input_lock =
+        app_state.app_config.file_locks.write_lock_str(format!("panel_api:{}", input.name).as_str()).await;
     let csv_path = match resolve_batch_alias_path(input.t_batch_url.as_deref()) {
         Ok(path) => path,
         Err(err) => {
@@ -109,1247 +1163,165 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
             return false;
         }
     };
-    let mut sources_yml_patches: Vec<SourcesYmlPatch> = Vec::new();
-    let mut pending_sources_yml = false;
-    let mut source_yml_sort_aliases_requested = false;
-
     let mut accounts = collect_accounts(input.as_ref());
     if panel_cfg.alias_pool.is_some() {
         sort_account_aliases_keep_root_first(&mut accounts, &input.name);
     }
-    let mut existing_names: HashSet<Arc<str>> = accounts.iter().map(|a| a.name.clone()).collect();
-    let mut newly_created_accounts: Vec<AccountCredentials> = Vec::new();
-    let mut time_ctx: Option<PanelApiTimeContext> = None;
-    let mut effective_now = get_current_timestamp();
-
-    let cache_path = panel_api_time_cache_path(app_state.as_ref());
-    let mut time_cache = load_panel_api_time_cache(app_state.as_ref(), &cache_path).await;
-    let cached_entry = time_cache.inputs.get(input.name.as_ref()).cloned();
-
-    if panel_cfg.alias_pool.is_some()
-        && csv_path.is_none()
-        && input.aliases.as_ref().is_some_and(|aliases| aliases_need_sort_config(aliases))
-    {
-        sources_yml_patches.push(SourcesYmlPatch::SortAliases {
-            input_name: input.name.clone(),
-            order: AliasExpDateSortOrder::NewestFirst,
-        });
-        pending_sources_yml = true;
-        source_yml_sort_aliases_requested = true;
-    }
-
-    if let Some((root_username, root_password)) = extract_account_creds_from_input(input.as_ref()) {
-        let user_info = fetch_root_user_api_info(app_state, input.as_ref()).await;
-        let (root_exp_date, server_tz, skew_secs) = if let Ok(Some(info)) = user_info {
-            let local_now = i64::try_from(get_current_timestamp()).unwrap_or(0);
-            let skew_secs = info.server_now_ts.unwrap_or(local_now) - local_now;
-            (info.exp_date, info.server_tz, Some(skew_secs))
-        } else {
-            (None, None, None)
-        };
-
-        let panel_expire_raw = match panel_client_info_raw(
-            app_state.as_ref(),
-            panel_cfg,
-            &input_route,
-            root_username.as_str(),
-            root_password.as_str(),
-        )
-        .await
-        {
-            Ok(expire) => expire,
-            Err(err) => {
-                debug_if_enabled!(
-                    "panel_api root client_info (raw) failed for {}: {}",
-                    sanitize_sensitive_info(&input.name),
-                    sanitize_sensitive_info(&err.to_string())
-                );
-                None
-            }
-        };
-
-        let mut expire_mode = resolve_panel_expire_mode(root_exp_date, panel_expire_raw.as_deref(), server_tz);
-        let mut server_tz = server_tz;
-        let mut skew_secs = skew_secs.or_else(|| cached_entry.as_ref().and_then(|e| e.skew_secs));
-
-        if root_exp_date.is_none() {
-            if let Some(cached) = cached_entry.as_ref() {
-                expire_mode = cached.expire_mode;
-                if server_tz.is_none() {
-                    server_tz = parse_cached_tz(cached.server_tz.clone());
-                }
-                if skew_secs.is_none() {
-                    skew_secs = cached.skew_secs;
-                }
-            }
-        }
-
-        time_ctx = Some(PanelApiTimeContext { expire_mode, server_tz });
-        effective_now = apply_clock_skew(get_current_timestamp(), skew_secs.unwrap_or_default());
-
-        time_cache.inputs.insert(
-            input.name.to_string(),
-            PanelApiTimeCacheEntry { expire_mode, server_tz: server_tz.map(|tz| tz.name().to_string()), skew_secs },
-        );
-        if let Err(err) = persist_panel_api_time_cache(app_state.as_ref(), &cache_path, &time_cache).await {
-            debug_if_enabled!(
-                "panel_api failed to persist time cache for {}: {}",
-                sanitize_sensitive_info(&input.name),
-                err
-            );
-        }
-
-        let server_tz_name = server_tz.as_ref().map_or("none", |tz| Tz::name(*tz));
-        debug_if_enabled!(
-            "panel_api time context for input {}: expire_mode={:?}, tz={}, skew_secs={}",
-            sanitize_sensitive_info(&input.name),
-            expire_mode,
-            server_tz_name,
-            skew_secs.unwrap_or_default()
-        );
-    } else if let Some(cached) = cached_entry.as_ref() {
-        let server_tz = parse_cached_tz(cached.server_tz.clone());
-        time_ctx = Some(PanelApiTimeContext { expire_mode: cached.expire_mode, server_tz });
-        effective_now = apply_clock_skew(get_current_timestamp(), cached.skew_secs.unwrap_or_default());
-        let server_tz_name = server_tz.as_ref().map_or("none", |tz| Tz::name(*tz));
-        debug_if_enabled!(
-            "panel_api time context fallback for input {}: expire_mode={:?}, tz={}, skew_secs={}",
-            sanitize_sensitive_info(&input.name),
-            cached.expire_mode,
-            server_tz_name,
-            cached.skew_secs.unwrap_or_default()
-        );
-    } else {
-        debug_if_enabled!(
-            "panel_api time context skipped for input {}: missing root credentials",
-            sanitize_sensitive_info(&input.name)
-        );
-    }
-
-    for acct in &mut accounts {
-        let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
-            debug_if_enabled!(
-                "panel_api client_info skipped for {}: no proxy route",
-                sanitize_sensitive_info(&acct.name)
-            );
-            continue;
-        };
-        let new_exp = match panel_client_info(
-            app_state.as_ref(),
-            panel_cfg,
-            &acct_selection,
-            &acct.username,
-            &acct.password,
-            time_ctx.as_ref(),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                debug_if_enabled!(
-                    "panel_api client_info failed for {}: {}",
-                    sanitize_sensitive_info(&acct.name),
-                    sanitize_sensitive_info(&err.to_string())
-                );
-                None
-            }
-        };
-        let Some(new_exp) = new_exp else {
-            continue;
-        };
-        if acct.exp_date == Some(new_exp) {
-            continue;
-        }
-
-        if let Some(csv_path) = csv_path.as_ref() {
-            let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-            if let Err(err) = csv_patch_batch_update_exp_date(
-                app_state,
-                &csv_lock,
-                input.input_type,
-                csv_path,
-                &acct.name,
-                &acct.username,
-                &acct.password,
-                new_exp,
-            )
-            .await
-            {
-                debug_if_enabled!("panel_api boot sync failed to persist exp_date to csv: {}", err);
-                continue;
-            }
-            any_change = true;
-        } else {
-            sources_yml_patches.push(SourcesYmlPatch::UpdatePanelAccountExpiry {
-                input_name: input.name.clone(),
-                account_name: acct.name.clone(),
-                exp_date: new_exp,
-            });
-            pending_sources_yml = true;
-        }
-        acct.exp_date = Some(new_exp);
-    }
-
+    let existing_names: HashSet<Arc<str>> = accounts.iter().map(|a| a.name.clone()).collect();
     let offset_secs = panel_cfg
         .provisioning
         .offset
         .as_deref()
         .and_then(|v| parse_panel_api_provisioning_offset_secs(v).ok())
         .unwrap_or(0);
-
     let min_pool = resolve_alias_pool_min(app_state.as_ref(), &input.name, panel_cfg);
-    let renew_enabled = optional.contains(PanelApiOptionalFlags::ClientRenew);
-    let new_enabled = optional.contains(PanelApiOptionalFlags::ClientNew);
-    let adult_enabled = optional.contains(PanelApiOptionalFlags::AdultContent);
-    let provisioning_enabled = renew_enabled || new_enabled;
-    // Refresh/provision credentials on boot/update.
-    // Root is handled first (may affect desired_aliases and avoids over-provisioning).
-    let mut provisioned_root = 0_u16;
-    let mut provisioned_aliases = 0_u16;
-
-    if let Some(root_idx) = accounts.iter().position(|a| a.name == input.name) {
-        let now = effective_now;
-        let offset_deadline = now.saturating_add(offset_secs);
-        let root_exp_date = accounts[root_idx].exp_date;
-        let root_exp_missing = root_exp_date.is_none();
-        let root_expired = match root_exp_date {
-            Some(ts) => u64::try_from(ts).map_or(true, |exp_ts| exp_ts <= now),
-            None => false,
-        };
-        let root_expiring = match root_exp_date {
-            Some(ts) => u64::try_from(ts).map_or(true, |exp_ts| exp_ts > now && exp_ts <= offset_deadline),
-            None => false,
-        };
-        let should_refresh_root = root_exp_missing || root_expired || root_expiring;
-
-        let root_exp_display = root_exp_date.map_or_else(|| "None".to_string(), |ts| ts.to_string());
-        debug_if_enabled!(
-            "panel_api boot/update root status for input {} (offset={}s): exp_date={}, expired={}, expiring(offset)={}",
-            sanitize_sensitive_info(&input.name),
-            offset_secs,
-            root_exp_display,
-            root_expired,
-            root_expiring
-        );
-
-        if should_refresh_root {
-            if provisioning_enabled {
-                let old_username = accounts[root_idx].username.clone();
-                let old_password = accounts[root_idx].password.clone();
-
-                debug_if_enabled!(
-                    "panel_api boot/update refreshing root account {} for input {} (exp_date={}, offset={}s)",
-                    sanitize_sensitive_info(&old_username),
-                    sanitize_sensitive_info(&input.name),
-                    root_exp_display,
-                    offset_secs
-                );
-
-                let (active_username, active_password, creds_changed) = if renew_enabled {
-                    match panel_client_renew(
-                        app_state.as_ref(),
-                        panel_cfg,
-                        &input_route,
-                        old_username.as_str(),
-                        old_password.as_str(),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            provisioned_root = 1;
-                            (old_username.clone(), old_password.clone(), false)
-                        }
-                        Err(err) => {
-                            debug_if_enabled!(
-                                "panel_api client_renew failed for root {}: {}",
-                                sanitize_sensitive_info(&input.name),
-                                sanitize_sensitive_info(&err.to_string())
-                            );
-                            if new_enabled {
-                                match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
-                                    Ok((new_username, new_password, _base_url_from_resp)) => {
-                                        provisioned_root = 1;
-                                        // Variant B: if the old root is still valid but within offset window,
-                                        // keep it as a new alias entry so we don't lose usable credentials.
-                                        let park_old_root_as_alias =
-                                            root_expiring && !root_expired && root_exp_date.is_some();
-
-                                        if park_old_root_as_alias {
-                                            let base_url = resolve_provisioned_account_base_url(
-                                                input.url.as_str(),
-                                                None,
-                                                &old_username,
-                                                &old_password,
-                                            );
-                                            let alias_name = derive_unique_alias_name_set(
-                                                &existing_names,
-                                                &input.name,
-                                                old_username.as_str(),
-                                            );
-                                            existing_names.insert(alias_name.clone().into());
-
-                                            if let Some(csv_path) = csv_path.as_ref() {
-                                                let batch_type = if input.input_type == InputType::Xtream {
-                                                    InputType::XtreamBatch
-                                                } else if input.input_type == InputType::M3u {
-                                                    InputType::M3uBatch
-                                                } else {
-                                                    input.input_type
-                                                };
-                                                let csv_lock =
-                                                    app_state.app_config.file_locks.write_lock(csv_path).await;
-                                                if let Err(err) = csv_patch_batch_append(
-                                                    app_state,
-                                                    &csv_lock,
-                                                    csv_path,
-                                                    batch_type,
-                                                    &alias_name,
-                                                    &base_url,
-                                                    &old_username,
-                                                    &old_password,
-                                                    root_exp_date,
-                                                )
-                                                .await
-                                                {
-                                                    debug_if_enabled!(
-                                                    "panel_api boot/update failed to park old root as csv alias {}: {}",
-                                                    sanitize_sensitive_info(&alias_name),
-                                                    err
-                                                );
-                                                } else {
-                                                    any_change = true;
-                                                }
-                                            } else {
-                                                sources_yml_patches.push(SourcesYmlPatch::AddAlias {
-                                                    input_name: input.name.clone(),
-                                                    alias_name: alias_name.clone().into(),
-                                                    base_url,
-                                                    username: old_username.clone(),
-                                                    password: old_password.clone(),
-                                                    exp_date: root_exp_date,
-                                                });
-                                                pending_sources_yml = true;
-                                            }
-
-                                            accounts.push(AccountCredentials {
-                                                name: alias_name.into(),
-                                                username: old_username.clone(),
-                                                password: old_password.clone(),
-                                                exp_date: root_exp_date,
-                                            });
-
-                                            debug_if_enabled!(
-                                            "panel_api boot/update parked old root credentials for input {} as new alias (exp_date={:?})",
-                                            sanitize_sensitive_info(&input.name),
-                                            root_exp_date
-                                        );
-                                        }
-
-                                        if let Some(csv_path) = csv_path.as_ref() {
-                                            let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                                            if let Err(err) = csv_patch_batch_update_credentials(
-                                                app_state,
-                                                &csv_lock,
-                                                input.input_type,
-                                                csv_path,
-                                                &input.name,
-                                                &old_username,
-                                                &old_password,
-                                                &new_username,
-                                                &new_password,
-                                                None,
-                                            )
-                                            .await
-                                            {
-                                                debug_if_enabled!(
-                                                "panel_api boot/update failed to persist new root credentials to csv for {}: {}",
-                                                sanitize_sensitive_info(&input.name),
-                                                err
-                                            );
-                                            } else {
-                                                any_change = true;
-                                            }
-                                        } else {
-                                            sources_yml_patches.push(SourcesYmlPatch::UpdateRootCredentials {
-                                                input_name: input.name.clone(),
-                                                username: new_username.clone(),
-                                                password: new_password.clone(),
-                                                exp_date: None,
-                                            });
-                                            pending_sources_yml = true;
-                                        }
-
-                                        accounts[root_idx].username.clone_from(&new_username);
-                                        accounts[root_idx].password.clone_from(&new_password);
-                                        (new_username, new_password, true)
-                                    }
-                                    Err(err) => {
-                                        debug_if_enabled!(
-                                            "panel_api client_new failed for root {}: {}",
-                                            sanitize_sensitive_info(&input.name),
-                                            sanitize_sensitive_info(&err.to_string())
-                                        );
-                                        (old_username.clone(), old_password.clone(), false)
-                                    }
-                                }
-                            } else {
-                                (old_username.clone(), old_password.clone(), false)
-                            }
-                        }
-                    }
-                } else if new_enabled {
-                    match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
-                        Ok((new_username, new_password, _base_url_from_resp)) => {
-                            provisioned_root = 1;
-                            let park_old_root_as_alias = root_expiring && !root_expired && root_exp_date.is_some();
-
-                            if park_old_root_as_alias {
-                                let base_url = resolve_provisioned_account_base_url(
-                                    input.url.as_str(),
-                                    None,
-                                    &old_username,
-                                    &old_password,
-                                );
-                                let alias_name =
-                                    derive_unique_alias_name_set(&existing_names, &input.name, old_username.as_str());
-                                existing_names.insert(alias_name.clone().into());
-
-                                if let Some(csv_path) = csv_path.as_ref() {
-                                    let batch_type = if input.input_type == InputType::Xtream {
-                                        InputType::XtreamBatch
-                                    } else if input.input_type == InputType::M3u {
-                                        InputType::M3uBatch
-                                    } else {
-                                        input.input_type
-                                    };
-                                    let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                                    if let Err(err) = csv_patch_batch_append(
-                                        app_state,
-                                        &csv_lock,
-                                        csv_path,
-                                        batch_type,
-                                        &alias_name,
-                                        &base_url,
-                                        &old_username,
-                                        &old_password,
-                                        root_exp_date,
-                                    )
-                                    .await
-                                    {
-                                        debug_if_enabled!(
-                                            "panel_api boot/update failed to park old root as csv alias {}: {}",
-                                            sanitize_sensitive_info(&alias_name),
-                                            err
-                                        );
-                                    } else {
-                                        any_change = true;
-                                    }
-                                } else {
-                                    sources_yml_patches.push(SourcesYmlPatch::AddAlias {
-                                        input_name: input.name.clone(),
-                                        alias_name: alias_name.clone().into(),
-                                        base_url,
-                                        username: old_username.clone(),
-                                        password: old_password.clone(),
-                                        exp_date: root_exp_date,
-                                    });
-                                    pending_sources_yml = true;
-                                }
-
-                                accounts.push(AccountCredentials {
-                                    name: alias_name.into(),
-                                    username: old_username.clone(),
-                                    password: old_password.clone(),
-                                    exp_date: root_exp_date,
-                                });
-
-                                debug_if_enabled!(
-                                "panel_api boot/update parked old root credentials for input {} as new alias (exp_date={:?})",
-                                sanitize_sensitive_info(&input.name),
-                                root_exp_date
-                            );
-                            }
-
-                            if let Some(csv_path) = csv_path.as_ref() {
-                                let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                                if let Err(err) = csv_patch_batch_update_credentials(
-                                    app_state,
-                                    &csv_lock,
-                                    input.input_type,
-                                    csv_path,
-                                    &input.name,
-                                    &old_username,
-                                    &old_password,
-                                    &new_username,
-                                    &new_password,
-                                    None,
-                                )
-                                .await
-                                {
-                                    debug_if_enabled!(
-                                    "panel_api boot/update failed to persist new root credentials to csv for {}: {}",
-                                    sanitize_sensitive_info(&input.name),
-                                    err
-                                );
-                                } else {
-                                    any_change = true;
-                                }
-                            } else {
-                                sources_yml_patches.push(SourcesYmlPatch::UpdateRootCredentials {
-                                    input_name: input.name.clone(),
-                                    username: new_username.clone(),
-                                    password: new_password.clone(),
-                                    exp_date: None,
-                                });
-                                pending_sources_yml = true;
-                            }
-
-                            accounts[root_idx].username.clone_from(&new_username);
-                            accounts[root_idx].password.clone_from(&new_password);
-                            (new_username, new_password, true)
-                        }
-                        Err(err) => {
-                            debug_if_enabled!(
-                                "panel_api client_new failed for root {}: {}",
-                                sanitize_sensitive_info(&input.name),
-                                sanitize_sensitive_info(&err.to_string())
-                            );
-                            (old_username.clone(), old_password.clone(), false)
-                        }
-                    }
-                } else {
-                    (old_username.clone(), old_password.clone(), false)
-                };
-
-                if adult_enabled {
-                    if let Err(err) = panel_client_adult_content(
-                        app_state.as_ref(),
-                        panel_cfg,
-                        &input_route,
-                        Some((active_username.as_str(), active_password.as_str())),
-                    )
-                    .await
-                    {
-                        debug_if_enabled!(
-                            "panel_api client_adult_content failed for root {}: {}",
-                            sanitize_sensitive_info(&input.name),
-                            sanitize_sensitive_info(&err.to_string())
-                        );
-                    }
-                }
-
-                let refreshed_exp = panel_client_info(
-                    app_state.as_ref(),
-                    panel_cfg,
-                    &input_route,
-                    active_username.as_str(),
-                    active_password.as_str(),
-                    time_ctx.as_ref(),
-                )
-                .await
-                .ok()
-                .flatten();
-
-                let ready = wait_for_panel_api_account_ready(
-                    app_state,
-                    input.as_ref(),
-                    panel_cfg,
-                    &input.name,
-                    active_username.as_str(),
-                    active_password.as_str(),
-                    None,
-                )
-                .await;
-                if !ready {
-                    debug_if_enabled!(
-                        "panel_api boot/update probe timeout for root {}; skipping exp_date refresh",
-                        sanitize_sensitive_info(&input.name)
-                    );
-                } else if let Some(new_exp) = refreshed_exp {
-                    if let Some(csv_path) = csv_path.as_ref() {
-                        let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                        let result = if creds_changed {
-                            csv_patch_batch_update_credentials(
-                                app_state,
-                                &csv_lock,
-                                input.input_type,
-                                csv_path,
-                                &input.name,
-                                old_username.as_str(),
-                                old_password.as_str(),
-                                active_username.as_str(),
-                                active_password.as_str(),
-                                Some(new_exp),
-                            )
-                            .await
-                        } else {
-                            csv_patch_batch_update_exp_date(
-                                app_state,
-                                &csv_lock,
-                                input.input_type,
-                                csv_path,
-                                &input.name,
-                                old_username.as_str(),
-                                old_password.as_str(),
-                                new_exp,
-                            )
-                            .await
-                        };
-                        if let Err(err) = result {
-                            debug_if_enabled!(
-                                "panel_api boot/update failed to persist root exp_date to csv for {}: {}",
-                                sanitize_sensitive_info(&input.name),
-                                err
-                            );
-                        } else {
-                            accounts[root_idx].exp_date = Some(new_exp);
-                            any_change = true;
-                        }
-                    } else {
-                        if creds_changed {
-                            sources_yml_patches.push(SourcesYmlPatch::UpdateRootCredentials {
-                                input_name: input.name.clone(),
-                                username: active_username.clone(),
-                                password: active_password.clone(),
-                                exp_date: Some(new_exp),
-                            });
-                        } else {
-                            sources_yml_patches.push(SourcesYmlPatch::UpdatePanelAccountExpiry {
-                                input_name: input.name.clone(),
-                                account_name: input.name.clone(),
-                                exp_date: new_exp,
-                            });
-                        }
-                        pending_sources_yml = true;
-                        accounts[root_idx].exp_date = Some(new_exp);
-                    }
-                }
-            } else {
-                debug_if_enabled!(
-                    "panel_api boot/update skipped root refresh for input {}: client_new/client_renew disabled",
-                    sanitize_sensitive_info(&input.name)
-                );
-            }
-        }
-    } else {
-        debug_if_enabled!(
-            "panel_api boot/update skipped root provisioning for input {}: missing credentials",
-            sanitize_sensitive_info(&input.name)
-        );
-    }
-
-    // Refresh aliases after the root operation to avoid over-provisioning.
-    let now = effective_now;
-    let offset_deadline = now.saturating_add(offset_secs);
-    let root_valid = root_counts_towards_pool_at(&accounts, &input.name, now);
-    let desired_aliases = min_pool.filter(|m| *m > 0).map_or_else(
-        || u16::try_from(accounts.iter().filter(|a| a.name != input.name).count()).unwrap_or(u16::MAX),
-        |min_pool| min_pool.saturating_sub(u16::from(root_valid)),
-    );
-
-    let expiring_aliases = accounts
-        .iter()
-        .filter(|a| a.name != input.name && is_expiring_with_offset_at(a.exp_date, offset_secs, now))
-        .count();
-    let expired_aliases =
-        accounts.iter().filter(|a| a.name != input.name && is_input_expired_at(a.exp_date, now)).count();
-
-    let valid_aliases_beyond_offset = accounts
-        .iter()
-        .filter(|a| {
-            if a.name == input.name {
-                return false;
-            }
-            if is_input_expired_at(a.exp_date, now) {
-                return false;
-            }
-            match a.exp_date {
-                Some(ts) => u64::try_from(ts).is_ok_and(|exp_ts| exp_ts > offset_deadline),
-                None => false,
-            }
-        })
-        .count();
-
-    let desired_aliases_u16 = desired_aliases;
-    let alias_total = accounts.iter().filter(|a| a.name != input.name).count();
-    let alias_total_u16 = u16::try_from(alias_total).unwrap_or(u16::MAX);
-    let missing_aliases_u16 = desired_aliases_u16.saturating_sub(alias_total_u16);
-
-    let (refresh_plan, planned_refresh_aliases) = if provisioning_enabled {
-        let mut refresh_candidates: Vec<usize> = accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                if a.name == input.name {
-                    return false;
-                }
-                if is_input_expired_at(a.exp_date, now) {
-                    return false;
-                }
-                match a.exp_date {
-                    None => true,
-                    Some(ts) => u64::try_from(ts).map_or(true, |exp_ts| exp_ts <= offset_deadline),
-                }
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-
-        refresh_candidates.sort_by_key(|idx| {
-            let acct = &accounts[*idx];
-            match acct.exp_date {
-                None => (0_u8, i64::MIN),
-                Some(ts) => (1_u8, ts),
-            }
-        });
-
-        let valid_aliases_beyond_offset_u16 = u16::try_from(valid_aliases_beyond_offset).unwrap_or(u16::MAX);
-        let needed_refresh_aliases_u16 = desired_aliases_u16.saturating_sub(valid_aliases_beyond_offset_u16);
-        let planned_refresh_aliases = refresh_candidates.len().min(usize::from(needed_refresh_aliases_u16));
-        let refresh_plan: Vec<usize> = refresh_candidates.into_iter().take(planned_refresh_aliases).collect();
-        (refresh_plan, planned_refresh_aliases)
-    } else {
-        (Vec::new(), 0)
+    let mut sync = BootSync {
+        app_state,
+        input,
+        panel_cfg,
+        input_route,
+        sources_path,
+        csv_path,
+        optional,
+        time_ctx: None,
+        effective_now: get_current_timestamp(),
+        offset_secs,
+        min_pool,
+        enabled_users: 0,
+        accounts,
+        existing_names,
+        newly_created_accounts: Vec::new(),
+        patches: Vec::new(),
+        pending_sources_yml: false,
+        source_yml_sort_requested: false,
+        any_change: false,
+        provisioned_root: 0,
+        provisioned_aliases: 0,
     };
+    sync.load_time_context().await;
+    sync.refresh_all_expiries().await;
+    sync.refresh_root().await;
+    sync.refresh_aliases().await;
+    sync.adult_sweep().await;
+    sync.ensure_pool().await;
+    sync.remove_expired_phase().await;
+    sync.account_info_phase().await;
+    sync.final_sort_phase().await;
+    sync.persist_patches_phase().await;
+    sync.any_change
+}
 
-    let log_pool = alias_pool_has_min(panel_cfg);
-    let enabled_users = if log_pool { count_enabled_proxy_users(app_state.as_ref(), &input.name) } else { 0 };
-    if log_pool {
-        debug_if_enabled!(
-            "panel_api boot/update provisioning aliases for input {} (offset={}s): desired={}, valid_beyond_offset={}, expiring(offset)={}, expired={}, refresh_planned(offset)={}, missing={}",
-            sanitize_sensitive_info(&input.name),
-            offset_secs,
-            desired_aliases_u16,
-            valid_aliases_beyond_offset,
-            expiring_aliases,
-            expired_aliases,
-            planned_refresh_aliases,
-            missing_aliases_u16
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acct(name: &str, exp_date: Option<i64>) -> AccountCredentials {
+        AccountCredentials {
+            name: Arc::from(name),
+            username: format!("{name}-user"),
+            password: "pass".to_string(),
+            exp_date,
+        }
     }
 
-    if !refresh_plan.is_empty() {
-        debug_if_enabled!(
-            "panel_api boot/update alias refresh plan for input {}: selected={}",
-            sanitize_sensitive_info(&input.name),
-            refresh_plan
-                .iter()
-                .filter_map(|idx| accounts.get(*idx))
-                .map(|acct| sanitize_sensitive_info(&acct.name).to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+    #[test]
+    fn root_refresh_decision_covers_expiry_states() {
+        let now = 2000;
+        let offset = 1000;
+        let missing = root_refresh_decision(None, now, offset);
+        assert!(missing.should_refresh());
+        assert!(!missing.expired && !missing.expiring && !missing.park_old_root());
+
+        let expired = root_refresh_decision(Some(1000), now, offset);
+        assert!(expired.expired && expired.should_refresh() && !expired.park_old_root());
+
+        let at_now = root_refresh_decision(Some(2000), now, offset);
+        assert!(at_now.expired && !at_now.expiring);
+
+        let expiring = root_refresh_decision(Some(2500), now, offset);
+        assert!(expiring.expiring && expiring.should_refresh() && expiring.park_old_root());
+
+        let at_deadline = root_refresh_decision(Some(3000), now, offset);
+        assert!(at_deadline.expiring && at_deadline.park_old_root());
+
+        let valid = root_refresh_decision(Some(3001), now, offset);
+        assert!(!valid.should_refresh() && !valid.expired && !valid.expiring && !valid.park_old_root());
+
+        let negative = root_refresh_decision(Some(-5), now, offset);
+        assert!(negative.expired && negative.expiring && negative.should_refresh() && !negative.park_old_root());
     }
 
-    for idx in refresh_plan {
-        let Some(acct) = accounts.get_mut(idx) else {
-            continue;
+    #[test]
+    fn desired_alias_count_follows_pool_rules() {
+        assert_eq!(desired_alias_count(None, true, 3), 3);
+        assert_eq!(desired_alias_count(None, false, 3), 3);
+        assert_eq!(desired_alias_count(Some(0), true, 3), 3);
+        assert_eq!(desired_alias_count(Some(2), true, 9), 1);
+        assert_eq!(desired_alias_count(Some(2), false, 9), 2);
+        assert_eq!(desired_alias_count(Some(1), true, 9), 0);
+    }
+
+    #[test]
+    fn alias_refresh_plan_filters_sorts_and_caps() {
+        let input_name: Arc<str> = Arc::from("in");
+        let accounts = vec![
+            acct("in", Some(4_102_444_800)),
+            acct("a", None),
+            acct("b", Some(1000)),
+            acct("c", Some(2500)),
+            acct("d", Some(4_102_444_800)),
+        ];
+        let plan = alias_refresh_plan(&accounts, &input_name, 2000, 1000, 2, true);
+        assert_eq!(plan.expiring, 1);
+        assert_eq!(plan.expired, 1);
+        assert_eq!(plan.valid_beyond_offset, 1);
+        assert_eq!(plan.refresh, [1]);
+
+        let wide = alias_refresh_plan(&accounts, &input_name, 2000, 1000, 5, true);
+        assert_eq!(wide.refresh, [1, 3]);
+
+        let none_needed = alias_refresh_plan(&accounts, &input_name, 2000, 1000, 1, true);
+        assert_eq!(none_needed.refresh, [] as [usize; 0]);
+
+        let disabled = alias_refresh_plan(&accounts, &input_name, 2000, 1000, 5, false);
+        assert_eq!(disabled.refresh, [] as [usize; 0]);
+        assert_eq!(disabled.valid_beyond_offset, 1);
+    }
+
+    #[test]
+    fn merged_time_context_applies_cache_only_without_root_expiry() {
+        let cached = PanelApiTimeCacheEntry {
+            expire_mode: PanelApiExpireMode::ServerTzString,
+            server_tz: Some("Europe/Berlin".to_string()),
+            skew_secs: Some(9),
         };
-        let account_name = acct.name.clone();
-        let Ok(acct_selection) = app_state.route_for_account(input, Some(account_name.as_ref())) else {
-            warn!(
-                "panel_api alias account {} has no proxy route; it is not refreshed",
-                sanitize_sensitive_info(&account_name)
-            );
-            continue;
-        };
-        let old_username = acct.username.clone();
-        let old_password = acct.password.clone();
+        let (mode, tz, skew) = merged_time_context(Some(1000), Some("1000"), None, Some(5), Some(&cached));
+        assert_eq!(mode, PanelApiExpireMode::UtcString);
+        assert_eq!(tz, None);
+        assert_eq!(skew, Some(5));
 
-        debug_if_enabled!(
-            "panel_api boot/update refreshing alias account {} for input {} (exp_date={:?}, offset={}s)",
-            sanitize_sensitive_info(&account_name),
-            sanitize_sensitive_info(&input.name),
-            acct.exp_date,
-            offset_secs
-        );
+        let (mode, tz, skew) = merged_time_context(None, None, None, None, Some(&cached));
+        assert_eq!(mode, PanelApiExpireMode::ServerTzString);
+        assert_eq!(tz, Some("Europe/Berlin".parse::<Tz>().expect("tz")));
+        assert_eq!(skew, Some(9));
 
-        let (active_username, active_password, creds_changed) = if renew_enabled {
-            match panel_client_renew(
-                app_state.as_ref(),
-                panel_cfg,
-                &acct_selection,
-                old_username.as_str(),
-                old_password.as_str(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    provisioned_aliases = provisioned_aliases.saturating_add(1);
-                    (old_username.clone(), old_password.clone(), false)
-                }
-                Err(err) => {
-                    debug_if_enabled!(
-                        "panel_api client_renew failed for alias {}: {}",
-                        sanitize_sensitive_info(&account_name),
-                        sanitize_sensitive_info(&err.to_string())
-                    );
-                    if new_enabled {
-                        match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
-                            Ok((new_username, new_password, base_url_from_resp)) => {
-                                let base_url = resolve_provisioned_account_base_url(
-                                    input.url.as_str(),
-                                    base_url_from_resp.as_deref(),
-                                    &new_username,
-                                    &new_password,
-                                );
+        let (mode, tz, skew) = merged_time_context(None, None, None, Some(7), Some(&cached));
+        assert_eq!(mode, PanelApiExpireMode::ServerTzString);
+        assert_eq!(tz, Some("Europe/Berlin".parse::<Tz>().expect("tz")));
+        assert_eq!(skew, Some(7));
 
-                                let alias_name =
-                                    derive_unique_alias_name_set(&existing_names, &input.name, &new_username);
-                                existing_names.insert(alias_name.clone().into());
-
-                                if adult_enabled {
-                                    if let Err(err) = panel_client_adult_content(
-                                        app_state.as_ref(),
-                                        panel_cfg,
-                                        &input_route,
-                                        Some((new_username.as_str(), new_password.as_str())),
-                                    )
-                                    .await
-                                    {
-                                        debug_if_enabled!(
-                                            "panel_api client_adult_content failed for {}: {}",
-                                            sanitize_sensitive_info(&alias_name),
-                                            sanitize_sensitive_info(&err.to_string())
-                                        );
-                                    }
-                                }
-
-                                let exp_date = panel_client_info(
-                                    app_state.as_ref(),
-                                    panel_cfg,
-                                    &input_route,
-                                    new_username.as_str(),
-                                    new_password.as_str(),
-                                    time_ctx.as_ref(),
-                                )
-                                .await
-                                .ok()
-                                .flatten();
-
-                                if let Some(csv_path) = csv_path.as_ref() {
-                                    let batch_type = if input.input_type == InputType::Xtream {
-                                        InputType::XtreamBatch
-                                    } else if input.input_type == InputType::M3u {
-                                        InputType::M3uBatch
-                                    } else {
-                                        input.input_type
-                                    };
-                                    let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                                    if let Err(err) = csv_patch_batch_append(
-                                        app_state,
-                                        &csv_lock,
-                                        csv_path,
-                                        batch_type,
-                                        &alias_name,
-                                        &base_url,
-                                        &new_username,
-                                        &new_password,
-                                        exp_date,
-                                    )
-                                    .await
-                                    {
-                                        debug_if_enabled!(
-                                            "panel_api boot/update failed to append new csv account for {}: {}",
-                                            sanitize_sensitive_info(&alias_name),
-                                            err
-                                        );
-                                        continue;
-                                    }
-                                    any_change = true;
-                                } else {
-                                    sources_yml_patches.push(SourcesYmlPatch::AddAlias {
-                                        input_name: input.name.clone(),
-                                        alias_name: alias_name.clone().into(),
-                                        base_url,
-                                        username: new_username.clone(),
-                                        password: new_password.clone(),
-                                        exp_date,
-                                    });
-                                    pending_sources_yml = true;
-                                }
-
-                                newly_created_accounts.push(AccountCredentials {
-                                    name: alias_name.into(),
-                                    username: new_username,
-                                    password: new_password,
-                                    exp_date,
-                                });
-                                provisioned_aliases = provisioned_aliases.saturating_add(1);
-                                continue;
-                            }
-                            Err(err) => {
-                                debug_if_enabled!(
-                                    "panel_api client_new failed for input {}: {}",
-                                    sanitize_sensitive_info(&input.name),
-                                    sanitize_sensitive_info(&err.to_string())
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-        } else if new_enabled {
-            match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
-                Ok((new_username, new_password, base_url_from_resp)) => {
-                    let base_url = resolve_provisioned_account_base_url(
-                        input.url.as_str(),
-                        base_url_from_resp.as_deref(),
-                        &new_username,
-                        &new_password,
-                    );
-
-                    let alias_name = derive_unique_alias_name_set(&existing_names, &input.name, &new_username);
-                    existing_names.insert(alias_name.clone().into());
-
-                    if adult_enabled {
-                        if let Err(err) = panel_client_adult_content(
-                            app_state.as_ref(),
-                            panel_cfg,
-                            &input_route,
-                            Some((new_username.as_str(), new_password.as_str())),
-                        )
-                        .await
-                        {
-                            debug_if_enabled!(
-                                "panel_api client_adult_content failed for {}: {}",
-                                sanitize_sensitive_info(&alias_name),
-                                sanitize_sensitive_info(&err.to_string())
-                            );
-                        }
-                    }
-
-                    let exp_date = panel_client_info(
-                        app_state.as_ref(),
-                        panel_cfg,
-                        &input_route,
-                        new_username.as_str(),
-                        new_password.as_str(),
-                        time_ctx.as_ref(),
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-
-                    if let Some(csv_path) = csv_path.as_ref() {
-                        let batch_type = if input.input_type == InputType::Xtream {
-                            InputType::XtreamBatch
-                        } else if input.input_type == InputType::M3u {
-                            InputType::M3uBatch
-                        } else {
-                            input.input_type
-                        };
-                        let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                        if let Err(err) = csv_patch_batch_append(
-                            app_state,
-                            &csv_lock,
-                            csv_path,
-                            batch_type,
-                            &alias_name,
-                            &base_url,
-                            &new_username,
-                            &new_password,
-                            exp_date,
-                        )
-                        .await
-                        {
-                            debug_if_enabled!(
-                                "panel_api boot/update failed to append new csv account for {}: {}",
-                                sanitize_sensitive_info(&alias_name),
-                                err
-                            );
-                            continue;
-                        }
-                        any_change = true;
-                    } else {
-                        sources_yml_patches.push(SourcesYmlPatch::AddAlias {
-                            input_name: input.name.clone(),
-                            alias_name: alias_name.clone().into(),
-                            base_url,
-                            username: new_username.clone(),
-                            password: new_password.clone(),
-                            exp_date,
-                        });
-                        pending_sources_yml = true;
-                    }
-
-                    newly_created_accounts.push(AccountCredentials {
-                        name: alias_name.into(),
-                        username: new_username,
-                        password: new_password,
-                        exp_date,
-                    });
-                    provisioned_aliases = provisioned_aliases.saturating_add(1);
-                    continue;
-                }
-                Err(err) => {
-                    debug_if_enabled!(
-                        "panel_api client_new failed for input {}: {}",
-                        sanitize_sensitive_info(&input.name),
-                        sanitize_sensitive_info(&err.to_string())
-                    );
-                    continue;
-                }
-            }
-        } else {
-            continue;
-        };
-
-        if adult_enabled {
-            if let Err(err) = panel_client_adult_content(
-                app_state.as_ref(),
-                panel_cfg,
-                &acct_selection,
-                Some((active_username.as_str(), active_password.as_str())),
-            )
-            .await
-            {
-                debug_if_enabled!(
-                    "panel_api client_adult_content failed for {}: {}",
-                    sanitize_sensitive_info(&account_name),
-                    sanitize_sensitive_info(&err.to_string())
-                );
-            }
-        }
-
-        let refreshed_exp = panel_client_info(
-            app_state.as_ref(),
-            panel_cfg,
-            &acct_selection,
-            active_username.as_str(),
-            active_password.as_str(),
-            time_ctx.as_ref(),
-        )
-        .await
-        .ok()
-        .flatten();
-
-        if let Some(new_exp) = refreshed_exp {
-            if let Some(csv_path) = csv_path.as_ref() {
-                let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-                let result = if creds_changed {
-                    csv_patch_batch_update_credentials(
-                        app_state,
-                        &csv_lock,
-                        input.input_type,
-                        csv_path,
-                        &account_name,
-                        &old_username,
-                        &old_password,
-                        active_username.as_str(),
-                        active_password.as_str(),
-                        Some(new_exp),
-                    )
-                    .await
-                } else {
-                    csv_patch_batch_update_exp_date(
-                        app_state,
-                        &csv_lock,
-                        input.input_type,
-                        csv_path,
-                        &account_name,
-                        &old_username,
-                        &old_password,
-                        new_exp,
-                    )
-                    .await
-                };
-                if let Err(err) = result {
-                    debug_if_enabled!(
-                        "panel_api boot/update failed to persist exp_date to csv for {}: {}",
-                        sanitize_sensitive_info(&account_name),
-                        err
-                    );
-                } else {
-                    acct.exp_date = Some(new_exp);
-                    any_change = true;
-                }
-            } else {
-                if creds_changed {
-                    sources_yml_patches.push(SourcesYmlPatch::UpdateAliasCredentials {
-                        input_name: input.name.clone(),
-                        alias_name: account_name.clone(),
-                        username: active_username.clone(),
-                        password: active_password.clone(),
-                        exp_date: Some(new_exp),
-                    });
-                } else {
-                    sources_yml_patches.push(SourcesYmlPatch::UpdatePanelAccountExpiry {
-                        input_name: input.name.clone(),
-                        account_name: account_name.clone(),
-                        exp_date: new_exp,
-                    });
-                }
-                pending_sources_yml = true;
-                acct.exp_date = Some(new_exp);
-            }
-        } else {
-            debug_if_enabled!(
-                "panel_api boot/update renew/create succeeded but exp_date refresh failed for {}",
-                sanitize_sensitive_info(&account_name)
-            );
-        }
+        let (mode, tz, skew) = merged_time_context(None, None, None, None, None);
+        assert_eq!(mode, PanelApiExpireMode::UtcString);
+        assert_eq!(tz, None);
+        assert_eq!(skew, None);
     }
 
-    if !newly_created_accounts.is_empty() {
-        accounts.extend(newly_created_accounts);
+    #[test]
+    fn batch_type_for_maps_single_inputs_only() {
+        assert_eq!(batch_type_for(InputType::Xtream), InputType::XtreamBatch);
+        assert_eq!(batch_type_for(InputType::M3u), InputType::M3uBatch);
+        assert_eq!(batch_type_for(InputType::XtreamBatch), InputType::XtreamBatch);
+        assert_eq!(batch_type_for(InputType::M3uBatch), InputType::M3uBatch);
+        assert_eq!(batch_type_for(InputType::Stalker), InputType::Stalker);
     }
-
-    if adult_enabled {
-        for acct in &accounts {
-            let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
-                debug_if_enabled!(
-                    "panel_api client_adult_content skipped for {}: no proxy route",
-                    sanitize_sensitive_info(&acct.name)
-                );
-                continue;
-            };
-            if let Err(err) = panel_client_adult_content(
-                app_state.as_ref(),
-                panel_cfg,
-                &acct_selection,
-                Some((acct.username.as_str(), acct.password.as_str())),
-            )
-            .await
-            {
-                debug_if_enabled!(
-                    "panel_api client_adult_content failed for {}: {}",
-                    sanitize_sensitive_info(&acct.name),
-                    sanitize_sensitive_info(&err.to_string())
-                );
-            }
-        }
-    }
-
-    let min_pool = min_pool.filter(|m| *m > 0);
-    if let Some(min_pool) = min_pool {
-        let root_valid = root_counts_towards_pool(&accounts, &input.name);
-        let alias_min = min_pool.saturating_sub(u16::from(root_valid));
-        let (pool_changed, pool_provisioned) = ensure_alias_pool_min(
-            app_state,
-            input.as_ref(),
-            panel_cfg,
-            &mut accounts,
-            alias_min,
-            csv_path.as_deref(),
-            &mut sources_yml_patches,
-            time_ctx.as_ref(),
-            effective_now,
-            optional,
-        )
-        .await;
-        if pool_changed {
-            if csv_path.is_some() {
-                any_change = true;
-            } else {
-                pending_sources_yml = true;
-            }
-        }
-        provisioned_aliases = provisioned_aliases.saturating_add(pool_provisioned);
-    }
-
-    if log_pool {
-        let valid_total = count_valid_accounts_at(&accounts, now);
-        debug_if_enabled!(
-            "panel_api boot/update provisioning total for input {} (offset={}s): enabled_users={}, valid_accounts={}, provisioned_root={}, provisioned_aliases={}",
-            sanitize_sensitive_info(&input.name),
-            offset_secs,
-            enabled_users,
-            valid_total,
-            provisioned_root,
-            provisioned_aliases
-        );
-    }
-
-    if alias_pool_remove_expired(panel_cfg) {
-        if let Some(csv_path) = csv_path.as_ref() {
-            let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-            match csv_patch_batch_remove_expired(app_state, &csv_lock, input.input_type, csv_path).await {
-                Ok(true) => any_change = true,
-                Ok(false) => {}
-                Err(err) => debug_if_enabled!("panel_api boot sync failed to remove expired csv accounts: {}", err),
-            }
-        } else {
-            sources_yml_patches.push(SourcesYmlPatch::RemoveExpiredAliases { input_name: input.name.clone() });
-            pending_sources_yml = true;
-        }
-    }
-
-    if optional.contains(PanelApiOptionalFlags::AccountInfo) {
-        let creds = accounts.first().map(|acct| (acct.username.as_str(), acct.password.as_str()));
-        // A missing route skips this request only; the patches queued so far are still written.
-        match account_info_route(&app_state.proxy_snapshot(), input, &accounts) {
-            Ok(route) => match panel_account_info(app_state.as_ref(), panel_cfg, &route, creds).await {
-                Ok(Some(credits)) => {
-                    let normalized = credits.trim().to_string();
-                    if !normalized.is_empty()
-                    /* && panel_cfg.credits.as_deref().map(str::trim) != Some(normalized.as_str()) */
-                    {
-                        sources_yml_patches.push(SourcesYmlPatch::UpdatePanelApiCredits {
-                            input_name: input.name.clone(),
-                            credits: normalized,
-                        });
-                        pending_sources_yml = true;
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    debug_if_enabled!(
-                        "panel_api account_info failed for {}: {}",
-                        sanitize_sensitive_info(&input.name),
-                        sanitize_sensitive_info(&err.to_string())
-                    );
-                }
-            },
-            Err(_) => debug_if_enabled!(
-                "panel_api account_info skipped for {}: no proxy route",
-                sanitize_sensitive_info(&input.name)
-            ),
-        }
-    }
-
-    if panel_cfg.alias_pool.is_some() {
-        if let Some(csv_path) = csv_path.as_ref() {
-            let csv_lock = app_state.app_config.file_locks.write_lock(csv_path).await;
-            match csv_patch_batch_sort_by_exp_date(
-                app_state,
-                &csv_lock,
-                input.input_type,
-                csv_path,
-                AliasExpDateSortOrder::NewestFirst,
-            )
-            .await
-            {
-                Ok(true) => any_change = true,
-                Ok(false) => {}
-                Err(err) => debug_if_enabled!(
-                    "panel_api boot/update final sort failed for csv alias pool {}: {}",
-                    sanitize_sensitive_info(&input.name),
-                    err
-                ),
-            }
-        } else if pending_sources_yml && !source_yml_sort_aliases_requested {
-            sources_yml_patches.push(SourcesYmlPatch::SortAliases {
-                input_name: input.name.clone(),
-                order: AliasExpDateSortOrder::NewestFirst,
-            });
-        }
-    }
-
-    if pending_sources_yml {
-        match crate::api::source_yml_patch::execute_account_source_patches(
-            app_state,
-            sources_path,
-            &sources_yml_patches,
-        )
-        .await
-        {
-            Ok(true) => any_change = true,
-            Ok(false) => {}
-            Err(err) => debug_if_enabled!("panel_api boot sync failed to persist source.yml patches: {}", err),
-        }
-    }
-
-    any_change
 }
