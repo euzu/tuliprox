@@ -47,7 +47,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tuliprox_core::model::{PlaybackKind, PlaybackRequestId, ProviderBindingTag, ProviderConfig, ProviderHandle};
+use tuliprox_core::model::{PlaybackKind, PlaybackRequestId, ProviderBindingTag, ProviderConfig};
 use tuliprox_hls::api::{
     build_hls_origin_session_owner, build_proxy_session_id, extract_hls_provider_session_headers,
     HlsMemberUnhealthyReason, HlsOriginSource, HlsSessionKey,
@@ -135,7 +135,7 @@ struct BoundMemberInfo {
 struct HlsEntryBinding {
     request_url: String,
     session_token: Option<String>,
-    provider_handle: Option<ProviderHandle>,
+    provider_handle: Option<ManagedProviderHandle>,
     selected_provider_config: Option<Arc<ProviderConfig>>,
     provider_binding_tag: Option<ProviderBindingTag>,
     pinned_stalker_stream: Option<(u32, StalkerStreamKind)>,
@@ -1086,8 +1086,7 @@ async fn finish_hls_group_entry(
         hls_session_ttl_secs,
         group_vid,
     } = selection;
-    let mut acquired_handle = resolved.acquired.handle;
-    let provider_handle = acquired_handle.take();
+    let provider_handle = resolved.acquired.handle;
 
     let provider_name =
         selected_provider_config.as_ref().map_or_else(|| Arc::clone(&resolved.input.name), |cfg| Arc::clone(&cfg.name));
@@ -1146,7 +1145,7 @@ async fn finish_hls_group_entry(
 
     let sealed_entry_url = member_url.clone();
 
-    let provider_binding_tag = provider_handle.as_ref().and_then(|handle| handle.binding_tag);
+    let provider_binding_tag = provider_handle.handle().and_then(|handle| handle.binding_tag);
     let pinned_stalker_stream = if resolved.input.input_type.is_stalker() {
         Some((resolved.member.provider_id, stalker_stream_kind(resolved.member.cluster, resolved.member.item_type)))
     } else {
@@ -1155,7 +1154,7 @@ async fn finish_hls_group_entry(
     Ok(HlsEntryBinding {
         request_url: member_url,
         session_token: Some(session_token),
-        provider_handle,
+        provider_handle: Some(provider_handle),
         selected_provider_config,
         provider_binding_tag,
         pinned_stalker_stream,
@@ -1264,7 +1263,11 @@ async fn bind_hls_plain_entry(
         reservation.selected_provider_config.as_ref().map_or("<unknown>", |provider| provider.name.as_ref()),
         sanitize_sensitive_info(&reservation.request_url)
     );
-    let provider_binding_tag = reservation.provider_handle.as_ref().and_then(|handle| handle.binding_tag);
+    let provider_binding_tag = reservation
+        .provider_handle
+        .as_ref()
+        .and_then(ManagedProviderHandle::handle)
+        .and_then(|handle| handle.binding_tag);
     Ok(HlsEntryBinding {
         request_url: reservation.request_url,
         session_token: Some(reservation.session_token),
@@ -1692,7 +1695,11 @@ async fn prepare_hls_binding(
             None => None,
         },
     };
-    let provider_request_id = binding.provider_handle.as_ref().and_then(|handle| handle.playback_request_id);
+    let provider_request_id = binding
+        .provider_handle
+        .as_ref()
+        .and_then(ManagedProviderHandle::handle)
+        .and_then(|handle| handle.playback_request_id);
     let selected_provider_name = binding.selected_provider_config.as_ref().map(|cfg| Arc::clone(&cfg.name));
     // A legacy failover-group session holds a member binding; the timeline rebase and the runtime
     // switch apply only to its live media playlist polls.
@@ -1710,7 +1717,7 @@ async fn prepare_hls_binding(
                 .take(session_token, hls_url)
                 .filter(|entry| entry.matches(provider, binding.provider_binding_tag))
             {
-                app_state.connection_manager.release_provider_handle(binding.provider_handle.take());
+                app_state.connection_manager.release_managed_provider_handle(binding.provider_handle.take());
                 release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
                     .await;
                 return Err(Box::new(hls_response(entry.content).into_response()));
@@ -1772,7 +1779,7 @@ async fn finish_hls_fetch_preparation<'a>(
     // Playlist requests only need the chosen provider account to derive the URL and pin the session.
     // Holding the provider slot until the first segment request causes stale active connections and
     // breaks forced same-account reuse on the next HLS/Catchup stream request.
-    app_state.connection_manager.release_provider_handle(provider_handle);
+    app_state.connection_manager.release_managed_provider_handle(provider_handle);
 
     HlsPreparedFetch {
         fetch: HlsManifestFetch {

@@ -531,6 +531,39 @@ async fn hls_cache_entry_leases_update_effective_origin_acquire_policy_for_share
 }
 
 #[tokio::test]
+async fn hls_entry_reservation_of_a_client_that_leaves_frees_the_account() {
+    let input = single_hls_provider_input("available-provider");
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+
+    let reservation = super::super::try_reserve_hls_entry_origin_account_for_redirect(
+        &app_state,
+        &test_fingerprint(),
+        &user,
+        &input,
+        12345,
+        "http://account.example.com/live/account-user/account-pass/12345.m3u8",
+        "hls-session-token",
+        "hls-cache:test-session",
+        crate::model::PlaybackKind::LiveHls,
+        super::super::hls_origin_account_reservation_ttl_secs_fallback(),
+        UserConnectionPermission::Allowed,
+        ConnectionKind::Normal,
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("the free account is reserved");
+    let in_use = || app_state.active_provider.active_connections().map_or(0, |counts| counts.values().sum::<usize>());
+    assert_eq!(in_use(), 1);
+
+    drop(reservation);
+    assert_eq!(in_use(), 0, "a dropped request must not keep the account");
+}
+
+#[tokio::test]
 async fn hls_entry_origin_reservation_blocks_foreign_sessions_only_after_media_confirmation() {
     let input = single_hls_provider_input("available-provider");
     let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
@@ -561,7 +594,7 @@ async fn hls_entry_origin_reservation_blocks_foreign_sessions_only_after_media_c
     assert_eq!(reservation.request_url, "http://account.example.com/live/account-user/account-pass/12345.m3u8");
     assert!(reservation.selected_provider_config.is_some());
     assert_eq!(app_state.active_users.active_streams().await.len(), 0);
-    app_state.connection_manager.release_provider_handle(reservation.provider_handle);
+    app_state.connection_manager.release_managed_provider_handle(reservation.provider_handle);
 
     // A manifest-only entry reservation is still unconfirmed, so it must not block a
     // different HLS session: an abandoned start or a manifest retry has to leave the
@@ -706,7 +739,7 @@ async fn hls_entry_origin_reservation_uses_persisted_alias_manifest_url() {
     );
     assert_eq!(reservation.request_url, "http://stream.example:4000/news24hd/mono.m3u8?token=alias-stream-token");
 
-    app_state.connection_manager.release_provider_handle(reservation.provider_handle);
+    app_state.connection_manager.release_managed_provider_handle(reservation.provider_handle);
     app_state.connection_manager.release_provider_handle(Some(primary_handle));
 }
 
@@ -1271,7 +1304,7 @@ async fn hls_entry_origin_reservation_tags_session_with_playback_id_atomically()
         Some("hls-dev-1"),
         "legacy HLS entry reservation must tag session playback_id atomically at creation"
     );
-    app_state.connection_manager.release_provider_handle(reservation.provider_handle);
+    app_state.connection_manager.release_managed_provider_handle(reservation.provider_handle);
 }
 
 #[tokio::test]
@@ -1716,6 +1749,6 @@ async fn plain_entry_without_free_account_answers_503_and_releases_slot() {
     .into_response();
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    app_state.connection_manager.release_provider_handle(occupying.provider_handle);
+    app_state.connection_manager.release_managed_provider_handle(occupying.provider_handle);
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
 }
