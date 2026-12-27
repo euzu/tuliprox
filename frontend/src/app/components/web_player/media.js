@@ -305,6 +305,18 @@ export function toggleMute(video) {
   if (video) video.muted = !video.muted;
 }
 
+// Whether the page can set the loudness at all. Some browsers, Safari on iPhone among them,
+// ignore video.volume and always play at full loudness, so a slider there would lie.
+export function volumeSettable() {
+  try {
+    const probe = document.createElement('video');
+    probe.volume = 0.5;
+    return Math.abs(probe.volume - 0.5) < 0.01;
+  } catch {
+    return false;
+  }
+}
+
 // The loudness in percent, 0 while muted.
 export function setLoudness(video, percent) {
   if (!video) return;

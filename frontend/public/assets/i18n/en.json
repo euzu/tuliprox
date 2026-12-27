@@ -3638,6 +3638,8 @@
     "WEB_PLAYER_FULLSCREEN": "Full screen",
     "WEB_PLAYER_EXIT_FULLSCREEN": "Exit full screen",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Picture in picture",
+    "WEB_PLAYER_MORE": "More",
+    "WEB_PLAYER_PROGRAMME_GUIDE": "Programme guide",
     "WEB_PLAYER_SHORTCUTS": "Keyboard shortcuts",
     "WEB_PLAYER_KEY_PAUSE": "Play or pause",
     "WEB_PLAYER_KEY_MUTE": "Mute or unmute",

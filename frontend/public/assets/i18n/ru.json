@@ -3630,6 +3630,8 @@
     "WEB_PLAYER_FULLSCREEN": "Во весь экран",
     "WEB_PLAYER_EXIT_FULLSCREEN": "Выйти из полноэкранного режима",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Картинка в картинке",
+    "WEB_PLAYER_MORE": "Ещё",
+    "WEB_PLAYER_PROGRAMME_GUIDE": "Телепрограмма",
     "WEB_PLAYER_SHORTCUTS": "Сочетания клавиш",
     "WEB_PLAYER_KEY_PAUSE": "Воспроизвести или пауза",
     "WEB_PLAYER_KEY_MUTE": "Выключить или включить звук",

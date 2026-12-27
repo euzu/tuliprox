@@ -6,6 +6,7 @@ use super::{
         PlayerAction, NEXT_EPISODE_COUNTDOWN_SECS,
     },
     home::is_forbidden_error,
+    live_menu::WebPlayerLiveMenu,
     media::{
         self, Attached, AttachedProgress, AttachedTracks, TitleFailure, VideoEventKind, VideoProgressPayload,
         VideoTracksPayload,
@@ -931,9 +932,17 @@ struct LiveBarArgs<'a> {
     playing: Option<bool>,
     /// In percent, 0 while muted.
     loudness: u8,
+    /// Whether the page can set the loudness; without it, mute is all there is.
+    loudness_settable: bool,
     pip_enabled: bool,
     fullscreen: bool,
-    choices: Html,
+    /// Channel steps, channel list and the tools of the page around: always in the line.
+    staying: Html,
+    /// Track menus, source menu and guide button: in the line on a wide picture,
+    /// in the live menu on a narrow one.
+    extra: Html,
+    /// The menu with the extra buttons, shown only on a narrow picture.
+    menu: Html,
     on_play_pause: Callback<String>,
     on_stop: Callback<String>,
     on_mute: Callback<String>,
@@ -952,9 +961,12 @@ fn live_bar(args: LiveBarArgs<'_>) -> Html {
         title,
         playing,
         loudness,
+        loudness_settable,
         pip_enabled,
         fullscreen,
-        choices,
+        staying,
+        extra,
+        menu,
         on_play_pause,
         on_stop,
         on_mute,
@@ -990,35 +1002,41 @@ fn live_bar(args: LiveBarArgs<'_>) -> Html {
                     hint={translate.t(if loudness == 0 { "LABEL.MUSIC_UNMUTE" } else { "LABEL.MUSIC_MUTE" })}
                     onclick={on_mute}
                 />
-                <div class="tp__web-player-stage__loudness">
-                    <RangeSlider
-                        name="loudness"
-                        value={loudness}
-                        aria_label={translate.t("LABEL.MUSIC_VOLUME")}
-                        aria_valuetext={format!("{loudness}%")}
-                        on_change={on_loudness}
-                    />
-                </div>
+                if loudness_settable {
+                    <div class="tp__web-player-stage__loudness">
+                        <RangeSlider
+                            name="loudness"
+                            value={loudness}
+                            aria_label={translate.t("LABEL.MUSIC_VOLUME")}
+                            aria_valuetext={format!("{loudness}%")}
+                            on_change={on_loudness}
+                        />
+                    </div>
+                }
             }
             <span class="tp__web-player-stage__live-title">{ title.unwrap_or_default() }</span>
-            { choices }
-            if pip_enabled && playing.is_some() {
+            { staying }
+            <span class="tp__web-player-stage__live-bar-extra">
+                { extra }
+                if pip_enabled && playing.is_some() {
+                    <TextButton
+                        name="picture-in-picture"
+                        icon="Video"
+                        title={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
+                        hint={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
+                        onclick={on_picture}
+                    />
+                }
                 <TextButton
-                    name="picture-in-picture"
-                    icon="Video"
-                    title={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
-                    hint={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
-                    onclick={on_picture}
+                    name="shortcuts-help"
+                    icon="Help"
+                    class="tp__web-player-stage__shortcuts"
+                    title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+                    hint={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+                    onclick={on_help}
                 />
-            }
-            <TextButton
-                name="shortcuts-help"
-                icon="Help"
-                class="tp__web-player-stage__shortcuts"
-                title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
-                hint={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
-                onclick={on_help}
-            />
+            </span>
+            { menu }
             <TextButton
                 name="live-fullscreen"
                 icon="Expand"
@@ -1189,6 +1207,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let osd_guard = use_mut_ref(|| None::<String>);
     let known_sources = use_mut_ref(|| None::<(WebPlayerTitleDto, Vec<UserFailoverMemberDto>)>);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
+    let volume_settable = use_memo((), |()| media::volume_settable());
     {
         // The runner lives in the memo above; the mirror always holds the newest setters.
         let (ended, panel_cancelled, countdown) = (ended.clone(), panel_cancelled.clone(), countdown.clone());
@@ -1900,12 +1919,12 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             <WebPlayerTracks
                 tracks={(*tracks).clone()}
                 locale={locale.code.clone()}
-                on_choose_audio={on_choose_audio}
-                on_choose_subtitle={on_choose_subtitle}
+                on_choose_audio={on_choose_audio.clone()}
+                on_choose_subtitle={on_choose_subtitle.clone()}
             />
         }
     });
-    let source_menu = html! { <WebPlayerSources {sources} {on_source} /> };
+    let source_menu = html! { <WebPlayerSources sources={sources.clone()} on_source={on_source.clone()} /> };
     // Always one node each: a child that comes and goes would make a new video element of the one before it.
     let guide_button = props.guide_panel.as_ref().map_or_else(Html::default, |_| {
         html! {
@@ -1915,7 +1934,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 title={translate.t("LABEL.PLAYLIST_EPG")}
                 hint={translate.t("LABEL.PLAYLIST_EPG")}
                 aria_pressed={Some(guide_open.to_string())}
-                onclick={on_toggle_guide}
+                onclick={on_toggle_guide.clone()}
             />
         }
     });
@@ -1935,23 +1954,45 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     });
     // Either the bar over the picture or the one below it, so no button is there twice.
     let (live_bar, bar_below) = if is_live {
+        let menu = html! {
+            <WebPlayerLiveMenu
+                sources={sources.clone()}
+                on_source={on_source.clone()}
+                tracks={(*tracks).clone()}
+                locale={locale.code.clone()}
+                on_choose_audio={on_choose_audio.clone()}
+                on_choose_subtitle={on_choose_subtitle.clone()}
+                guide_open={*guide_open}
+                show_guide={props.guide_panel.is_some()}
+                show_picture={*pip_enabled && session.is_some()}
+                on_toggle_guide={on_toggle_guide.clone()}
+                on_picture={on_picture.clone()}
+                on_help={on_help_open.clone()}
+            />
+        };
         let bar = live_bar(LiveBarArgs {
             translate: &translate,
             title: props.live_osd.clone().or_else(|| session.as_ref().map(|session| session.title.clone())),
             playing: session.is_some().then_some(!*paused),
             loudness: *loudness,
+            loudness_settable: *volume_settable,
             pip_enabled: *pip_enabled,
             fullscreen: *is_fullscreen,
-            choices: html! {
+            staying: html! {
                 <>
                     { channel_steps }
                     { channels_button }
                     { props.tools.clone() }
+                </>
+            },
+            extra: html! {
+                <>
                     { track_menus }
                     { source_menu }
                     { guide_button }
                 </>
             },
+            menu,
             on_play_pause,
             on_stop,
             on_mute,

@@ -1875,9 +1875,14 @@ The player has these pages:
   takes a moment and lands on the full minute. The start does so too, so a programme that begins between two minutes shows
   the seconds before it. The channel needs a target with an Xtream output. A bar over the lower edge of
   the picture shows when the mouse moves and hides after three seconds. It has pause, stop, sound, the previous and next channel,
-  the programme guide and full screen, and the choice of the source for a failover group. A channel has no length, so
-  there is no position and no time. In full screen the bar also opens the channel list over the picture, which chooses
-  the group too, and a swipe up or down on a phone changes the channel.
+  the programme guide and full screen, and the choice of the source for a failover group. Beside the mute button is a
+  slider for the volume, also on touch screens. A browser that does not let the page set the volume, such as Safari on
+  an iPhone, shows no slider; the mute button stays. When the picture is too narrow for all buttons, the bar keeps
+  pause, stop, mute, the slider, the previous and next channel and full screen. The programme guide, the source, the
+  sound track, the subtitles, picture in picture and the keyboard shortcuts then stand in the menu behind the **More**
+  button; the menu shows only what the channel offers, and the programme guide entry carries a check mark while the
+  guide is open. A channel has no length, so there is no position and no time. In full screen the bar also opens the
+  channel list over the picture, which chooses the group too, and a swipe up or down on a phone changes the channel.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title. Files the browser cannot
   open, such as MKV, and files with sound it cannot play are put into HLS by ffmpeg while they play. The picture is not
   converted, so it has to be H.264, or HEVC where the browser plays it. When the length is known, the bar below the picture jumps to any point.

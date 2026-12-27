@@ -8,6 +8,7 @@ mod guide_panel;
 mod home;
 pub(super) mod lazy_picture;
 mod live;
+mod live_menu;
 pub(crate) mod media;
 mod position_bar;
 mod progress;
