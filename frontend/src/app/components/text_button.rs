@@ -50,6 +50,7 @@ fn text_button_view(props: &TextButtonProps, handle_click: Callback<MouseEvent>)
     html! {
         <button
             type="button"
+            name={props.name.clone()}
             ref={props.button_ref.clone().unwrap_or_default()}
             autofocus={props.autofocus}
             disabled={props.disabled}

@@ -1,7 +1,4 @@
-use super::setup_helpers::{
-    build_setup_app_config, collect_setup_warnings, format_setup_error_message, move_to_next_step,
-    move_to_previous_step, prepare_config_and_api_proxy,
-};
+use super::setup_helpers::{build_setup_app_config, move_to_next_step, move_to_previous_step, prepare_setup_config};
 use crate::{
     app::{
         components::{
@@ -115,20 +112,12 @@ pub fn ConfigStep(props: &ConfigStepProps) -> Html {
         let setup_ctx = setup_ctx.clone();
         let config_ctx = config_ctx.clone();
         let services = services.clone();
-        Callback::from(move |_| {
-            let mut app_config =
-                build_setup_app_config(&config_ctx, &setup_ctx.config_forms, (*setup_ctx.sources).clone());
-            for warning in collect_setup_warnings(&app_config) {
-                services.toastr.warning(warning);
+        Callback::from(move |_| match prepare_setup_config(&config_ctx, &setup_ctx, &services, false, false) {
+            Ok(_) => {
+                setup_ctx.submit_error.set(None);
+                move_to_next_step(&setup_ctx, step);
             }
-
-            if let Err(err) = prepare_config_and_api_proxy(&mut app_config) {
-                services.toastr.error(format_setup_error_message(err));
-                return;
-            }
-
-            setup_ctx.submit_error.set(None);
-            move_to_next_step(&setup_ctx, step);
+            Err(message) => services.toastr.error(message),
         })
     };
 
@@ -155,6 +144,7 @@ pub fn ConfigStep(props: &ConfigStepProps) -> Html {
                                 {render_config_page(step)}
                             </div>
                             <div class="tp__config-view__toolbar tp__form-page__toolbar">
+                                <super::ModeSwitchButton />
                                 <TextButton
                                     name="setup_config_previous"
                                     icon="ArrowLeft"

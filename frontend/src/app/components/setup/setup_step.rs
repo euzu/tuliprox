@@ -1,6 +1,7 @@
 use super::{
-    step_api_users::ApiUsersStep, step_config::ConfigStep, step_finish::FinishStep, step_plugins::PluginsStep,
-    step_sources::SourcesStep, step_welcome::WelcomeStep, SetupConfigFormState, SetupContext, SetupStep,
+    step_api_users::ApiUsersStep, step_config::ConfigStep, step_easy_player::EasyPlayerStep,
+    step_easy_source::EasySourceStep, step_finish::FinishStep, step_plugins::PluginsStep, step_sources::SourcesStep,
+    step_welcome::WelcomeStep, SetupConfigFormState, SetupContext, SetupMode, SetupStep,
 };
 use crate::{
     app::{
@@ -17,6 +18,7 @@ pub fn Setup() -> Html {
     let translate = use_translation();
     let config_ctx = use_context::<ConfigContext>().expect("ConfigContext not found");
 
+    let mode = use_state(|| SetupMode::Easy);
     let active_step = use_state(|| SetupStep::Welcome);
     let max_unlocked_step = use_state(|| SetupStep::Welcome);
     let setup_username = use_state(|| "admin".to_string());
@@ -74,14 +76,17 @@ pub fn Setup() -> Html {
     let handle_sidebar_nav = {
         let active_step = active_step.clone();
         let max_unlocked_step = max_unlocked_step.clone();
+        let is_submitting = is_submitting.clone();
+        let is_completed = is_completed.clone();
         Callback::from(move |target_step: SetupStep| {
-            if target_step.index() <= max_unlocked_step.index() {
+            if !*is_submitting && !*is_completed && target_step.index() <= max_unlocked_step.index() {
                 active_step.set(target_step);
             }
         })
     };
 
     let context = SetupContext {
+        mode: mode.clone(),
         active_step: active_step.clone(),
         max_unlocked_step: max_unlocked_step.clone(),
         setup_username: setup_username.clone(),
@@ -102,6 +107,16 @@ pub fn Setup() -> Html {
         SetupStep::Welcome => html! {
             <Panel value={value.clone()} active={value.clone()}>
                 <WelcomeStep/>
+            </Panel>
+        },
+        SetupStep::EasySource => html! {
+            <Panel value={value.clone()} active={value.clone()}>
+                <EasySourceStep/>
+            </Panel>
+        },
+        SetupStep::EasyPlayer => html! {
+            <Panel value={value.clone()} active={value.clone()}>
+                <EasyPlayerStep/>
             </Panel>
         },
         SetupStep::Sources => html! {
@@ -138,7 +153,7 @@ pub fn Setup() -> Html {
                     <div class="tp__setup-sidebar__title">{translate.t("SETUP.LABEL.STEPS")}</div>
                     <ol class="tp__setup-sidebar__list">
                         {
-                            for SetupStep::visible(plugin_step).into_iter().enumerate().map(|(index, step)| {
+                            for SetupStep::visible(*mode, plugin_step).into_iter().enumerate().map(|(index, step)| {
                                 let is_active = step == *active_step;
                                 let is_unlocked = step.index() <= max_unlocked_step.index();
                                 let onclick = {

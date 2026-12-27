@@ -1,16 +1,22 @@
-use super::setup_helpers::{
-    apply_setup_api_users, build_setup_app_config, collect_setup_warnings, format_setup_error_message,
-    move_to_previous_step, prepare_config_and_api_proxy, prepare_sources, validate_credentials,
+use super::{
+    setup_easy::{player_data, player_data_from_config, web_address_after_setup, PlayerData, WebAddress},
+    setup_helpers::{
+        format_setup_error_message, move_to_previous_step, page_location, prepare_setup_config, setup_api_proxy_dto,
+        validate_credentials,
+    },
+    ModeSwitchButton,
 };
 use crate::{
     app::{
         components::{Card, SetupContext, SetupStep, TextButton},
         ConfigContext,
     },
-    hooks::use_service_context,
+    hooks::{use_clipboard_copy, use_service_context},
     i18n::use_translation,
     services::{SetupCompleteRequestDto, SetupWebUserCredentialDto},
 };
+use gloo_timers::future::TimeoutFuture;
+use log::warn;
 use yew::{platform::spawn_local, prelude::*};
 
 const LABEL_SETUP_FINISH: &str = "SETUP.LABEL.FINISH_SETUP";
@@ -18,10 +24,56 @@ const LABEL_SETUP_BACK: &str = "SETUP.LABEL.BACK";
 const LABEL_SETUP_WEBUI_USER: &str = "SETUP.LABEL.WEBUI_USER";
 const LABEL_SETUP_API_USERS: &str = "SETUP.LABEL.API_USERS";
 const LABEL_SETUP_SUBMITTING: &str = "SETUP.LABEL.SUBMITTING";
-const LABEL_SETUP_SUBMITTED: &str = "SETUP.LABEL.SUBMITTED";
 const MSG_SETUP_COMPLETE_SUCCESS: &str = "SETUP.MSG.COMPLETE_SUCCESS";
-const MSG_SETUP_RESTART_TO_CONTINUE: &str = "SETUP.MSG.RESTART_TO_CONTINUE";
-const MSG_SETUP_COMPLETE_RESTART_HINT: &str = "SETUP.MSG.COMPLETE_RESTART_HINT";
+const HEALTHCHECK_ATTEMPTS: u32 = 60;
+const HEALTHCHECK_DELAY_MS: u32 = 1000;
+
+/// What stands after the save, while the same process restarts as the normal server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FinishPoll {
+    Idle,
+    Waiting,
+    Ready,
+    DifferentAddress(String),
+    TimedOut,
+}
+
+/// The result data of a finished setup, kept from the saved configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubmittedSetup {
+    player: Option<PlayerData>,
+    web_address: WebAddress,
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct CopyRowProps {
+    label: String,
+    value: String,
+    name: String,
+}
+
+#[component]
+fn CopyRow(props: &CopyRowProps) -> Html {
+    let copy_to_clipboard = use_clipboard_copy();
+    let translate = use_translation();
+    let value = props.value.clone();
+    let onclick = Callback::from(move |_| copy_to_clipboard.emit(value.clone()));
+    html! {
+        <div class="tp__setup__player-row">
+            <strong>{format!("{}: ", props.label)}</strong>
+            <span class="tp__setup__player-value">{props.value.clone()}</span>
+            <TextButton name={props.name.clone()} icon="Clipboard" title={translate.t("LABEL.COPY")} onclick={onclick.clone()} />
+        </div>
+    }
+}
+
+/// The player data of the current DTOs, for a finish step that was mounted again after the save.
+fn current_player_data(setup_ctx: &SetupContext, config_ctx: &ConfigContext) -> Option<PlayerData> {
+    let api_proxy = setup_api_proxy_dto(config_ctx, &setup_ctx.config_forms);
+    let server = api_proxy.server.first()?;
+    let credential = setup_ctx.api_users.iter().flat_map(|user| user.credentials.iter()).next()?;
+    Some(player_data(server, &credential.username, &credential.password))
+}
 
 #[component]
 pub fn FinishStep() -> Html {
@@ -29,6 +81,15 @@ pub fn FinishStep() -> Html {
     let config_ctx = use_context::<ConfigContext>().expect("ConfigContext not found");
     let services = use_service_context();
     let translate = use_translation();
+
+    let poll = use_state(|| FinishPoll::Idle);
+    let submitted = use_state(|| None::<SubmittedSetup>);
+    let poll_cancelled = use_mut_ref(|| false);
+
+    {
+        let poll_cancelled = poll_cancelled.clone();
+        use_effect_with((), move |()| move || *poll_cancelled.borrow_mut() = true);
+    }
 
     let handle_previous = {
         let setup_ctx = setup_ctx.clone();
@@ -44,6 +105,9 @@ pub fn FinishStep() -> Html {
         let config_ctx = config_ctx.clone();
         let services = services.clone();
         let translate = translate.clone();
+        let poll = poll.clone();
+        let submitted = submitted.clone();
+        let poll_cancelled = poll_cancelled.clone();
         Callback::from(move |_| {
             if *setup_ctx.is_submitting || *setup_ctx.is_completed {
                 return;
@@ -57,26 +121,26 @@ pub fn FinishStep() -> Html {
                 return;
             }
 
-            let mut app_config =
-                build_setup_app_config(&config_ctx, &setup_ctx.config_forms, (*setup_ctx.sources).clone());
-            apply_setup_api_users(&mut app_config, setup_ctx.api_users.as_ref());
-            for warning in collect_setup_warnings(&app_config) {
-                services.toastr.warning(warning);
-            }
+            let app_config = match prepare_setup_config(&config_ctx, &setup_ctx, &services, true, true) {
+                Ok(app_config) => app_config,
+                Err(message) => {
+                    services.toastr.error(message.clone());
+                    setup_ctx.submit_error.set(Some(message));
+                    return;
+                }
+            };
 
-            if let Err(err) = prepare_config_and_api_proxy(&mut app_config) {
-                let message = format_setup_error_message(err);
-                services.toastr.error(message.clone());
-                setup_ctx.submit_error.set(Some(message));
-                return;
-            }
-
-            if let Err(err) = prepare_sources(&mut app_config) {
-                let message = format_setup_error_message(err);
-                services.toastr.error(message.clone());
-                setup_ctx.submit_error.set(Some(message));
-                return;
-            }
+            let location = page_location();
+            let configured_path =
+                app_config.config.web_ui.as_ref().and_then(|web_ui| web_ui.path.clone()).unwrap_or_default();
+            // The setup server listens on the port of the configuration it handed out.
+            let setup_port =
+                config_ctx.config.as_ref().map_or(app_config.config.api.port, |draft| draft.config.api.port);
+            let web_address =
+                web_address_after_setup(&location, setup_port, app_config.config.api.port, &configured_path);
+            let healthcheck_url = (!location.origin.is_empty()).then(|| format!("{}/healthcheck", location.origin));
+            let snapshot = SubmittedSetup { player: player_data_from_config(&app_config), web_address };
+            submitted.set(Some(snapshot.clone()));
 
             setup_ctx.submit_error.set(None);
             setup_ctx.is_submitting.set(true);
@@ -84,6 +148,8 @@ pub fn FinishStep() -> Html {
             let services = services.clone();
             let setup_ctx = setup_ctx.clone();
             let translate_for_submit = translate.clone();
+            let poll = poll.clone();
+            let poll_cancelled = poll_cancelled.clone();
             spawn_local(async move {
                 let payload = SetupCompleteRequestDto {
                     app_config,
@@ -95,7 +161,40 @@ pub fn FinishStep() -> Html {
                         setup_ctx.is_submitting.set(false);
                         setup_ctx.is_completed.set(true);
                         services.toastr.success(translate_for_submit.t(MSG_SETUP_COMPLETE_SUCCESS));
-                        services.toastr.warning(translate_for_submit.t(MSG_SETUP_RESTART_TO_CONTINUE));
+                        match snapshot.web_address {
+                            WebAddress::Port(url) => poll.set(FinishPoll::DifferentAddress(url)),
+                            WebAddress::Unchanged | WebAddress::Path(_) => match healthcheck_url {
+                                Some(url) => {
+                                    poll.set(FinishPoll::Waiting);
+                                    let services = services.clone();
+                                    let poll = poll.clone();
+                                    let poll_cancelled = poll_cancelled.clone();
+                                    spawn_local(async move {
+                                        for _ in 0..HEALTHCHECK_ATTEMPTS {
+                                            if *poll_cancelled.borrow() {
+                                                return;
+                                            }
+                                            if let Ok(status) = services.setup.healthcheck_status(&url).await {
+                                                if status == "ok" {
+                                                    if !*poll_cancelled.borrow() {
+                                                        poll.set(FinishPoll::Ready);
+                                                    }
+                                                    return;
+                                                }
+                                            }
+                                            if *poll_cancelled.borrow() {
+                                                return;
+                                            }
+                                            TimeoutFuture::new(HEALTHCHECK_DELAY_MS).await;
+                                        }
+                                        if !*poll_cancelled.borrow() {
+                                            poll.set(FinishPoll::TimedOut);
+                                        }
+                                    });
+                                }
+                                None => poll.set(FinishPoll::TimedOut),
+                            },
+                        }
                     }
                     Err(err) => {
                         let message = format_setup_error_message(err.to_string());
@@ -107,8 +206,39 @@ pub fn FinishStep() -> Html {
             });
         })
     };
+
+    let different_url = submitted.as_ref().and_then(|snapshot| match &snapshot.web_address {
+        WebAddress::Unchanged => None,
+        WebAddress::Path(url) | WebAddress::Port(url) => Some(url.clone()),
+    });
+    let handle_open_web_ui = {
+        let different_url = different_url.clone();
+        Callback::from(move |_| {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            match &different_url {
+                Some(url) => {
+                    if let Err(err) = window.location().set_href(url) {
+                        warn!("failed to open the new web UI address: {err:?}");
+                    }
+                }
+                None => {
+                    if let Err(err) = window.location().reload() {
+                        warn!("failed to reload the page: {err:?}");
+                    }
+                }
+            }
+        })
+    };
+
     let step = SetupStep::Finish;
     let step_message = setup_ctx.step_message(&translate, step);
+    let player = submitted
+        .as_ref()
+        .and_then(|snapshot| snapshot.player.clone())
+        .or_else(|| current_player_data(&setup_ctx, &config_ctx));
+    let show_player_data = matches!(*poll, FinishPoll::Ready | FinishPoll::DifferentAddress(_));
 
     html! {
         <div class="tp__setup__step tp__setup__step-finish">
@@ -149,11 +279,52 @@ pub fn FinishStep() -> Html {
                             }
                         }
                         {
-                            if *setup_ctx.is_completed {
+                            if *poll == FinishPoll::Waiting {
                                 html! {
                                     <div class="tp__webui-config-view__info tp__config-view-page__info">
-                                        <span class="info">{translate.t(MSG_SETUP_COMPLETE_RESTART_HINT)}</span>
+                                        <span class="info">{translate.t("SETUP.MSG.WAITING_FOR_SERVER")}</span>
                                     </div>
+                                }
+                            } else if *poll == FinishPoll::TimedOut {
+                                html! {
+                                    <div class="tp__webui-config-view__info tp__config-view-page__info">
+                                        <span class="error">{translate.t("SETUP.MSG.SERVER_NOT_READY_HINT")}</span>
+                                    </div>
+                                }
+                            } else {
+                                html! {}
+                            }
+                        }
+                        {
+                            match &*poll {
+                                FinishPoll::DifferentAddress(url) => html! {
+                                    <div class="tp__setup__new-address">
+                                        <span>{translate.t("SETUP.MSG.NEW_WEB_ADDRESS")}</span>
+                                        <a href={url.clone()}>{url.clone()}</a>
+                                    </div>
+                                },
+                                _ => html! {},
+                            }
+                        }
+                        {
+                            if show_player_data {
+                                match &player {
+                                    Some(player) => html! {
+                                        <div class="tp__setup__player-data">
+                                            <h2>{translate.t("SETUP.LABEL.PLAYER_DATA")}</h2>
+                                            <h3>{translate.t("SETUP.LABEL.XTREAM_ACCESS")}</h3>
+                                            <CopyRow label={translate.t("LABEL.SERVER")} value={player.xtream_server.clone()} name="setup_finish_copy_xtream_server" />
+                                            <CopyRow label={translate.t("LABEL.USERNAME")} value={player.username.clone()} name="setup_finish_copy_xtream_username" />
+                                            <CopyRow label={translate.t("LABEL.PASSWORD")} value={player.password.clone()} name="setup_finish_copy_xtream_password" />
+                                            <CopyRow label={translate.t("SETUP.LABEL.M3U_ADDRESS")} value={player.m3u_url.clone()} name="setup_finish_copy_m3u_url" />
+                                            <CopyRow label={translate.t("SETUP.LABEL.GUIDE_ADDRESS")} value={player.guide_url.clone()} name="setup_finish_copy_guide_url" />
+                                        </div>
+                                    },
+                                    None => html! {
+                                        <div class="tp__webui-config-view__info tp__config-view-page__info">
+                                            <span class="info">{translate.t(MSG_SETUP_COMPLETE_SUCCESS)}</span>
+                                        </div>
+                                    },
                                 }
                             } else {
                                 html! {}
@@ -162,28 +333,48 @@ pub fn FinishStep() -> Html {
                     </div>
                 </div>
                 <div class="tp__config-view__toolbar tp__form-page__toolbar">
+                    <ModeSwitchButton />
                     <TextButton
                         name="setup_finish_previous"
                         icon="ArrowLeft"
                         title={translate.t(LABEL_SETUP_BACK)}
+                        disabled={*setup_ctx.is_submitting || *setup_ctx.is_completed}
                         onclick={handle_previous}
                     />
-                    <TextButton
-                        class="primary"
-                        name="setup_finish_submit"
-                        icon="Save"
-                        title={
-                            if *setup_ctx.is_submitting {
-                                translate.t(LABEL_SETUP_SUBMITTING)
-                            } else if *setup_ctx.is_completed {
-                                translate.t(LABEL_SETUP_SUBMITTED)
+                    {
+                        if *setup_ctx.is_completed {
+                            if show_player_data {
+                                html! {
+                                    <TextButton
+                                        class="primary"
+                                        name="setup_finish_open_web_ui"
+                                        icon="ArrowRight"
+                                        title={translate.t("SETUP.LABEL.OPEN_WEB_UI")}
+                                        onclick={handle_open_web_ui}
+                                    />
+                                }
                             } else {
-                                translate.t(LABEL_SETUP_FINISH)
+                                html! {}
+                            }
+                        } else {
+                            html! {
+                                <TextButton
+                                    class="primary"
+                                    name="setup_finish_submit"
+                                    icon="Save"
+                                    title={
+                                        if *setup_ctx.is_submitting {
+                                            translate.t(LABEL_SETUP_SUBMITTING)
+                                        } else {
+                                            translate.t(LABEL_SETUP_FINISH)
+                                        }
+                                    }
+                                    disabled={*setup_ctx.is_submitting}
+                                    onclick={handle_submit}
+                                />
                             }
                         }
-                        disabled={*setup_ctx.is_submitting || *setup_ctx.is_completed}
-                        onclick={handle_submit}
-                    />
+                    }
                 </div>
             </Card>
         </div>

@@ -363,6 +363,7 @@ async fn main() {
         info!("Build time: {bts}");
     }
 
+    let mut setup_completed = false;
     if args.server {
         let missing_files = missing_required_setup_files(&config_paths);
         if !missing_files.is_empty() {
@@ -378,6 +379,7 @@ async fn main() {
                 exit!("Setup completed but required config files are still missing ({}).", still_missing.join(", "));
             }
             info!("Setup completed. Continuing with normal startup.");
+            setup_completed = true;
             // The logger and the migrations ran before the config file existed, so both see it only now.
             init_logger(args.log_level.as_deref(), config_paths.config_file_path.as_str());
             run_startup_migrations(&config_paths);
@@ -406,7 +408,7 @@ async fn main() {
     let targets = sources.validate_targets(args.target.as_ref()).unwrap_or_else(|err| exit!("{err}"));
 
     if args.server {
-        start_in_server_mode(Arc::new(app_config), Arc::new(targets)).await;
+        start_in_server_mode(Arc::new(app_config), Arc::new(targets), setup_completed).await;
     } else {
         start_in_cli_mode(Arc::new(app_config), Arc::new(targets)).await;
     }
@@ -611,9 +613,9 @@ async fn start_in_cli_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>) {
     .await;
 }
 
-async fn start_in_server_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>) {
+async fn start_in_server_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>, setup_completed: bool) {
     tuliprox_core::utils::runtime_liveness::start(&tokio::runtime::Handle::current());
-    if let Err(err) = api::main_api::start_server(cfg, targets).await {
+    if let Err(err) = api::main_api::start_server(cfg, targets, setup_completed).await {
         exit!("Can't start server: {err}");
     }
     api::model::stop_update_threads().await;

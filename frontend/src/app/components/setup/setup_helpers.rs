@@ -1,9 +1,12 @@
-use crate::app::{
-    components::{
-        config::{update_jobs_field, update_mcp_field, update_subsonic_field, update_web_player_field, ConfigForm},
-        SetupConfigFormState, SetupContext, SetupStep,
+use crate::{
+    app::{
+        components::{
+            config::{update_jobs_field, update_mcp_field, update_subsonic_field, update_web_player_field, ConfigForm},
+            SetupConfigFormState, SetupContext, SetupMode, SetupStep,
+        },
+        ConfigContext,
     },
-    ConfigContext,
+    hooks::Services,
 };
 use shared::{
     defaults::{default_secret, is_default_supported_audio_extensions, is_default_supported_vod_extensions},
@@ -367,17 +370,90 @@ pub fn apply_setup_api_users(app_config: &mut AppConfigDto, users: &[TargetUserD
 }
 
 pub fn move_to_previous_step(setup_ctx: &SetupContext, current_step: SetupStep) {
-    if let Some(previous_step) = current_step.prev_visible(setup_ctx.plugin_step) {
+    if let Some(previous_step) = current_step.prev_visible(*setup_ctx.mode, setup_ctx.plugin_step) {
         setup_ctx.active_step.set(previous_step);
     }
 }
 
 pub fn move_to_next_step(setup_ctx: &SetupContext, current_step: SetupStep) {
-    if let Some(next_step) = current_step.next_visible(setup_ctx.plugin_step) {
+    if let Some(next_step) = current_step.next_visible(*setup_ctx.mode, setup_ctx.plugin_step) {
         if next_step.index() > setup_ctx.max_unlocked_step.index() {
             setup_ctx.max_unlocked_step.set(next_step);
         }
         setup_ctx.active_step.set(next_step);
+    }
+}
+
+/// Switches the wizard mode. Everything entered stays; the active step and the
+/// unlock limit map to their counterparts, so the steps before the active one are unlocked.
+pub fn switch_setup_mode(setup_ctx: &SetupContext, target: SetupMode) {
+    if *setup_ctx.mode == target {
+        return;
+    }
+    let map = |step: SetupStep| match target {
+        SetupMode::Expert => step.to_expert_step(),
+        SetupMode::Easy => step.to_easy_step(),
+    };
+    let active_step = map(*setup_ctx.active_step);
+    let unlocked = map(*setup_ctx.max_unlocked_step);
+    let unlocked = if unlocked.index() < active_step.index() { active_step } else { unlocked };
+    setup_ctx.mode.set(target);
+    setup_ctx.active_step.set(active_step);
+    setup_ctx.max_unlocked_step.set(unlocked);
+}
+
+/// Builds the setup configuration from the forms and validates it the way every wizard step does
+/// before it lets the user continue: warnings as toasts, then config, api proxy and optionally sources.
+pub fn prepare_setup_config(
+    config_ctx: &ConfigContext,
+    setup_ctx: &SetupContext,
+    services: &Services,
+    apply_users: bool,
+    validate_sources: bool,
+) -> Result<AppConfigDto, String> {
+    let mut app_config = build_setup_app_config(config_ctx, &setup_ctx.config_forms, (*setup_ctx.sources).clone());
+    if apply_users {
+        apply_setup_api_users(&mut app_config, setup_ctx.api_users.as_ref());
+    }
+    for warning in collect_setup_warnings(&app_config) {
+        services.toastr.warning(warning);
+    }
+    prepare_config_and_api_proxy(&mut app_config).map_err(format_setup_error_message)?;
+    if validate_sources {
+        prepare_sources(&mut app_config).map_err(format_setup_error_message)?;
+    }
+    Ok(app_config)
+}
+
+/// The api proxy DTO the Easy player form edits: the modified form when there is one,
+/// else the server draft, else the default.
+pub fn setup_api_proxy_dto(config_ctx: &ConfigContext, form_state: &SetupConfigFormState) -> ApiProxyConfigDto {
+    if let Some(ConfigForm::ApiProxy(_, api_proxy)) = &form_state.slots.api_proxy {
+        return api_proxy.clone();
+    }
+    config_ctx.api_proxy.as_ref().map_or_else(ApiProxyConfigDto::default, |api_proxy| api_proxy.as_ref().clone())
+}
+
+/// The address parts of the page the wizard runs on. Empty outside a browser.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageLocation {
+    pub origin: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: String,
+    pub pathname: String,
+}
+
+pub fn page_location() -> PageLocation {
+    let Some(location) = web_sys::window().map(|window| window.location()) else {
+        return PageLocation::default();
+    };
+    PageLocation {
+        origin: location.origin().unwrap_or_default(),
+        protocol: location.protocol().unwrap_or_default(),
+        host: location.hostname().unwrap_or_default(),
+        port: location.port().unwrap_or_default(),
+        pathname: location.pathname().unwrap_or_default(),
     }
 }
 

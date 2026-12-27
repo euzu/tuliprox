@@ -1,6 +1,6 @@
 use super::setup_helpers::{move_to_next_step, validate_credentials};
 use crate::{
-    app::components::{input::Input, Card, NoSubmitForm, SetupContext, SetupStep, TextButton},
+    app::components::{input::Input, Card, NoSubmitForm, SetupContext, SetupMode, SetupStep, TextButton},
     hooks::use_service_context,
     i18n::use_translation,
 };
@@ -36,8 +36,17 @@ pub fn WelcomeStep() -> Html {
             move_to_next_step(&setup_ctx, SetupStep::Welcome);
         })
     };
+    let select_easy = {
+        let setup_ctx = setup_ctx.clone();
+        Callback::from(move |_| setup_ctx.mode.set(SetupMode::Easy))
+    };
+    let select_expert = {
+        let setup_ctx = setup_ctx.clone();
+        Callback::from(move |_| setup_ctx.mode.set(SetupMode::Expert))
+    };
     let step_message = setup_ctx.step_message(&translate, SetupStep::Welcome);
     let next_title = setup_ctx.next_title(&translate, SetupStep::Welcome);
+    let mode = *setup_ctx.mode;
 
     html! {
         <div class="tp__setup__step tp__setup__step-welcome">
@@ -50,6 +59,28 @@ pub fn WelcomeStep() -> Html {
                         <span class="info">
                             {step_message}
                         </span>
+                    </div>
+                    <div class="tp__setup__mode-cards">
+                        <Card class={classes!("tp__setup__mode-card", (mode == SetupMode::Easy).then_some("active"))}>
+                            <h2>{translate.t("SETUP.LABEL.EASY")}</h2>
+                            <p>{translate.t("SETUP.MSG.EASY_MODE_DESC")}</p>
+                            <TextButton
+                                name="setup_mode_easy"
+                                title={translate.t("SETUP.LABEL.EASY")}
+                                aria_pressed={Some((mode == SetupMode::Easy).to_string())}
+                                onclick={select_easy}
+                            />
+                        </Card>
+                        <Card class={classes!("tp__setup__mode-card", (mode == SetupMode::Expert).then_some("active"))}>
+                            <h2>{translate.t("SETUP.LABEL.EXPERT")}</h2>
+                            <p>{translate.t("SETUP.MSG.EXPERT_MODE_DESC")}</p>
+                            <TextButton
+                                name="setup_mode_expert"
+                                title={translate.t("SETUP.LABEL.EXPERT")}
+                                aria_pressed={Some((mode == SetupMode::Expert).to_string())}
+                                onclick={select_expert}
+                            />
+                        </Card>
                     </div>
                     <div class="tp__config-view-page">
                     <NoSubmitForm>
