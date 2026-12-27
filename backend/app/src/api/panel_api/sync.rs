@@ -1174,7 +1174,6 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         .as_deref()
         .and_then(|v| parse_panel_api_provisioning_offset_secs(v).ok())
         .unwrap_or(0);
-    let min_pool = resolve_alias_pool_min(app_state.as_ref(), &input.name, panel_cfg);
     let mut sync = BootSync {
         app_state,
         input,
@@ -1186,7 +1185,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         time_ctx: None,
         effective_now: get_current_timestamp(),
         offset_secs,
-        min_pool,
+        min_pool: None,
         enabled_users: 0,
         accounts,
         existing_names,
@@ -1200,6 +1199,8 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
     };
     sync.load_time_context().await;
     sync.refresh_all_expiries().await;
+    // Read after the panel calls above, so it counts the users that exist now.
+    sync.min_pool = resolve_alias_pool_min(app_state.as_ref(), &sync.input.name, panel_cfg);
     sync.refresh_root().await;
     sync.refresh_aliases().await;
     sync.adult_sweep().await;
