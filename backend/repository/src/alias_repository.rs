@@ -1868,19 +1868,20 @@ another;old-user;old-pass;http://p.example:8080;1;1;2020-01-01 00:00:00\n";
     #[tokio::test]
     async fn credentials_update_picks_the_row_of_the_account_not_of_its_name() -> Result<(), Box<dyn std::error::Error>>
     {
+        type Row = (&'static str, &'static str, &'static str);
         // Each case: rows as name, user, password; the index of the one row that changes.
-        let cases: [(&[(&str, &str, &str)], usize); 4] = [
-            (&[("iptv", "dead", "dead"), ("slot-2", "old-user", "old-pass")], 1),
-            (&[("slot-1", "old-user", "old-pass"), ("slot-2", "new-user", "new-pass")], 1),
-            (&[("slot-1", "old-user", "old-pass"), ("iptv", "old-user", "old-pass")], 1),
-            (&[("slot-1", "other", "other"), ("iptv", "edited", "edited")], 1),
+        let cases: [([Row; 2], usize); 4] = [
+            ([("iptv", "dead", "dead"), ("slot-2", "old-user", "old-pass")], 1),
+            ([("slot-1", "old-user", "old-pass"), ("slot-2", "new-user", "new-pass")], 1),
+            ([("slot-1", "old-user", "old-pass"), ("iptv", "old-user", "old-pass")], 1),
+            ([("slot-1", "other", "other"), ("iptv", "edited", "edited")], 1),
         ];
         for (rows, changed) in cases {
             let dir = tempfile::tempdir()?;
             let csv_path = dir.path().join("aliases.csv");
             let mut raw = String::from("#name;username;password;url;enabled;max_connections;exp_date\n");
             for (name, user, password) in rows {
-                raw.push_str(&format!("{name};{user};{password};http://p.example:8080;1;1;2020-01-01 00:00:00\n"));
+                raw.extend([name, ";", user, ";", password, ";http://p.example:8080;1;1;2020-01-01 00:00:00\n"]);
             }
             tokio::fs::write(&csv_path, raw).await?;
             super::csv_patch_batch_update_credentials(

@@ -429,6 +429,8 @@ impl M3uTextWriter {
 impl Drop for M3uTextWriter {
     fn drop(&mut self) {
         if let Some((tmp_path, _)) = &self.atomic {
+            // Windows does not delete a file that is still open.
+            self.main = None;
             let _ = std::fs::remove_file(tmp_path);
         }
     }
