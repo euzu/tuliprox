@@ -403,3 +403,18 @@ fn auto_epg_url_of_an_m3u_playlist_is_next_to_get_php() {
     assert_eq!(guide("http://get.php?username=u&password=p"), expected);
     assert_eq!(guide("http://get.php/get.php?username=u&password=p"), expected);
 }
+
+#[test]
+fn auto_epg_url_of_an_xtream_input_stays_next_to_its_api() {
+    let dto = ConfigInputDto {
+        name: "demo_live".into(),
+        input_type: InputType::Xtream,
+        url: "http://provider.example/get.php".into(),
+        username: Some("u".into()),
+        password: Some("p".into()),
+        ..ConfigInputDto::default()
+    };
+    // the api is at `{url}/player_api.php`
+    let expected = "http://provider.example/get.php/xmltv.php?username=u&password=p";
+    assert_eq!(dto.generate_auto_epg_url().unwrap(), expected);
+}
