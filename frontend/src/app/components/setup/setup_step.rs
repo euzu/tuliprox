@@ -1,8 +1,15 @@
 use super::{
-    setup_easy::easy_fits, setup_helpers::switch_setup_mode, step_api_users::ApiUsersStep, step_config::ConfigStep,
-    step_easy_player::EasyPlayerStep, step_easy_source::EasySourceStep, step_finish::FinishStep,
-    step_plugins::PluginsStep, step_sources::SourcesStep, step_welcome::WelcomeStep, SetupConfigFormState,
-    SetupContext, SetupMode, SetupStep,
+    setup_easy::{easy_fits, KeptSourceFields},
+    setup_helpers::switch_setup_mode,
+    step_api_users::ApiUsersStep,
+    step_config::ConfigStep,
+    step_easy_player::EasyPlayerStep,
+    step_easy_source::EasySourceStep,
+    step_finish::FinishStep,
+    step_plugins::PluginsStep,
+    step_sources::SourcesStep,
+    step_welcome::WelcomeStep,
+    SetupConfigFormState, SetupContext, SetupMode, SetupStep,
 };
 use crate::{
     app::{
@@ -31,6 +38,7 @@ pub fn Setup() -> Html {
     let is_submitting = use_state(|| false);
     let is_completed = use_state(|| false);
     let submit_error = use_state(|| None::<String>);
+    let kept_source_fields = use_mut_ref(KeptSourceFields::default);
     // The plugin step exists only while some plugin contributes a wizard step.
     let plugin_step = use_plugin_ui().is_some_and(|ui| ui.has_contributions(PluginSlotDto::SetupWizardStep));
 
@@ -100,6 +108,7 @@ pub fn Setup() -> Html {
         is_submitting: is_submitting.clone(),
         is_completed: is_completed.clone(),
         submit_error: submit_error.clone(),
+        kept_source_fields: kept_source_fields.clone(),
     };
 
     {

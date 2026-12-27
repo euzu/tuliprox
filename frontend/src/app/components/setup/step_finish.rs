@@ -1,6 +1,7 @@
 use super::{
     setup_easy::{
-        player_data, player_data_from_config, web_address_after_setup, DailyUpdateTime, PlayerData, WebAddress,
+        player_data_from_config, player_data_of_first_user, web_address_after_setup, DailyUpdateTime, PlayerData,
+        WebAddress,
     },
     setup_helpers::{
         build_setup_app_config, format_setup_error_message, move_to_previous_step, page_location, prepare_setup_config,
@@ -73,9 +74,7 @@ fn CopyRow(props: &CopyRowProps) -> Html {
 /// The player data of the current DTOs, for a finish step that was mounted again after the save.
 fn current_player_data(setup_ctx: &SetupContext, config_ctx: &ConfigContext) -> Option<PlayerData> {
     let api_proxy = setup_api_proxy_dto(config_ctx, &setup_ctx.config_forms);
-    let server = api_proxy.server.first()?;
-    let credential = setup_ctx.api_users.iter().flat_map(|user| user.credentials.iter()).next()?;
-    Some(player_data(server, &credential.username, &credential.password))
+    player_data_of_first_user(&api_proxy.server, &setup_ctx.api_users)
 }
 
 #[component]
@@ -252,7 +251,8 @@ pub fn FinishStep() -> Html {
         .as_ref()
         .and_then(|snapshot| snapshot.player.clone())
         .or_else(|| current_player_data(&setup_ctx, &config_ctx));
-    let show_player_data = matches!(*poll, FinishPoll::Ready | FinishPoll::DifferentAddress(_));
+    // Also after the time is up: the server can still come up later.
+    let show_player_data = matches!(*poll, FinishPoll::Ready | FinishPoll::DifferentAddress(_) | FinishPoll::TimedOut);
 
     html! {
         <div class="tp__setup__step tp__setup__step-finish">

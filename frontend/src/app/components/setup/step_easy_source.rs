@@ -1,5 +1,5 @@
 use super::{
-    setup_easy::{format_expiry_date, EasySourceForm, EasySourceKind, KeptSourceFields},
+    setup_easy::{format_expiry_date, EasySourceForm, EasySourceKind},
     setup_helpers::{move_to_next_step, move_to_previous_step, prepare_setup_config},
     ModeSwitchButton,
 };
@@ -136,13 +136,16 @@ pub fn EasySourceStep() -> Html {
         }
     };
 
-    let kept_fields = use_mut_ref(KeptSourceFields::default);
     let handle_kind_select = {
         let setup_ctx = setup_ctx.clone();
         Callback::from(move |selected: Rc<Vec<String>>| {
             if let Some(value) = selected.first() {
                 let mut sources = (*setup_ctx.sources).clone();
-                EasySourceForm::switch_kind(&mut sources, kind_from_value(value), &mut kept_fields.borrow_mut());
+                EasySourceForm::switch_kind(
+                    &mut sources,
+                    kind_from_value(value),
+                    &mut setup_ctx.kept_source_fields.borrow_mut(),
+                );
                 apply_sources.emit(sources);
             }
         })

@@ -23,9 +23,16 @@ fn location_defaults() -> ServerAddressForm {
     ServerAddressForm::from_location_parts(&location.protocol, &location.host, &location.port)
 }
 
+/// Whether the user has entered a server address, here or in Expert mode.
+fn address_entered(setup_ctx: &SetupContext) -> bool {
+    matches!(&setup_ctx.config_forms.slots.api_proxy, Some(ConfigForm::ApiProxy(true, api_proxy)) if !api_proxy.server.is_empty())
+}
+
 fn read_form(setup_ctx: &SetupContext, config_ctx: &ConfigContext) -> EasyPlayerForm {
     let api_proxy = setup_api_proxy_dto(config_ctx, &setup_ctx.config_forms);
-    EasyPlayerForm::from_dtos(&setup_ctx.api_users, Some(&api_proxy), &location_defaults())
+    // An entered address stays as it is, also with an empty port.
+    let defaults = if address_entered(setup_ctx) { ServerAddressForm::default() } else { location_defaults() };
+    EasyPlayerForm::from_dtos(&setup_ctx.api_users, Some(&api_proxy), &defaults)
 }
 
 /// Writes the whole form into the api users and the api proxy form. Nothing else changes.
@@ -62,7 +69,8 @@ pub fn EasyPlayerStep() -> Html {
                 if !EasyPlayerForm::has_credential(&setup_ctx.api_users) {
                     let api_proxy = setup_api_proxy_dto(&config_ctx, &setup_ctx.config_forms);
                     let password = api_proxy.credential_generation.generate_password();
-                    form = EasyPlayerForm::new_player(password, &location_defaults(), form);
+                    let page = if address_entered(&setup_ctx) { form.server.clone() } else { location_defaults() };
+                    form = EasyPlayerForm::new_player(password, &page, form);
                 }
                 if !EasyPlayerForm::has_credential(&setup_ctx.api_users)
                     || setup_api_proxy_dto(&config_ctx, &setup_ctx.config_forms).server.is_empty()

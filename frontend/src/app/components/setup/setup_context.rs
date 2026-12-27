@@ -1,3 +1,4 @@
+use super::setup_easy::KeptSourceFields;
 use crate::{
     app::components::config::{ConfigForm, ConfigFormSlots, ConfigPage},
     i18n::YewI18n,
@@ -6,7 +7,7 @@ use shared::{
     model::{SourcesConfigDto, TargetUserDto},
     utils::Internable,
 };
-use std::{fmt, sync::Arc};
+use std::{cell::RefCell, fmt, rc::Rc, sync::Arc};
 use yew::UseStateHandle;
 
 const WELCOME: &str = "welcome";
@@ -324,6 +325,8 @@ pub struct SetupContext {
     pub is_submitting: UseStateHandle<bool>,
     pub is_completed: UseStateHandle<bool>,
     pub submit_error: UseStateHandle<Option<String>>,
+    /// Not shown anywhere, so a change needs no new render.
+    pub kept_source_fields: Rc<RefCell<KeptSourceFields>>,
 }
 
 impl SetupContext {

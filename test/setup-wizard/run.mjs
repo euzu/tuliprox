@@ -220,6 +220,9 @@ async function easyMode(root) {
     await page.fill('setup_easy_player_host', '192.0.2.10');
     check(!(await hint()), 'an address of the network shows no hint');
     await page.fill('setup_easy_player_host', '127.0.0.1');
+    await page.fill('setup_easy_player_port', '');
+    check((await page.value('setup_easy_player_port')) === '', 'the port can be cleared');
+    await page.fill('setup_easy_player_port', '8901');
     const player = await page.value('setup_easy_player_username');
     const password = await until('a password is generated', () => page.value('setup_easy_player_password'));
     await page.shot('easy-3-player');

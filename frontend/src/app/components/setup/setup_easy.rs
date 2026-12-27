@@ -529,8 +529,15 @@ pub fn player_data(server: &ApiProxyServerInfoDto, username: &str, password: &st
 
 /// The player data of a saved configuration: its first server entry and first player user.
 pub fn player_data_from_config(config: &AppConfigDto) -> Option<PlayerData> {
-    let server = config.api_proxy.as_ref()?.server.first()?;
-    let credential = config.api_proxy.as_ref()?.user.iter().flat_map(|user| user.credentials.iter()).next()?;
+    let api_proxy = config.api_proxy.as_ref()?;
+    player_data_of_first_user(&api_proxy.server, &api_proxy.user)
+}
+
+/// The login of the first player user with the server entry this user is assigned to.
+pub fn player_data_of_first_user(servers: &[ApiProxyServerInfoDto], users: &[TargetUserDto]) -> Option<PlayerData> {
+    let credential = users.iter().flat_map(|user| user.credentials.iter()).next()?;
+    let name = credential.server.as_deref().unwrap_or("default");
+    let server = servers.iter().find(|server| server.name == name).or_else(|| servers.first())?;
     Some(player_data(server, &credential.username, &credential.password))
 }
 
@@ -1012,6 +1019,36 @@ mod tests {
             let time = DailyUpdateTime::random();
             assert!((3..6).contains(&time.hour) && time.minute < 60);
         }
+    }
+
+    #[test]
+    fn the_player_data_use_the_server_of_the_user() {
+        let server = |name: &str| ApiProxyServerInfoDto {
+            name: name.to_string(),
+            protocol: "http".to_string(),
+            host: format!("{name}.example"),
+            port: None,
+            timezone: "UTC".to_string(),
+            message: String::new(),
+            path: None,
+        };
+        let servers = [server("local"), server("default"), server("public")];
+        let shown = |name: Option<&str>| {
+            let mut users = fitting_users();
+            users[0].credentials[0].server = name.map(str::to_string);
+            player_data_of_first_user(&servers, &users).map(|data| data.xtream_server)
+        };
+        assert_eq!(shown(Some("public")).as_deref(), Some("http://public.example"));
+        assert_eq!(shown(None).as_deref(), Some("http://default.example"));
+        assert_eq!(player_data_of_first_user(&servers, &[]), None);
+    }
+
+    #[test]
+    fn a_cleared_port_stays_empty_without_defaults() {
+        let mut proxy = ApiProxyConfigDto::default();
+        write_server_entry(&ServerAddressForm::from_location_parts("https", "tv.example", ""), &mut proxy);
+        let form = EasyPlayerForm::from_dtos(&fitting_users(), Some(&proxy), &ServerAddressForm::default());
+        assert_eq!(form.server, ServerAddressForm::from_location_parts("https", "tv.example", ""));
     }
 
     #[test]

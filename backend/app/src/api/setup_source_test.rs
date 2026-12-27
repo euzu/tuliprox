@@ -17,6 +17,8 @@ use shared::{
     utils::{get_i64_from_serde_value, get_string_from_serde_value, sanitize_sensitive_info},
 };
 use std::{str::FromStr, sync::Arc, time::Duration};
+use tokio::io::AsyncReadExt;
+use tuliprox_core::utils::content_coding::{decode_response_to_identity, ContentCodingDetection};
 use tuliprox_iptv::stalker::{
     client::StalkerApiClient,
     error::{StalkerError, StalkerErrorKind},
@@ -24,8 +26,8 @@ use tuliprox_iptv::stalker::{
 use url::Url;
 
 const SOURCE_TEST_TIMEOUT: Duration = Duration::from_secs(15);
-const XTREAM_BODY_LIMIT: usize = 1024 * 1024;
-const M3U_BODY_LIMIT: usize = 64 * 1024;
+const XTREAM_BODY_LIMIT: u64 = 1024 * 1024;
+const M3U_BODY_LIMIT: u64 = 64 * 1024;
 
 fn outcome(result: SetupSourceTestResult, expires_at: Option<i64>) -> SetupSourceTestResponseDto {
     SetupSourceTestResponseDto { result, expires_at }
@@ -104,18 +106,14 @@ fn log_request_error(kind: &str, err: reqwest::Error) {
     warn!("Setup source test {kind} request failed: {}", err.without_url());
 }
 
-async fn read_body_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, reqwest::Error> {
+/// Reads at most `limit` bytes of the decoded body, the way a playlist download decodes it.
+async fn read_body_limited(response: reqwest::Response, limit: u64) -> Result<Vec<u8>, String> {
+    let decoded = decode_response_to_identity(response, ContentCodingDetection::DeclaredOrLegacyTextMagic)
+        .await
+        .map_err(|_| "unreadable content coding".to_string())?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len() + chunk.len() > limit {
-            let room = limit.saturating_sub(bytes.len());
-            if let Some(part) = chunk.get(..room) {
-                bytes.extend_from_slice(part);
-            }
-            return Ok(bytes);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    // Only the kind of an error: its text can hold the address.
+    decoded.body.take(limit).read_to_end(&mut bytes).await.map_err(|err| err.kind().to_string())?;
     Ok(bytes)
 }
 
@@ -147,7 +145,7 @@ async fn test_xtream(client: &reqwest::Client, input: &ConfigInputDto) -> SetupS
     let body = match read_body_limited(response, XTREAM_BODY_LIMIT).await {
         Ok(body) => body,
         Err(err) => {
-            log_request_error("xtream body", err);
+            warn!("Setup source test xtream body could not be read: {err}");
             return simple(SetupSourceTestResult::NotReachable);
         }
     };
@@ -161,7 +159,8 @@ fn classify_xtream_body(bytes: &[u8]) -> SetupSourceTestResponseDto {
     let Some(user_info) = value.get("user_info").filter(|item| item.is_object()) else {
         return simple(SetupSourceTestResult::NotAPlaylist);
     };
-    if user_info.get("auth").and_then(get_i64_from_serde_value) == Some(0) {
+    let auth = user_info.get("auth").and_then(get_i64_from_serde_value);
+    if auth == Some(0) {
         return simple(SetupSourceTestResult::WrongLogin);
     }
     let exp_date = user_info.get("exp_date").and_then(get_i64_from_serde_value);
@@ -169,6 +168,9 @@ fn classify_xtream_body(bytes: &[u8]) -> SetupSourceTestResponseDto {
         .get("status")
         .and_then(get_string_from_serde_value)
         .and_then(|text| ProxyUserStatus::from_str(&text).ok());
+    if auth.is_none() && status.is_none() && exp_date.is_none() {
+        return simple(SetupSourceTestResult::NotAPlaylist);
+    }
     match status {
         Some(ProxyUserStatus::Banned | ProxyUserStatus::Disabled) => {
             return simple(SetupSourceTestResult::AccountDisabled);
@@ -214,7 +216,7 @@ async fn test_m3u(client: &reqwest::Client, input: &ConfigInputDto) -> SetupSour
             }
         }
         Err(err) => {
-            log_request_error("m3u body", err);
+            warn!("Setup source test m3u body could not be read: {err}");
             simple(SetupSourceTestResult::NotReachable)
         }
     }
@@ -561,6 +563,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_account_without_any_data_is_no_success() {
+        for body in [r#"{"user_info":{}}"#, r#"{"user_info":{"auth":"maybe"}}"#] {
+            assert_eq!(classify_xtream_body(body.as_bytes()).result, SetupSourceTestResult::NotAPlaylist, "{body}");
+        }
+        for body in
+            [r#"{"user_info":{"auth":1}}"#, r#"{"user_info":{"auth":"1"}}"#, r#"{"user_info":{"status":"Active"}}"#]
+        {
+            assert_eq!(classify_xtream_body(body.as_bytes()).result, SetupSourceTestResult::Ok, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn m3u_endless_body_stops_after_the_limit() {
         let server = spawn_reply_server(TestResponse::Endless).await;
@@ -573,9 +587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m3u_gzip_body_stays_undecoded_with_the_project_client() {
-        // The project client sends no gzip accept header and does not decode gzip at the
-        // transport layer, so a forced gzip body never becomes readable playlist text.
+    async fn m3u_gzip_body_is_decoded() {
         let body: Vec<u8> = vec![
             31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 83, 118, 141, 8, 241, 53, 14, 229, 82, 6, 210, 158, 126, 110, 86, 6, 58,
             37, 92, 0, 47, 228, 58, 39, 20, 0, 0, 0,
@@ -588,7 +600,7 @@ mod tests {
         let server = spawn_reply_server(response).await;
         let input = m3u_input(&server.base_url);
         let result = run_source_test(&test_client(), &input, Duration::from_secs(5)).await;
-        assert_eq!(result.result, SetupSourceTestResult::NotAPlaylist);
+        assert_eq!(result.result, SetupSourceTestResult::Ok);
         assert_eq!(server.request_count(), 1);
     }
 
