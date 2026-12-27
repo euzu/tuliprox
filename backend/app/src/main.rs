@@ -373,8 +373,14 @@ async fn main() {
             if let Err(err) = api::setup_api::start_setup_server(&config_paths, &missing_files).await {
                 exit!("Can't start setup server: {err}");
             }
-            flush_syslog();
-            return;
+            let still_missing = missing_required_setup_files(&config_paths);
+            if !still_missing.is_empty() {
+                exit!("Setup completed but required config files are still missing ({}).", still_missing.join(", "));
+            }
+            info!("Setup completed. Continuing with normal startup.");
+            // The logger and the migrations ran before the config file existed, so both see it only now.
+            init_logger(args.log_level.as_deref(), config_paths.config_file_path.as_str());
+            run_startup_migrations(&config_paths);
         }
     }
 
