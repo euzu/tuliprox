@@ -22,13 +22,15 @@ auto_write_config_files: true          # false: only explicit saves change confi
 accept_insecure_ssl_certificates: false
 sleep_timer_mins: null
 connect_timeout_secs: 10
-interner_gc_interval_secs: 180
-interner_gc_min_pool_size: 100
+interner_gc:
+  interval_secs: 180
+  min_pool_size: 100
 user_access_control: false
-custom_stream_response_path: null
-custom_stream_response_timeout_secs: 0
-custom_stream_response_enabled: true   # default: true (serve the fallback videos)
-custom_stream_response_error_status: 502  # 4xx/5xx only; returned when custom_stream_response_enabled is false
+custom_stream_response:
+  enabled: true   # default: true (serve the fallback videos)
+  path: null
+  timeout_secs: 0
+  error_status: 502  # 4xx/5xx only; returned when enabled is false
 
 api:
 web_ui:
@@ -67,14 +69,21 @@ failover_groups:
 | `accept_insecure_ssl_certificates`    | Bool   | No       | `false`                | Set to `true` if your upstream provider uses expired, self-signed, or improperly configured HTTPS certificates. Otherwise, the HTTP client drops the connection securely.                                                                                                                                                                                                                                                                                                                                               |
 | `sleep_timer_mins`                    | Int    | No       | `null`                 | Automatic kill-switch for proxied streams. Forcibly terminates active stream connections after X minutes (Protects against users falling asleep with the TV on).                                                                                                                                                                                                                                                                                                                                                        |
 | `connect_timeout_secs`                | Int    | No       | `10`                   | Maximum time (in seconds) Tuliprox waits to establish the initial TCP connection to a provider. `0` disables the timeout and the connection attempt continues until the provider closes it or a network timeout occurs (Warning: risk of hanging threads!).                                                                                                                                                                                                                                                             |
-| `interner_gc_interval_secs`           | Int    | No       | `180`                  | Interval in seconds between background string interner garbage-collection checks. Lower values reclaim unused interned strings sooner, but run the GC gate more often. Higher values reduce GC overhead, but can retain more memory for longer. Must be greater than `0`.                                                                                                                                                                                                                                               |
-| `interner_gc_min_pool_size`           | Int    | No       | `100`                  | Minimum number of interned strings required before the background interner GC runs. This avoids paying the interner write-lock cost when the pool is very small. Lower values favor aggressive cleanup; higher values favor throughput and lower lock contention at the cost of extra retained memory.                                                                                                                                                                                                                  |
+| `interner_gc.interval_secs`           | Int    | No       | `180`                  | Interval in seconds between background string interner garbage-collection checks. Lower values reclaim unused interned strings sooner, but run the GC gate more often. Higher values reduce GC overhead, but can retain more memory for longer. Must be greater than `0`.                                                                                                                                                                                                                                               |
+| `interner_gc.min_pool_size`           | Int    | No       | `100`                  | Minimum number of interned strings required before the background interner GC runs. This avoids paying the interner write-lock cost when the pool is very small. Lower values favor aggressive cleanup; higher values favor throughput and lower lock contention at the cost of extra retained memory.                                                                                                                                                                                                                  |
 | `event_channel_capacity`              | Int    | No       | `256`                  | Buffer depth of the in-process event broadcast channel, per subscriber. Every runtime event — playlist-update progress, config reloads, download deltas, recording changes — passes through it on the way to the Web UI websocket and the notification pipeline. A subscriber that falls this many events behind is told it lagged and resumes from the newest event, having missed the gap; the Web UI recovers by re-requesting a status snapshot. Raise it if the bus reports lag under load. `0` is clamped to `1`. |
 | `user_access_control`                 | Bool   | No       | `false`                | **Security:** If `true`, Tuliprox actively enforces `status` (Active/Banned), `exp_date`, and `max_connections` constraints for users defined in `api-proxy.yml`. If false, those fields are ignored.                                                                                                                                                                                                                                                                                                                   |
-| `custom_stream_response_path`         | String | No       | `null`                 | Directory path where Tuliprox looks for custom fallback `.ts` files. See section [Custom Stream Response](#custom-stream-responses-fallback-videos) for exact filenames.                                                                                                                                                                                                                                                                                                                                                |
-| `custom_stream_response_timeout_secs` | Int    | No       | `0`                    | Hard timeout (in seconds) that forces the fallback video stream to terminate to prevent infinite bandwidth usage. `0` means endless loop.                                                                                                                                                                                                                                                                                                                                                                               |
-| `custom_stream_response_enabled`      | Bool   | No       | `true`                 | Enables configured custom MPEG-TS fallback videos for stream errors. When `false`, factories skip the video body and call sites return `custom_stream_response_error_status`; useful behind reverse proxies that intercept 4xx/5xx responses instead of keeping fallback sockets open.                                                                                                                                                                                                                                  |
-| `custom_stream_response_error_status` | Int    | No       | `502`                  | HTTP status code returned when `custom_stream_response_enabled` is `false`. Must be a 4xx or 5xx code (the `prepare()` step rejects anything outside that range; `0` is silently clamped to `502`). Common choices: `404` (channel not found), `502` (bad gateway — upstream failed), `503` (service unavailable — overloaded).                                                                                                                                                                                         |
+| `custom_stream_response.path`         | String | No       | `null`                 | Directory path where Tuliprox looks for custom fallback `.ts` files. See section [Custom Stream Response](#custom-stream-responses-fallback-videos) for exact filenames.                                                                                                                                                                                                                                                                                                                                                |
+| `custom_stream_response.timeout_secs` | Int    | No       | `0`                    | Hard timeout (in seconds) that forces the fallback video stream to terminate to prevent infinite bandwidth usage. `0` means endless loop.                                                                                                                                                                                                                                                                                                                                                                               |
+| `custom_stream_response.enabled`      | Bool   | No       | `true`                 | Enables configured custom MPEG-TS fallback videos for stream errors. When `false`, factories skip the video body and call sites return `custom_stream_response.error_status`; useful behind reverse proxies that intercept 4xx/5xx responses instead of keeping fallback sockets open.                                                                                                                                                                                                                                  |
+| `custom_stream_response.error_status` | Int    | No       | `502`                  | HTTP status code returned when `custom_stream_response.enabled` is `false`. Must be a 4xx or 5xx code (the `prepare()` step rejects anything outside that range; `0` is silently clamped to `502`). Common choices: `404` (channel not found), `502` (bad gateway — upstream failed), `503` (service unavailable — overloaded).                                                                                                                                                                                         |
+
+**Deprecated:** the flat keys `custom_stream_response_enabled`, `custom_stream_response_path`,
+`custom_stream_response_timeout_secs` and `custom_stream_response_error_status` now live in the
+`custom_stream_response` block as `enabled`, `path`, `timeout_secs` and `error_status`. The flat
+keys `interner_gc_interval_secs` and `interner_gc_min_pool_size` now live in the `interner_gc`
+block as `interval_secs` and `min_pool_size`. The old keys still work; a value in the block wins
+over the old key of the same field. See [Automatic config file writes](#automatic-config-file-writes).
 
 The mapping files behind `mapping_path` (one file or a directory) can be read and saved through the
 mapping-file API; see [Configuration endpoints](../rest-api-cookbook.md#configuration).
@@ -92,7 +101,11 @@ after `use_user_db` changed, moves old plans to `plans.yml`, assigns missing mus
 the first start, migrates plugin settings and stores account changes (expiry dates, bans, renewed or new panel accounts)
 in `source.yml` or the alias CSV. A file that needs no change is never rewritten, and `${env:VAR}` references stay as
 written. Plans moved to `plans.yml` and users moved to the user database are stored with their resolved values, and the
-credits reported by a panel replace the value of `panel_api.credits`.
+credits reported by a panel replace the value of `panel_api.credits`. At the first start with automatic
+writes on, Tuliprox also moves the deprecated flat keys listed above into the `custom_stream_response` and
+`interner_gc` blocks in `config.yml`. Comments, order and `${env:VAR}` references stay, and a backup of the
+old file is kept. With automatic writes off, the old keys stay in the file and keep working; the log names
+them once at startup.
 
 With `auto_write_config_files: false` only explicit saves write: the Web UI, the API and the setup wizard. Automatic
 changes apply in memory, the log names each file that was not updated, and the changes are gone after a restart.
@@ -1953,14 +1966,15 @@ connections often
 causes hardware players or Smart TVs to freeze.
 
 ```yaml
-custom_stream_response_path: /home/tuliprox/resources
-custom_stream_response_timeout_secs: 20
+custom_stream_response:
+  path: /home/tuliprox/resources
+  timeout_secs: 20
 ```
 
 | Name                                  | Type   | Default   | Technical Impact & Background                                                                                                                                                              |
 | :------------------------------------ | :----- | :-------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `custom_stream_response_path`         | String | `(Empty)` | Directory path where Tuliprox looks for exactly named `.ts` files.                                                                                                                         |
-| `custom_stream_response_timeout_secs` | Int    | `0`       | Hard timeout (in seconds) that forces the fallback video stream to terminate to prevent infinite bandwidth usage. `0` means the fallback loops endlessly until the user switches channels. |
+| `custom_stream_response.path`         | String | `(Empty)` | Directory path where Tuliprox looks for exactly named `.ts` files.                                                                                                                         |
+| `custom_stream_response.timeout_secs` | Int    | `0`       | Hard timeout (in seconds) that forces the fallback video stream to terminate to prevent infinite bandwidth usage. `0` means the fallback loops endlessly until the user switches channels. |
 
 **Filenames searched for in the directory:**
 
@@ -1985,9 +1999,9 @@ ffmpeg -y -nostdin -loop 1 -framerate 30 -i blank_screen.jpg -f lavfi \
   -c:a aac -b:a 128k -ac 2 -ar 48000 -mpegts_flags +resend_headers -muxdelay 0 -muxpreload 0 -f mpegts blank_screen.ts
 ```
 
-The filename identifies the file inside the path `custom_stream_response_path`.
+The filename identifies the file inside the path `custom_stream_response.path`.
 
 **How it works:**
 Tuliprox searches the specified folder for exactly named `.ts` files. If found, they are looped back to the client. The
-`custom_stream_response_timeout_secs` parameter hard-kills the fallback stream after X seconds to prevent infinite
+`custom_stream_response.timeout_secs` parameter hard-kills the fallback stream after X seconds to prevent infinite
 bandwidth usage.

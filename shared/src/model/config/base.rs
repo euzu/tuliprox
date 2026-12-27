@@ -3,16 +3,15 @@ use crate::{
         default_as_true, default_connect_timeout_secs, default_custom_stream_response_error_status,
         default_custom_stream_response_path, default_default_user_agent, default_event_channel_capacity,
         default_interner_gc_interval_secs, default_interner_gc_min_pool_size, is_blank_or_default_backup_dir,
-        is_blank_or_default_custom_stream_response_path, is_blank_or_default_mapping_path,
-        is_blank_or_default_storage_dir, is_blank_or_default_template_path, is_blank_or_default_user_config_dir,
-        is_default_connect_timeout_secs, is_default_custom_stream_response_error_status,
-        is_default_event_channel_capacity, is_default_interner_gc_interval_secs, is_default_interner_gc_min_pool_size,
-        is_false, is_none_or_empty_metadata_update, is_true, is_zero_u32,
+        is_blank_or_default_mapping_path, is_blank_or_default_storage_dir, is_blank_or_default_template_path,
+        is_blank_or_default_user_config_dir, is_default_connect_timeout_secs, is_default_event_channel_capacity,
+        is_false, is_none_or_empty_metadata_update, is_true,
     },
     model::{
-        ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, LibraryConfigDto, LogConfigDto,
-        McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, NamedProxyConfigDto, PluginsConfigDto,
-        ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, SubsonicConfigDto, VideoConfigDto,
+        is_default_custom_stream_response_config, is_default_interner_gc_config, ConfigApiDto,
+        CustomStreamResponseConfigDto, FailoverGroupsConfig, HdHomeRunConfigDto, InternerGcConfigDto, IpCheckConfigDto,
+        LibraryConfigDto, LogConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, NamedProxyConfigDto,
+        PluginsConfigDto, ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, SubsonicConfigDto, VideoConfigDto,
         WebPlayerConfigDto, WebUiConfigDto,
     },
     utils::is_blank_optional_string,
@@ -38,30 +37,8 @@ pub struct ConfigDto {
     pub template_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub failover_path: Option<String>,
-    #[serde(
-        default = "default_custom_stream_response_path",
-        skip_serializing_if = "is_blank_or_default_custom_stream_response_path"
-    )]
-    pub custom_stream_response_path: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub custom_stream_response_timeout_secs: u32,
-    /// When `true` (default), serve the configured
-    /// MPEG-TS video. When `false`, the factories skip the video and the call
-    /// sites return `custom_stream_response_error_status` instead of an
-    /// infinite 200 OK loop. Use this behind a reverse proxy with
-    /// `proxy_intercept_errors on;` to allow dead channels to be severed
-    /// instead of pinning sockets open.
-    #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
-    pub custom_stream_response_enabled: bool,
-    /// HTTP status code returned when `custom_stream_response_enabled` is
-    /// `false`. Must be a 4xx or 5xx code; the `prepare()` step rejects
-    /// anything outside that range, and a configured `0` is silently
-    /// clamped to the default `502`.
-    #[serde(
-        default = "default_custom_stream_response_error_status",
-        skip_serializing_if = "is_default_custom_stream_response_error_status"
-    )]
-    pub custom_stream_response_error_status: u16,
+    #[serde(default, skip_serializing_if = "is_default_custom_stream_response_config")]
+    pub custom_stream_response: CustomStreamResponseConfigDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoConfigDto>,
     #[serde(default, skip_serializing_if = "is_none_or_empty_metadata_update")]
@@ -74,16 +51,8 @@ pub struct ConfigDto {
     pub user_access_control: bool,
     #[serde(default = "default_connect_timeout_secs", skip_serializing_if = "is_default_connect_timeout_secs")]
     pub connect_timeout_secs: u32,
-    #[serde(
-        default = "default_interner_gc_interval_secs",
-        skip_serializing_if = "is_default_interner_gc_interval_secs"
-    )]
-    pub interner_gc_interval_secs: u32,
-    #[serde(
-        default = "default_interner_gc_min_pool_size",
-        skip_serializing_if = "is_default_interner_gc_min_pool_size"
-    )]
-    pub interner_gc_min_pool_size: u32,
+    #[serde(default, skip_serializing_if = "is_default_interner_gc_config")]
+    pub interner_gc: InternerGcConfigDto,
     #[serde(default = "default_event_channel_capacity", skip_serializing_if = "is_default_event_channel_capacity")]
     pub event_channel_capacity: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,19 +112,15 @@ impl Default for ConfigDto {
             mapping_path: None,
             template_path: None,
             failover_path: None,
-            custom_stream_response_path: None,
-            custom_stream_response_timeout_secs: 0,
-            custom_stream_response_enabled: true,
-            custom_stream_response_error_status: default_custom_stream_response_error_status(),
+            custom_stream_response: CustomStreamResponseConfigDto::default(),
             video: None,
             metadata_update: None,
             schedules: None,
             log: None,
             user_access_control: false,
             connect_timeout_secs: default_connect_timeout_secs(),
-            interner_gc_interval_secs: default_interner_gc_interval_secs(),
+            interner_gc: InternerGcConfigDto::default(),
             event_channel_capacity: default_event_channel_capacity(),
-            interner_gc_min_pool_size: default_interner_gc_min_pool_size(),
             sleep_timer_mins: None,
             update_on_boot: false,
             config_hot_reload: false,
@@ -180,8 +145,129 @@ impl Default for ConfigDto {
     }
 }
 
+// Raw block form: every field is optional so an absent field can be told
+// from a field that holds the default value. `path` uses `RawPathValue` so
+// an explicit `null` can be told from an absent field; a double option
+// does not keep that split with every deserializer.
+#[derive(Debug, Default, Clone, PartialEq)]
+enum RawPathValue {
+    #[default]
+    Absent,
+    Null,
+    Text(String),
+}
+
+impl<'de> serde::Deserialize<'de> for RawPathValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PathVisitor;
+        impl<'de> serde::de::Visitor<'de> for PathVisitor {
+            type Value = RawPathValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or null")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(RawPathValue::Null) }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(RawPathValue::Null) }
+
+            fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+                <String as serde::Deserialize<'de>>::deserialize(deserializer).map(RawPathValue::Text)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RawPathValue::Text(value.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(RawPathValue::Text(value))
+            }
+        }
+        deserializer.deserialize_option(PathVisitor)
+    }
+}
+
+impl RawPathValue {
+    fn resolve(self, fallback: RawPathValue) -> Option<String> {
+        match self {
+            Self::Text(value) => Some(value),
+            Self::Null => None,
+            Self::Absent => match fallback {
+                Self::Text(value) => Some(value),
+                Self::Null => None,
+                Self::Absent => default_custom_stream_response_path(),
+            },
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCustomStreamResponseConfig {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    path: RawPathValue,
+    #[serde(default)]
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    error_status: Option<u16>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInternerGcConfig {
+    #[serde(default)]
+    interval_secs: Option<u32>,
+    #[serde(default)]
+    min_pool_size: Option<u32>,
+}
+
+/// The flat keys that the blocks replaced. They are read only here, never
+/// stored on `ConfigDto` and never serialized.
+struct DeprecatedConfigKeys {
+    custom_stream_response_path: RawPathValue,
+    custom_stream_response_timeout_secs: Option<u32>,
+    custom_stream_response_enabled: Option<bool>,
+    custom_stream_response_error_status: Option<u16>,
+    interner_gc_interval_secs: Option<u32>,
+    interner_gc_min_pool_size: Option<u32>,
+}
+
+impl DeprecatedConfigKeys {
+    fn custom_stream_response(&self, raw: Option<RawCustomStreamResponseConfig>) -> CustomStreamResponseConfigDto {
+        let raw = raw.unwrap_or_default();
+        CustomStreamResponseConfigDto {
+            enabled: raw.enabled.or(self.custom_stream_response_enabled).unwrap_or(true),
+            path: raw.path.resolve(self.custom_stream_response_path.clone()),
+            timeout_secs: raw.timeout_secs.or(self.custom_stream_response_timeout_secs).unwrap_or(0),
+            error_status: raw
+                .error_status
+                .or(self.custom_stream_response_error_status)
+                .unwrap_or_else(default_custom_stream_response_error_status),
+        }
+    }
+
+    fn interner_gc(&self, raw: Option<RawInternerGcConfig>) -> InternerGcConfigDto {
+        let raw = raw.unwrap_or_default();
+        InternerGcConfigDto {
+            interval_secs: raw
+                .interval_secs
+                .or(self.interner_gc_interval_secs)
+                .unwrap_or_else(default_interner_gc_interval_secs),
+            min_pool_size: raw
+                .min_pool_size
+                .or(self.interner_gc_min_pool_size)
+                .unwrap_or_else(default_interner_gc_min_pool_size),
+        }
+    }
+}
+
 // Hand-written deserialization keeps the top-level schema strict while
 // preserving the project-specific defaults used by the configuration form.
+// The old flat keys are listed in `Raw` and gathered into
+// `DeprecatedConfigKeys`: `deny_unknown_fields` does not work together with
+// `serde(flatten)`, so a flattened struct would let unknown keys through.
 impl<'de> serde::Deserialize<'de> for ConfigDto {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
@@ -204,14 +290,16 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             template_path: Option<String>,
             #[serde(default)]
             failover_path: Option<String>,
-            #[serde(default = "default_custom_stream_response_path")]
-            custom_stream_response_path: Option<String>,
             #[serde(default)]
-            custom_stream_response_timeout_secs: u32,
-            #[serde(default = "default_as_true")]
-            custom_stream_response_enabled: bool,
-            #[serde(default = "default_custom_stream_response_error_status")]
-            custom_stream_response_error_status: u16,
+            custom_stream_response: Option<RawCustomStreamResponseConfig>,
+            #[serde(default)]
+            custom_stream_response_path: RawPathValue,
+            #[serde(default)]
+            custom_stream_response_timeout_secs: Option<u32>,
+            #[serde(default)]
+            custom_stream_response_enabled: Option<bool>,
+            #[serde(default)]
+            custom_stream_response_error_status: Option<u16>,
             #[serde(default = "default_event_channel_capacity")]
             event_channel_capacity: u32,
             #[serde(default)]
@@ -226,10 +314,12 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             user_access_control: bool,
             #[serde(default = "default_connect_timeout_secs")]
             connect_timeout_secs: u32,
-            #[serde(default = "default_interner_gc_interval_secs")]
-            interner_gc_interval_secs: u32,
-            #[serde(default = "default_interner_gc_min_pool_size")]
-            interner_gc_min_pool_size: u32,
+            #[serde(default)]
+            interner_gc: Option<RawInternerGcConfig>,
+            #[serde(default)]
+            interner_gc_interval_secs: Option<u32>,
+            #[serde(default)]
+            interner_gc_min_pool_size: Option<u32>,
             #[serde(default)]
             sleep_timer_mins: Option<u32>,
             #[serde(default)]
@@ -273,6 +363,16 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
         }
 
         let raw = Raw::deserialize(deserializer)?;
+        let deprecated = DeprecatedConfigKeys {
+            custom_stream_response_path: raw.custom_stream_response_path,
+            custom_stream_response_timeout_secs: raw.custom_stream_response_timeout_secs,
+            custom_stream_response_enabled: raw.custom_stream_response_enabled,
+            custom_stream_response_error_status: raw.custom_stream_response_error_status,
+            interner_gc_interval_secs: raw.interner_gc_interval_secs,
+            interner_gc_min_pool_size: raw.interner_gc_min_pool_size,
+        };
+        let custom_stream_response = deprecated.custom_stream_response(raw.custom_stream_response);
+        let interner_gc = deprecated.interner_gc(raw.interner_gc);
 
         Ok(Self {
             process_parallel: raw.process_parallel,
@@ -284,19 +384,15 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             mapping_path: raw.mapping_path,
             template_path: raw.template_path,
             failover_path: raw.failover_path,
-            custom_stream_response_path: raw.custom_stream_response_path,
-            custom_stream_response_timeout_secs: raw.custom_stream_response_timeout_secs,
-            custom_stream_response_enabled: raw.custom_stream_response_enabled,
-            custom_stream_response_error_status: raw.custom_stream_response_error_status,
+            custom_stream_response,
             video: raw.video,
             metadata_update: raw.metadata_update,
             schedules: raw.schedules,
             log: raw.log,
             user_access_control: raw.user_access_control,
             connect_timeout_secs: raw.connect_timeout_secs,
+            interner_gc,
             event_channel_capacity: raw.event_channel_capacity,
-            interner_gc_interval_secs: raw.interner_gc_interval_secs,
-            interner_gc_min_pool_size: raw.interner_gc_min_pool_size,
             sleep_timer_mins: raw.sleep_timer_mins,
             update_on_boot: raw.update_on_boot,
             config_hot_reload: raw.config_hot_reload,

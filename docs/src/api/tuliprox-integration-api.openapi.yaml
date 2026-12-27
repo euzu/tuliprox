@@ -4556,7 +4556,7 @@ components:
     X-Tuliprox-Rejection:
       description: |
         Set to `admission_rejected` when stream admission is denied without returning video
-        (e.g. `custom_stream_response_enabled` is false).
+        (e.g. `custom_stream_response.enabled` is false).
       schema:
         type: string
         enum:

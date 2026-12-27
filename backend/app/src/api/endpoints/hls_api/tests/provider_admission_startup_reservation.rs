@@ -317,7 +317,7 @@ async fn exhausted_segment_admission_finishes_immediately_with_typed_cvr_or_stat
         app.app_config.config.store(Arc::new(crate::model::Config {
             custom_stream_response_enabled: video,
             custom_stream_response_error_status: if video || status == StatusCode::BAD_GATEWAY {
-                shared::model::ConfigDto::default().custom_stream_response_error_status
+                shared::model::ConfigDto::default().custom_stream_response.error_status
             } else {
                 status.as_u16()
             },
