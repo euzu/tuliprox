@@ -912,7 +912,12 @@ fn csv_row<'a>(rows: &'a [ConfigInputAliasDto], name: &str) -> &'a ConfigInputAl
 }
 
 #[tokio::test]
-async fn boot_sync_updates_csv_rows_and_parks_expiring_root() {
+async fn boot_sync_updates_csv_rows_and_parks_expiring_root() { check_csv_park("boot-csv").await; }
+
+#[tokio::test]
+async fn boot_sync_keeps_the_parked_row_when_the_root_row_has_its_own_name() { check_csv_park("first-account").await; }
+
+async fn check_csv_park(root_row: &str) {
     let stamp = now_ts();
     let stored = stamp + 3600;
     let mock = spawn_mock(move |target: &str, occ: usize| {
@@ -947,7 +952,7 @@ async fn boot_sync_updates_csv_rows_and_parks_expiring_root() {
     let csv_path = dir.path().join("aliases.csv");
     let origin = format!("http://{}", mock.addr);
     let csv_text = format!(
-        "#name;username;password;url;enabled;max_connections;exp_date\nboot-csv;{ROOT_USER};{ROOT_PASS};{origin};1;1;{}\nboot-csv-alias;alias-a-user;alias-a-pass;{origin};1;1;{}\n",
+        "#name;username;password;url;enabled;max_connections;exp_date\n{root_row};{ROOT_USER};{ROOT_PASS};{origin};1;1;{}\nboot-csv-alias;alias-a-user;alias-a-pass;{origin};1;1;{}\n",
         csv_stamp(stored),
         csv_stamp(1000)
     );
@@ -973,7 +978,7 @@ async fn boot_sync_updates_csv_rows_and_parks_expiring_root() {
 
     let rows = read_csv_rows(&csv_path);
     assert_eq!(rows.len(), 3);
-    let root = csv_row(&rows, "boot-csv");
+    let root = csv_row(&rows, root_row);
     assert_eq!(root.username.as_deref(), Some("new-user"));
     assert_eq!(root.password.as_deref(), Some("new-pass"));
     assert_eq!(root.exp_date, Some(FAR));

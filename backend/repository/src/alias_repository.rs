@@ -774,24 +774,9 @@ pub async fn csv_patch_batch_append(
     Ok(())
 }
 
-// The account name wins. Credentials only match when no row carries the
-// name, so a parked row with the old credentials stays untouched.
-fn csv_alias_matches_account(
-    alias: &ConfigInputAliasDto,
-    account_name: &Arc<str>,
-    name_matches: bool,
-    credential_pairs: &[(&str, &str)],
-) -> bool {
-    if &alias.name == account_name {
-        return true;
-    }
-    if name_matches {
-        return false;
-    }
-    credential_pairs.iter().any(|&(username, password)| {
-        (alias.username.as_deref() == Some(username) && alias.password.as_deref() == Some(password))
-            || matches!(get_credentials_from_url_str(&alias.url), (Some(u), Some(p)) if u == username && p == password)
-    })
+fn csv_alias_has_credentials(alias: &ConfigInputAliasDto, username: &str, password: &str) -> bool {
+    (alias.username.as_deref() == Some(username) && alias.password.as_deref() == Some(password))
+        || matches!(get_credentials_from_url_str(&alias.url), (Some(u), Some(p)) if u == username && p == password)
 }
 
 pub async fn csv_patch_batch_update_exp_date(
@@ -809,7 +794,7 @@ pub async fn csv_patch_batch_update_exp_date(
         .await?;
     let name_matches = aliases.iter().any(|alias| &alias.name == account_name);
     for alias in &mut aliases {
-        if csv_alias_matches_account(alias, account_name, name_matches, &[(username, password)]) {
+        if &alias.name == account_name || (!name_matches && csv_alias_has_credentials(alias, username, password)) {
             // A panel renewal updates the account; it lifts an automatic exclusion but never a manual one.
             let manually_disabled = alias.is_manually_disabled();
             alias.exp_date = Some(exp_date);
@@ -1011,14 +996,15 @@ pub async fn csv_patch_batch_update_credentials(
     let (file_path, mut aliases) = csv_read_inputs_from_path(input_type, csv_path)
         .map_err(|err| TuliproxError::ConfigInput(format!("{err}")))
         .await?;
-    let name_matches = aliases.iter().any(|alias| &alias.name == account_name);
-    let credential_pairs = [(old_username, old_password), (new_username, new_password)];
+    // The main account of a batch keeps the name of its input, not of its row, so the name often matches nothing.
+    // Then exactly one row changes: a parked row further down can still hold the old credentials.
+    let row = aliases
+        .iter()
+        .position(|alias| &alias.name == account_name)
+        .or_else(|| aliases.iter().position(|alias| csv_alias_has_credentials(alias, new_username, new_password)))
+        .or_else(|| aliases.iter().position(|alias| csv_alias_has_credentials(alias, old_username, old_password)));
 
-    for alias in &mut aliases {
-        if !csv_alias_matches_account(alias, account_name, name_matches, &credential_pairs) {
-            continue;
-        }
-
+    if let Some(alias) = row.and_then(|row| aliases.get_mut(row)) {
         alias.username = Some(new_username.to_string());
         alias.password = Some(new_password.to_string());
         if !alias.is_manually_disabled() {
