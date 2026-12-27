@@ -301,12 +301,369 @@
     justify-content: flex-start;
     min-height: size.$web-player-touch-height;
   }
+
+  // The Games/Tables switch over the league chips.
+  &__view-switch {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--gap-default);
+    padding: var(--padding-small) var(--padding-larger) 0;
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+
+    &-label--idle {
+      color: var(--modest-text-color);
+      font-weight: 400;
+    }
+  }
+
+  &__empty {
+    color: var(--modest-text-color);
+    padding: var(--padding-default);
+  }
+
+  // A team name that opens the season reads as text, also over the stretched card button.
+  &__team-open-wrap {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  &__team-open.tp__text-button {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    max-height: none;
+    justify-content: flex-start;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    backdrop-filter: none;
+    color: inherit;
+    font: inherit;
+    font-weight: 400;
+    text-align: start;
+    overflow: hidden;
+
+    > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: 2px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover,
+      &:focus {
+        background: transparent;
+        color: inherit;
+        outline: none;
+      }
+
+      &:focus-visible {
+        outline: 2px solid var(--input-focus-border-color);
+        outline-offset: 2px;
+      }
+    }
+  }
+
+  &__team-name-full {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-size-norm);
+  }
+
+  // The abbreviation stands in for the name on small screens; the name stays readable.
+  &__team-abbr {
+    display: none;
+    flex: 0 0 auto;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  &__standings {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-larger);
+    min-width: 0;
+
+    &-group {
+      min-width: 0;
+    }
+
+    // The stat columns scroll sideways in here; the page itself never does.
+    &-block {
+      max-width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border-color);
+      border-radius: var(--border-radius);
+      background-color: var(--card-background-color);
+      scrollbar-width: thin;
+    }
+
+    &-table {
+      --sports-note-w: 0.35rem;
+      --sports-rank-w: 3rem;
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-variant-numeric: tabular-nums;
+
+      thead {
+        th {
+          position: sticky;
+          top: 0;
+          z-index: 4;
+          padding: var(--padding-mini);
+          background-color: var(--table-header-background-color);
+          box-shadow: inset 0 -1px 0 var(--border-color);
+          font-size: var(--font-size-sm);
+          text-align: start;
+          white-space: nowrap;
+        }
+      }
+
+      tbody {
+        td {
+          padding: var(--padding-mini);
+          border-block-end: 1px solid var(--border-color);
+          vertical-align: middle;
+        }
+
+        tr:nth-child(even) {
+          background-color: var(--table-alternate-background-color);
+        }
+
+        tr.tp__web-player-sports__standings-row--favourite {
+          background-color: var(--menu-item-hover-background-color);
+        }
+      }
+    }
+
+    &-note-cell {
+      box-sizing: border-box;
+      width: var(--sports-note-w);
+      min-width: var(--sports-note-w);
+      padding-inline: 0;
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 2;
+      background-color: var(--card-background-color);
+    }
+
+    &-rank-cell {
+      box-sizing: border-box;
+      width: var(--sports-rank-w);
+      min-width: var(--sports-rank-w);
+      position: sticky;
+      inset-inline-start: var(--sports-note-w);
+      z-index: 2;
+      background-color: var(--card-background-color);
+    }
+
+    &-team-cell {
+      min-width: 12rem;
+      max-width: 18rem;
+      position: sticky;
+      inset-inline-start: calc(var(--sports-note-w) + var(--sports-rank-w));
+      z-index: 2;
+      background-color: var(--card-background-color);
+    }
+
+    // Stuck cells keep the striping and the favourite marking under them.
+    tbody {
+      tr:nth-child(even) {
+        .tp__web-player-sports__standings-note-cell,
+        .tp__web-player-sports__standings-rank-cell,
+        .tp__web-player-sports__standings-team-cell {
+          background-color: var(--table-alternate-background-color);
+        }
+      }
+
+      tr.tp__web-player-sports__standings-row--favourite {
+        .tp__web-player-sports__standings-note-cell,
+        .tp__web-player-sports__standings-rank-cell,
+        .tp__web-player-sports__standings-team-cell {
+          background-color: var(--menu-item-hover-background-color);
+        }
+      }
+    }
+
+    thead {
+      .tp__web-player-sports__standings-note-cell,
+      .tp__web-player-sports__standings-rank-cell,
+      .tp__web-player-sports__standings-team-cell {
+        background-color: var(--table-header-background-color);
+      }
+    }
+
+    &-num {
+      text-align: end;
+      white-space: nowrap;
+    }
+
+    &-team {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-default);
+      min-width: 0;
+    }
+
+    &-legend {
+      display: flex;
+      flex-flow: row wrap;
+      gap: var(--gap-small) var(--gap-larger);
+      margin: 0;
+      padding: var(--padding-small) var(--padding-micro) 0;
+      list-style: none;
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+
+      li {
+        display: flex;
+        align-items: center;
+        gap: var(--gap-small);
+      }
+
+      &-swatch {
+        flex: 0 0 auto;
+        width: 0.7rem;
+        height: 0.7rem;
+        border: 1px solid var(--border-color);
+        border-radius: var(--border-radius-small);
+      }
+    }
+
+    &-updated {
+      margin: 0;
+      padding-block-start: var(--padding-small);
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+      font-variant-numeric: tabular-nums;
+    }
+  }
+
+  &__season {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    min-width: 0;
+
+    &-head {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-default);
+      min-width: 0;
+    }
+
+    &-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      margin: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: var(--font-size-lg);
+    }
+
+    &-bye {
+      margin: 0;
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+    }
+
+    &-month {
+      margin-block-start: var(--margin-default);
+
+      &-title {
+        margin: 0 0 var(--margin-default);
+        font-size: var(--font-size-md);
+      }
+    }
+
+    &-games {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      border: 1px solid var(--border-color);
+      border-radius: var(--border-radius);
+      background-color: var(--card-background-color);
+      overflow: hidden;
+    }
+
+    &-game {
+      display: grid;
+      grid-template-columns: minmax(9rem, auto) minmax(0, 1fr) 3.5rem 5rem 5rem;
+      align-items: center;
+      gap: var(--gap-default);
+      min-height: size.$web-player-touch-height;
+      padding: var(--padding-mini) var(--padding-default);
+      box-sizing: border-box;
+
+      &:not(:last-child) {
+        border-block-end: 1px solid var(--border-color);
+      }
+    }
+
+    &-when {
+      font-size: var(--font-size-sm);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    &-opponent {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-default);
+      min-width: 0;
+
+      &-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+
+    &-side {
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+      white-space: nowrap;
+    }
+
+    &-score {
+      text-align: end;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    &-state {
+      text-align: end;
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+      white-space: nowrap;
+    }
+  }
 }
 
 @media (max-width: size.$mobile-breakpoint) {
   .tp__web-player-sports {
     &__leagues,
-    &__days {
+    &__days,
+    &__view-switch {
       padding-inline: var(--padding-default);
     }
 
@@ -316,6 +673,53 @@
 
     &__cards {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    // On a phone the table cell shows the abbreviation; the name stays for screen readers.
+    &__team-abbr {
+      display: inline;
+    }
+
+    &__team-name-full,
+    &__standings-team .tp__web-player-sports__team-open > span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    &__standings-team-cell {
+      min-width: 10rem;
+    }
+
+    &__season-game {
+      grid-template-columns: minmax(0, 1fr) 3.5rem 4.5rem;
+      grid-template-areas:
+        'when opponent side'
+        'when opponent score'
+        'when opponent state';
+
+      .tp__web-player-sports__season-when {
+        grid-area: when;
+      }
+
+      .tp__web-player-sports__season-opponent {
+        grid-area: opponent;
+      }
+
+      .tp__web-player-sports__season-side {
+        grid-area: side;
+      }
+
+      .tp__web-player-sports__season-score {
+        grid-area: score;
+      }
+
+      .tp__web-player-sports__season-state {
+        grid-area: state;
+      }
     }
   }
 }

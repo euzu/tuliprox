@@ -5,13 +5,21 @@ use super::{
 use crate::{
     app::components::{AppIcon, TextButton},
     i18n::{use_translation, YewI18n},
-    services::SportsEvent,
+    services::{SportsEvent, SportsLeague},
 };
 use yew::prelude::*;
 
 /// One team whose star was clicked: its stable key, display name and league code for the shelf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamStar {
+    pub id: String,
+    pub name: String,
+    pub league: String,
+}
+
+/// One team whose name was clicked: its stable key, display name and league code for the season view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamOpen {
     pub id: String,
     pub name: String,
     pub league: String,
@@ -28,6 +36,9 @@ pub struct SportsCardProps {
     pub locale: String,
     pub on_activate: Callback<SportsEvent>,
     pub on_toggle_team: Callback<TeamStar>,
+    /// Opens the season of a team when its name is clicked; absent keeps the names as text.
+    #[prop_or_default]
+    pub on_open_team: Option<Callback<TeamOpen>>,
 }
 
 fn team_logo_url(event: &SportsEvent, home: bool) -> Option<String> {
@@ -72,6 +83,42 @@ pub(super) fn TeamLogo(props: &TeamLogoProps) -> Html {
     }
 }
 
+/// The star button of one team, shared by the cards, the tables and the season view.
+/// A team without a stable key has no star.
+pub(super) fn favourite_star(
+    translate: &YewI18n,
+    id: Option<&str>,
+    name: &str,
+    league: &str,
+    favourite: bool,
+    button_name: String,
+    on_toggle_team: Callback<TeamStar>,
+) -> Html {
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return Html::default();
+    };
+    let label = if favourite {
+        translate.t("LABEL.WEB_PLAYER_REMOVE_FAVOURITE_TEAM").replace("{team}", name)
+    } else {
+        translate.t("LABEL.WEB_PLAYER_ADD_FAVOURITE_TEAM").replace("{team}", name)
+    };
+    let star = TeamStar { id: id.to_string(), name: name.to_string(), league: league.to_string() };
+    let onclick = Callback::from(move |_: String| on_toggle_team.emit(star.clone()));
+    let icon = if favourite { "Star" } else { "StarOutline" };
+    let class = classes!("tp__web-player-sports__star", favourite.then_some("active")).to_string();
+    html! {
+        <TextButton
+            name={button_name}
+            {icon}
+            title=""
+            {class}
+            aria_label={Some(label)}
+            aria_pressed={Some(favourite.to_string())}
+            {onclick}
+        />
+    }
+}
+
 fn star_button(
     translate: &YewI18n,
     event: &SportsEvent,
@@ -83,30 +130,16 @@ fn star_button(
     let Some(team) = team.as_ref() else {
         return Html::default();
     };
-    let Some(id) = team.id.as_deref().filter(|id| !id.is_empty()) else {
-        return Html::default();
-    };
-    let name = if favourite {
-        translate.t("LABEL.WEB_PLAYER_REMOVE_FAVOURITE_TEAM").replace("{team}", &team.name)
-    } else {
-        translate.t("LABEL.WEB_PLAYER_ADD_FAVOURITE_TEAM").replace("{team}", &team.name)
-    };
-    let star = TeamStar { id: id.to_string(), name: team.name.clone(), league: event.league.clone() };
-    let onclick = Callback::from(move |_: String| on_toggle_team.emit(star.clone()));
-    let icon = if favourite { "Star" } else { "StarOutline" };
     let side = if home { "home" } else { "away" };
-    let class = classes!("tp__web-player-sports__star", favourite.then_some("active")).to_string();
-    html! {
-        <TextButton
-            name={format!("team-star-{side}-{}", event.id)}
-            {icon}
-            title=""
-            {class}
-            aria_label={Some(name)}
-            aria_pressed={Some(favourite.to_string())}
-            {onclick}
-        />
-    }
+    favourite_star(
+        translate,
+        team.id.as_deref(),
+        &team.name,
+        &event.league,
+        favourite,
+        format!("team-star-{side}-{}", event.id),
+        on_toggle_team,
+    )
 }
 
 fn header_end_text(translate: &YewI18n, event: &SportsEvent, locale: &str) -> String {
@@ -125,16 +158,37 @@ fn team_row(
     home: bool,
     favourite: bool,
     on_toggle_team: Callback<TeamStar>,
+    on_open_team: &Option<Callback<TeamOpen>>,
 ) -> Html {
     let team = if home { &event.home } else { &event.away };
     let Some(team) = team.as_ref() else {
         return Html::default();
     };
     let score = team.score.map_or_else(String::new, |score| score.to_string());
+    let side = if home { "home" } else { "away" };
+    let team_id = team.id.as_deref().filter(|id| !id.is_empty());
+    let name_html = match (on_open_team.clone(), team_id) {
+        (Some(on_open), Some(id)) => {
+            let opened = TeamOpen { id: id.to_string(), name: team.name.clone(), league: event.league.clone() };
+            let onclick = Callback::from(move |_: String| on_open.emit(opened.clone()));
+            html! {
+                <span class="tp__web-player-sports__team-open-wrap" data-season-open-key={id.to_string()}>
+                    <TextButton
+                        name={format!("team-open-{side}-{}", event.id)}
+                        title={team.name.clone()}
+                        class="tp__web-player-sports__team-open"
+                        aria_label={Some(team.name.clone())}
+                        {onclick}
+                    />
+                </span>
+            }
+        }
+        _ => html! { <span class="tp__web-player-sports__team-name">{ &team.name }</span> },
+    };
     html! {
         <div class="tp__web-player-sports__team">
             <TeamLogo url={team_logo_url(event, home)} name={team.name.clone()} />
-            <span class="tp__web-player-sports__team-name">{ &team.name }</span>
+            { name_html }
             <span class="tp__web-player-sports__score">{ score }</span>
             { star_button(translate, event, home, favourite, on_toggle_team) }
         </div>
@@ -163,8 +217,8 @@ pub fn SportsCard(props: &SportsCardProps) -> Html {
     let body = if is_two_sided(event) {
         html! {
             <>
-                { team_row(&translate, event, true, props.home_favourite, props.on_toggle_team.clone()) }
-                { team_row(&translate, event, false, props.away_favourite, props.on_toggle_team.clone()) }
+                { team_row(&translate, event, true, props.home_favourite, props.on_toggle_team.clone(), &props.on_open_team) }
+                { team_row(&translate, event, false, props.away_favourite, props.on_toggle_team.clone(), &props.on_open_team) }
             </>
         }
     } else {
@@ -202,5 +256,53 @@ pub fn SportsCard(props: &SportsCardProps) -> Html {
                 <span>{ channel_text(&translate, event) }</span>
             </div>
         </article>
+    }
+}
+
+/// The league chip row shared by the games and the tables view; only the games view offers All.
+pub(super) fn league_chip_row(
+    translate: &YewI18n,
+    chips: &[SportsLeague],
+    selected: Option<&str>,
+    include_all: bool,
+    on_click: &Callback<Option<String>>,
+) -> Html {
+    if chips.is_empty() {
+        return Html::default();
+    }
+    let all_selected = include_all && selected.is_none();
+    let on_all = on_click.clone();
+    html! {
+        <div class="tp__web-player-sports__leagues" role="group" aria-label={translate.t("LABEL.WEB_PLAYER_SPORTS")}>
+            if include_all {
+                <button
+                    type="button"
+                    class={classes!("tp__web-player-sports__chip", all_selected.then_some("tp__web-player-sports__chip--active"))}
+                    aria-pressed={all_selected.to_string()}
+                    onclick={Callback::from(move |_: MouseEvent| on_all.emit(None))}
+                >
+                    <span>{ translate.t("LABEL.ALL") }</span>
+                </button>
+            }
+            { for chips.iter().map(|league| {
+                let is_selected = selected == Some(league.code.as_str());
+                let on_chip = on_click.clone();
+                let code = league.code.clone();
+                html! {
+                    <button
+                        type="button"
+                        key={league.code.clone()}
+                        class={classes!("tp__web-player-sports__chip", is_selected.then_some("tp__web-player-sports__chip--active"))}
+                        aria-pressed={is_selected.to_string()}
+                        onclick={Callback::from(move |_: MouseEvent| on_chip.emit(Some(code.clone())))}
+                    >
+                        if let Some(logo) = league.logo.as_deref().map(str::trim).filter(|logo| !logo.is_empty()) {
+                            <TeamLogo url={Some(logo.to_string())} name={league.short_label().to_string()} />
+                        }
+                        <span>{ league.short_label().to_string() }</span>
+                    </button>
+                }
+            }) }
+        </div>
     }
 }

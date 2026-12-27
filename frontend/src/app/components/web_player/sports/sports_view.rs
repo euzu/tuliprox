@@ -4,14 +4,16 @@ use super::{
         titles::PlayRequest,
         WebPlayerWatching,
     },
-    card::{SportsCard, TeamLogo, TeamStar},
+    card::{league_chip_row, SportsCard, TeamOpen, TeamStar},
     model::{
         channel_line, chip_leagues, error_blocked_until, group_events, is_two_sided, league_request_for_chip,
         playable_channels, plugin_today, refresh_due, sports_days, ChannelLine, DayLoadGuard, SportsDay,
     },
+    season_view::TeamSeasonView,
+    standings_view::StandingsView,
 };
 use crate::{
-    app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton},
+    app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton, ToggleSwitch},
     hooks::use_service_context,
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{PlayerEventsRequest, SportsEventsAnswer, SportsLeague, TeamWriteError, WebSportsService},
@@ -25,6 +27,7 @@ use std::{
     collections::HashSet,
     rc::Rc,
 };
+use wasm_bindgen::JsCast;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 use yew::{platform::spawn_local, prelude::*};
@@ -320,10 +323,29 @@ fn spawn_boot(ctx: LoadContext, set_day: UseStateSetter<Option<SportsDay>>) {
     });
 }
 
+/// Which of the two page views is shown: the day games, or the league tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SportsTab {
+    Games,
+    Tables,
+}
+
+#[derive(Properties, Clone, PartialEq)]
+pub struct WebPlayerSportsProps {
+    /// Whether the capabilities list the standings method; without it the page has no switch.
+    #[prop_or_default]
+    pub standings_available: bool,
+    /// Whether the capabilities list the team season method; without it team names stay text.
+    #[prop_or_default]
+    pub season_available: bool,
+}
+
 /// Sports page of the web player: league chips, the plugin's days, then the events of the
 /// shown day in Live, Later and Finished groups. Playback covers the page like on home.
+/// With the standings method listed, a switch offers the league tables instead, and a team
+/// name opens the season of that team inside the page.
 #[component]
-pub fn WebPlayerSports() -> Html {
+pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
     let translate = use_translation();
     let locale = use_active_locale();
     let services = use_service_context();
@@ -331,6 +353,12 @@ pub fn WebPlayerSports() -> Html {
     let board = use_reducer(Board::default);
     let selected_day = use_state(|| None::<SportsDay>);
     let selected_league = use_state(|| None::<String>);
+    let view_tab = use_state(|| SportsTab::Games);
+    let season_open = use_state(|| None::<TeamOpen>);
+    let scroll_ref = use_node_ref();
+    let saved_scroll_top = use_mut_ref(|| 0);
+    let saved_focus_key = use_mut_ref(|| None::<String>);
+    let was_season_open = use_mut_ref(|| false);
     let playing = use_state(|| None::<PlayRequest>);
     let choose_event = use_state(|| None::<Rc<crate::services::SportsEvent>>);
     let team_model = use_mut_ref(ToggleModel::<String>::new);
@@ -517,6 +545,60 @@ pub fn WebPlayerSports() -> Html {
             }
         })
     };
+    let on_open_team = {
+        let set_season = season_open.setter();
+        let scroll = scroll_ref.clone();
+        let saved_top = saved_scroll_top.clone();
+        let saved_key = saved_focus_key.clone();
+        Callback::from(move |team: TeamOpen| {
+            if let Some(box_el) = scroll.cast::<web_sys::HtmlElement>() {
+                *saved_top.borrow_mut() = box_el.scroll_top();
+            }
+            *saved_key.borrow_mut() = Some(team.id.clone());
+            set_season.set(Some(team));
+        })
+    };
+    let on_season_back = {
+        let set_season = season_open.setter();
+        Callback::from(move |()| set_season.set(None))
+    };
+    {
+        // Closing the season puts the page back where it was: scroll place and focus.
+        let (scroll, saved_top, saved_key, was_open) =
+            (scroll_ref.clone(), saved_scroll_top.clone(), saved_focus_key.clone(), was_season_open.clone());
+        use_effect_with(season_open.is_some(), move |&is_open| {
+            let was_open_before = *was_open.borrow();
+            *was_open.borrow_mut() = is_open;
+            if was_open_before && !is_open {
+                if let Some(box_el) = scroll.cast::<web_sys::HtmlElement>() {
+                    box_el.set_scroll_top(*saved_top.borrow());
+                    if let Some(key) = saved_key.borrow().clone() {
+                        let selector = format!("[data-season-open-key=\"{key}\"]");
+                        if let Ok(Some(wrap)) = box_el.query_selector(&selector) {
+                            if let Ok(Some(button)) = wrap.query_selector("button") {
+                                if let Ok(button) = button.dyn_into::<web_sys::HtmlElement>() {
+                                    let _ = button.focus();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            || ()
+        });
+    }
+    let on_tab_change = {
+        let set_tab = view_tab.setter();
+        Callback::from(move |tables: bool| set_tab.set(if tables { SportsTab::Tables } else { SportsTab::Games }))
+    };
+    let on_tables_league = {
+        let set_league = selected_league.setter();
+        Callback::from(move |code: Option<String>| {
+            if let Some(code) = code {
+                set_league.set(Some(code));
+            }
+        })
+    };
     let on_back = {
         let set_playing = playing.setter();
         Callback::from(move |()| set_playing.set(None))
@@ -543,6 +625,8 @@ pub fn WebPlayerSports() -> Html {
     let groups = shown_answer
         .map(|answer| group_events(&answer.events, selected_league.as_deref(), &favourite_ids))
         .unwrap_or_default();
+
+    let card_open_team = props.season_available.then_some(on_open_team.clone());
 
     let content = if board_snapshot.status == BoardStatus::Failed && shown_answer.is_none() {
         html! {
@@ -594,6 +678,7 @@ pub fn WebPlayerSports() -> Html {
                                             locale={locale.code.clone()}
                                             on_activate={on_activate_card.clone()}
                                             on_toggle_team={on_toggle_team.clone()}
+                                            on_open_team={card_open_team.clone()}
                                             {event}
                                         />
                                     }
@@ -606,42 +691,73 @@ pub fn WebPlayerSports() -> Html {
         }
     };
 
-    let league_chips = if board_snapshot.chips.is_empty() {
+    let in_season = season_open.is_some();
+    let effective_league =
+        (*selected_league).clone().or_else(|| board_snapshot.chips.first().map(|league| league.code.clone()));
+    let league_chips = if in_season {
         Html::default()
+    } else if *view_tab == SportsTab::Tables {
+        league_chip_row(&translate, &board_snapshot.chips, effective_league.as_deref(), false, &on_tables_league)
     } else {
-        let all_selected = selected_league.is_none();
-        let on_all = on_league_click.clone();
+        league_chip_row(&translate, &board_snapshot.chips, selected_league.as_deref(), true, &on_league_click)
+    };
+
+    let view_switch = if props.standings_available && !in_season {
+        let tables = *view_tab == SportsTab::Tables;
         html! {
-            <div class="tp__web-player-sports__leagues" role="group" aria-label={translate.t("LABEL.WEB_PLAYER_SPORTS")}>
-                <button
-                    type="button"
-                    class={classes!("tp__web-player-sports__chip", all_selected.then_some("tp__web-player-sports__chip--active"))}
-                    aria-pressed={all_selected.to_string()}
-                    onclick={Callback::from(move |_: MouseEvent| on_all.emit(None))}
-                >
-                    <span>{ translate.t("LABEL.ALL") }</span>
-                </button>
-                { for board_snapshot.chips.iter().map(|league| {
-                    let selected = selected_league.as_deref() == Some(league.code.as_str());
-                    let on_click = on_league_click.clone();
-                    let code = league.code.clone();
-                    html! {
-                        <button
-                            type="button"
-                            key={league.code.clone()}
-                            class={classes!("tp__web-player-sports__chip", selected.then_some("tp__web-player-sports__chip--active"))}
-                            aria-pressed={selected.to_string()}
-                            onclick={Callback::from(move |_: MouseEvent| on_click.emit(Some(code.clone())))}
-                        >
-                            if let Some(logo) = league.logo.as_deref().map(str::trim).filter(|logo| !logo.is_empty()) {
-                                <TeamLogo url={Some(logo.to_string())} name={league.short_label().to_string()} />
-                            }
-                            <span>{ league.short_label().to_string() }</span>
-                        </button>
-                    }
-                }) }
+            <div class="tp__web-player-sports__view-switch">
+                <span class={classes!(tables.then_some("tp__web-player-sports__view-switch-label--idle"))}>
+                    { translate.t("LABEL.WEB_PLAYER_SPORTS_GAMES") }
+                </span>
+                <ToggleSwitch
+                    value={tables}
+                    aria_label={Some(translate.t("LABEL.WEB_PLAYER_SPORTS_SHOW_TABLES"))}
+                    on_change={on_tab_change.clone()}
+                />
+                <span class={classes!((!tables).then_some("tp__web-player-sports__view-switch-label--idle"))}>
+                    { translate.t("LABEL.WEB_PLAYER_SPORTS_TABLES") }
+                </span>
             </div>
         }
+    } else {
+        Html::default()
+    };
+
+    let season_view = match &*season_open {
+        Some(open) => {
+            let favourite = favourite_ids.contains(&open.id);
+            html! {
+                <TeamSeasonView
+                    team_id={open.id.clone()}
+                    team_name={open.name.clone()}
+                    league={open.league.clone()}
+                    {favourite}
+                    locale={locale.code.clone()}
+                    service={(*service).clone()}
+                    scroll_container={scroll_ref.clone()}
+                    on_toggle_team={on_toggle_team.clone()}
+                    on_back={on_season_back.clone()}
+                />
+            }
+        }
+        None => Html::default(),
+    };
+
+    let standings_block = if props.standings_available {
+        html! {
+            <StandingsView
+                active={!in_season && *view_tab == SportsTab::Tables}
+                effective_league={effective_league.clone()}
+                visible={*document_visible}
+                locale={locale.code.clone()}
+                favourite_ids={Rc::new(favourite_ids.clone())}
+                service={(*service).clone()}
+                on_toggle_team={on_toggle_team.clone()}
+                on_open_team={card_open_team.clone()}
+            />
+        }
+    } else {
+        Html::default()
     };
 
     let day_chips = if board_snapshot.days.is_empty() {
@@ -725,14 +841,29 @@ pub fn WebPlayerSports() -> Html {
         None => Html::default(),
     };
 
+    let show_days = !in_season && *view_tab == SportsTab::Games;
     html! {
         <div class="tp__web-player-page">
             <div class="tp__web-player-page__catalog" hidden={playing.is_some()}>
                 <div class="tp__web-player-sports">
+                    { view_switch }
                     { league_chips }
-                    { day_chips }
-                    <div class="tp__web-player-sports__scroll">
-                        { content }
+                    if show_days {
+                        { day_chips }
+                    }
+                    <div class="tp__web-player-sports__scroll" ref={scroll_ref.clone()}>
+                        if in_season {
+                            { season_view }
+                        } else {
+                            <div hidden={*view_tab == SportsTab::Tables}>
+                                { content }
+                            </div>
+                            if props.standings_available {
+                                <div hidden={*view_tab == SportsTab::Games}>
+                                    { standings_block }
+                                </div>
+                            }
+                        }
                     </div>
                 </div>
                 { dialog }

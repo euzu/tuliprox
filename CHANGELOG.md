@@ -7,7 +7,10 @@
   moved to another target keeps them; a deleted user loses them. The new **Sports** page of the web player shows the
   Matchday events of a day when the capabilities list `get-player-events` for the user: league chips, the plugin's days
   from yesterday to five days ahead, and the events under Live, Later and Finished with favourite teams first. A star
-  saves or removes a team at once; the home page shows a *Live sports* row behind *On TV now*.
+  saves or removes a team at once; the home page shows a *Live sports* row behind *On TV now*. When the capabilities
+  also list `get-player-standings`, a *Games*/*Tables* switch heads the page: the cached table of the chosen league in
+  its provider groups, with the note legend and the update time and a star per row as on the cards. A team name in a
+  table or on a card opens the team's season inside the page when `get-player-team-season` is listed too.
 - **Matchday player answer with league list and team keys.** `get-player-events` now lists every league it reads under
   `leagues` (code, name, short name and logo, also for a league without an event in the range) and carries the stable team
   key as the `id` of `home` and `away`. The same club keys alike in its league and in a cup.
