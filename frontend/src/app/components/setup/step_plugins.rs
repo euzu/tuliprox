@@ -40,6 +40,7 @@ pub fn PluginsStep() -> Html {
                     <PluginSlot slot={PluginSlotDto::SetupWizardStep} />
                 </div>
                 <div class="tp__config-view__toolbar tp__form-page__toolbar">
+                    <super::ModeSwitchButton />
                     <TextButton
                         name="setup_plugins_previous"
                         icon="ArrowLeft"

@@ -69,6 +69,7 @@ mod scheduled_task_failure;
 mod search_fields;
 mod search_request;
 mod server_lifecycle;
+mod setup;
 mod short_epg;
 pub mod stalker;
 pub mod stalker_item;
@@ -114,8 +115,8 @@ pub use self::{
     playlist_request::*, playlist_update_run::*, playlist_update_status::*, plugin::*, plugin_import_progress::*,
     plugin_update_event::*, plugins_dto::*, plugins_marketplace_dto::*, plugins_updates_dto::*, processing_order::*,
     progress::*, provider_fetch_failure::*, provider_pool::*, recording::*, recording_math::*, regex_cache::*,
-    resource::*, scheduled_task_failure::*, search_fields::*, search_request::*, server_lifecycle::*, short_epg::*,
-    stalker::*, stalker_item::*, stats::*, status_check::*, stream_history::*, stream_history_record::*,
+    resource::*, scheduled_task_failure::*, search_fields::*, search_request::*, server_lifecycle::*, setup::*,
+    short_epg::*, stalker::*, stalker_item::*, stats::*, status_check::*, stream_history::*, stream_history_record::*,
     stream_info::*, stream_meter::*, stream_probe_failure::*, stream_properties::*, strm_export_style::*,
     system_info::*, target_analytics::*, target_bouquet::*, target_type::*, transfer::*, tv_channels::*,
     ui_playlist_item::*, user_command::*, user_failover::*, user_id::*, user_lifecycle::*, user_stream::*, uuidtype::*,

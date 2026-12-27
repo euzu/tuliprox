@@ -38,7 +38,30 @@ services:
       start_period: 10s
 ```
 
-Open the Web UI afterward and continue with the configuration.
+Open `http://<your-host>:8901` afterward. Without a configuration the server shows the setup wizard.
+
+### Setup wizard
+
+*Easy* mode is the short way:
+
+1. **Welcome**: name and password of the administrator of the Web UI.
+2. **Source**: an Xtream account, an M3U address or a Stalker portal, and optionally the address of a TV guide.
+   **Test source** asks the provider once and tells whether the address and the login work. A Stalker portal can need a
+   few requests until its address is found.
+3. **Player access**: name and password for your player, and the address the player uses to reach the server. The
+   address of the page you have open is filled in. If that is `localhost`, enter the IP address or the domain of the
+   server, because `localhost` works only on the same computer. Behind a reverse proxy, enter its public protocol,
+   host and port; an address with a path needs *Expert* mode.
+4. **Finish**: saves the configuration. The server starts normally and loads the playlist once. The page then shows
+   the Xtream login, the M3U address and the guide address for your player.
+
+*Expert* mode goes through every setting. You can change the mode at any time, your entries stay. The way back to
+*Easy* is offered as long as there is not more than one Xtream, M3U or Stalker source without aliases, one
+target and one player user.
+
+*Easy* mode also adds a daily playlist update at a random time between 3 and 6 o'clock server time; the last step
+shows it. You can change it in the settings. *Expert* mode adds only the
+[schedules](configuration/config.md#4-schedules-schedules) you enter.
 
 ### First configuration steps
 

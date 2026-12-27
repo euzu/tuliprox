@@ -38,6 +38,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tower_http::{
@@ -66,7 +67,7 @@ pub struct SetupCompleteRequestDto {
     pub web_users: Vec<SetupWebUserCredentialDto>,
 }
 
-struct SetupModeState {
+pub(super) struct SetupModeState {
     draft: Arc<RwLock<AppConfigDto>>,
     home_path: String,
     output_dir: PathBuf,
@@ -78,6 +79,35 @@ struct SetupModeState {
     missing_files: Arc<Vec<String>>,
     completed: AtomicBool,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    source_test_lock: Arc<Mutex<()>>,
+}
+
+impl SetupModeState {
+    pub(super) fn try_acquire_source_test(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.source_test_lock).try_lock_owned().ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_state(
+        web_dir: PathBuf,
+        output_dir: &FsPath,
+        shutdown_tx: Option<oneshot::Sender<()>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            draft: Arc::new(RwLock::new(AppConfigDto::default())),
+            home_path: output_dir.to_string_lossy().to_string(),
+            output_dir: output_dir.to_path_buf(),
+            config_file_path: output_dir.join("config.yml"),
+            source_file_path: output_dir.join("source.yml"),
+            api_proxy_file_path: output_dir.join("api-proxy.yml"),
+            user_file_path: output_dir.join("user.txt"),
+            web_dir,
+            missing_files: Arc::new(Vec::new()),
+            completed: AtomicBool::new(false),
+            shutdown_tx: Mutex::new(shutdown_tx),
+            source_test_lock: Arc::new(Mutex::new(())),
+        })
+    }
 }
 
 fn detect_machine_ip() -> Option<String> {
@@ -871,7 +901,7 @@ async fn setup_complete_inner(
     }
 
     axum::Json(json!({
-        "message": "Setup completed successfully. Restart the application to continue."
+        "message": "Setup completed successfully. The server is starting."
     }))
     .into_response()
 }
@@ -910,7 +940,7 @@ fn create_compression_layer() -> tower_http::compression::CompressionLayer<impl 
         .compress_when(predicate)
 }
 
-fn setup_router(state: Arc<SetupModeState>) -> Router {
+pub(super) fn setup_router(state: Arc<SetupModeState>) -> Router {
     let web_dir = state.web_dir.clone();
     Router::new()
         .route("/healthcheck", axum::routing::get(setup_healthcheck))
@@ -925,7 +955,8 @@ fn setup_router(state: Arc<SetupModeState>) -> Router {
             Router::new()
                 .route("/config", axum::routing::get(setup_get_config))
                 .route("/config/apiproxy", axum::routing::get(setup_get_api_proxy))
-                .route("/setup/complete", axum::routing::post(setup_complete)),
+                .route("/setup/complete", axum::routing::post(setup_complete))
+                .route("/setup/test-source", axum::routing::post(super::setup_source_test::test_source)),
         )
         .route("/api/{*path}", axum::routing::get(api_not_found))
         .route("/ws", axum::routing::get(api_not_found))
@@ -948,7 +979,17 @@ fn setup_router(state: Arc<SetupModeState>) -> Router {
         .with_state(state)
 }
 
+const SETUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -> Result<(), TuliproxError> {
+    start_setup_server_with_shutdown_timeout(paths, missing_files, SETUP_SHUTDOWN_TIMEOUT).await
+}
+
+async fn start_setup_server_with_shutdown_timeout(
+    paths: &ConfigPaths,
+    missing_files: &[String],
+    shutdown_timeout: Duration,
+) -> Result<(), TuliproxError> {
     let draft = build_initial_draft(paths).await;
     let (host, port, web_root) = setup_bind_values(&draft, paths.home_path.as_str());
     let web_dir = resolve_setup_web_dir(&web_root, paths.home_path.as_str()).ok_or_else(|| {
@@ -968,6 +1009,7 @@ pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -
         missing_files: Arc::new(missing_files.to_vec()),
         completed: AtomicBool::new(false),
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
+        source_test_lock: Arc::new(Mutex::new(())),
     });
 
     info!("Setup mode enabled.");
@@ -981,13 +1023,36 @@ pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -
         .await
         .map_err(|err| TuliproxError::Server(format!("Failed to bind setup server to {host}:{port}: {err}")))?;
 
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+    run_setup_server(listener, router, shutdown_rx, shutdown_timeout).await
+}
+
+pub(super) async fn run_setup_server(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown_rx: oneshot::Receiver<()>,
+    shutdown_timeout: Duration,
+) -> Result<(), TuliproxError> {
+    let (closing_tx, closing_rx) = oneshot::channel::<()>();
+    let serve = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
-        })
-        .await
-        .map_err(|err| TuliproxError::Server(format!("Setup server error: {err}")))?;
-    Ok(())
+            let _ = closing_tx.send(());
+        });
+    // The limit counts from the end of the setup: an idle keep-alive connection must not hold the port.
+    // Dropping the serve future drops the listener.
+    let overdue = async {
+        let _ = closing_rx.await;
+        tokio::time::sleep(shutdown_timeout).await;
+    };
+    tokio::select! {
+        result = async { serve.await } => {
+            result.map_err(|err| TuliproxError::Server(format!("Setup server error: {err}")))
+        }
+        () = overdue => {
+            warn!("Setup mode: open connections did not end within {shutdown_timeout:?}, closing the setup server");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1061,6 +1126,7 @@ mod tests {
             missing_files: Arc::new(Vec::new()),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(None),
+            source_test_lock: Arc::new(Mutex::new(())),
         });
         let router = setup_router(state);
         for file in files {
@@ -1120,6 +1186,7 @@ mod tests {
             missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            source_test_lock: Arc::new(Mutex::new(())),
         });
 
         let req = SetupCompleteRequestDto {
@@ -1159,6 +1226,7 @@ mod tests {
             missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(None),
+            source_test_lock: Arc::new(Mutex::new(())),
         });
         let req = SetupCompleteRequestDto {
             app_config: AppConfigDto::default(),
@@ -1193,6 +1261,7 @@ mod tests {
             missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            source_test_lock: Arc::new(Mutex::new(())),
         });
 
         let mut app_config = AppConfigDto::default();
@@ -1240,6 +1309,7 @@ mod tests {
             missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            source_test_lock: Arc::new(Mutex::new(())),
         });
 
         let mut app_config = AppConfigDto::default();
@@ -1285,6 +1355,7 @@ mod tests {
             missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            source_test_lock: Arc::new(Mutex::new(())),
         });
 
         let mut app_config = AppConfigDto::default();

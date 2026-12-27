@@ -363,20 +363,7 @@ async fn main() {
         info!("Build time: {bts}");
     }
 
-    if args.server {
-        let missing_files = missing_required_setup_files(&config_paths);
-        if !missing_files.is_empty() {
-            warn!(
-                "Missing required config files for normal startup ({}). Entering setup mode.",
-                missing_files.join(", ")
-            );
-            if let Err(err) = api::setup_api::start_setup_server(&config_paths, &missing_files).await {
-                exit!("Can't start setup server: {err}");
-            }
-            flush_syslog();
-            return;
-        }
-    }
+    let setup_completed = args.server && run_setup_if_needed(&config_paths, args.log_level.as_deref()).await;
 
     // The Plugin Manager needs the `plugins:` section; the server adds a minimal one when it is missing.
     #[cfg(feature = "plugins")]
@@ -400,7 +387,7 @@ async fn main() {
     let targets = sources.validate_targets(args.target.as_ref()).unwrap_or_else(|err| exit!("{err}"));
 
     if args.server {
-        start_in_server_mode(Arc::new(app_config), Arc::new(targets)).await;
+        start_in_server_mode(Arc::new(app_config), Arc::new(targets), setup_completed).await;
     } else {
         start_in_cli_mode(Arc::new(app_config), Arc::new(targets)).await;
     }
@@ -558,6 +545,27 @@ fn get_file_paths(args: &Args) -> ConfigPaths {
     }
 }
 
+/// Runs the setup server when a required config file is missing. Returns whether a setup was completed.
+async fn run_setup_if_needed(config_paths: &ConfigPaths, log_level: Option<&str>) -> bool {
+    let missing_files = missing_required_setup_files(config_paths);
+    if missing_files.is_empty() {
+        return false;
+    }
+    warn!("Missing required config files for normal startup ({}). Entering setup mode.", missing_files.join(", "));
+    if let Err(err) = api::setup_api::start_setup_server(config_paths, &missing_files).await {
+        exit!("Can't start setup server: {err}");
+    }
+    let still_missing = missing_required_setup_files(config_paths);
+    if !still_missing.is_empty() {
+        exit!("Setup completed but required config files are still missing ({}).", still_missing.join(", "));
+    }
+    info!("Setup completed. Continuing with normal startup.");
+    // The logger and the migrations ran before the config file existed, so both see it only now.
+    init_logger(log_level, config_paths.config_file_path.as_str());
+    run_startup_migrations(config_paths);
+    true
+}
+
 fn missing_required_setup_files(paths: &ConfigPaths) -> Vec<String> {
     [(CONFIG_FILE, paths.config_file_path.as_str()), (SOURCE_FILE, paths.sources_file_path.as_str())]
         .iter()
@@ -605,9 +613,9 @@ async fn start_in_cli_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>) {
     .await;
 }
 
-async fn start_in_server_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>) {
+async fn start_in_server_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>, setup_completed: bool) {
     tuliprox_core::utils::runtime_liveness::start(&tokio::runtime::Handle::current());
-    if let Err(err) = api::main_api::start_server(cfg, targets).await {
+    if let Err(err) = api::main_api::start_server(cfg, targets, setup_completed).await {
         exit!("Can't start server: {err}");
     }
     api::model::stop_update_threads().await;

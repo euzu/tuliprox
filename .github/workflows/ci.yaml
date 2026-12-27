@@ -162,6 +162,13 @@ jobs:
           chmod +x ./bin/build_docs.sh ./bin/build_fe.sh
           ./bin/build_fe.sh release
 
+      - name: Keep the web UI for the browser test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-ui
+          path: frontend/dist/
+          retention-days: 1
+
   windows:
     name: Windows Build
     runs-on: windows-latest
@@ -290,9 +297,59 @@ jobs:
       - name: Run Testkit E2E Scenarios
         run: make testkit-e2e
 
+      - name: Strip the server for the browser test
+        run: strip -o tuliprox target/debug/tuliprox
+
+      - name: Keep the server for the browser test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server
+          path: tuliprox
+          retention-days: 1
+
       - name: Upload Testkit Reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: testkit-report
           path: testkit-report/
+
+  setup-wizard:
+    name: Setup Wizard in the Browser
+    needs: [frontend, testkit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Get the web UI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-ui
+          path: web
+
+      - name: Get the server
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server
+          path: server
+
+      - name: Go through the setup wizard
+        run: |
+          chmod +x server/tuliprox
+          node test/setup-wizard/run.mjs server/tuliprox web screenshots
+
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: setup-wizard-screenshots
+          path: screenshots/
+          retention-days: 7

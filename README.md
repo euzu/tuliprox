@@ -155,7 +155,8 @@ A player for your users, built into the Web UI. Switch it on per user or per pla
 
 Everything can be set up and operated in the browser; the YAML files are written for you.
 
-- **Setup wizard** - guided first start for main settings, sources, users, plugins, and MCP.
+- **Setup wizard** - *Easy* mode from the source to the player login in four steps, *Expert* mode for main
+  settings, sources, users, plugins, and MCP.
 - **Source Editor** - visual block editor for all input and target types, with drag and drop, block
   selection, batch editing, and bouquet whitelist/blacklist editing.
 - **Media server block** - pick Plex, Emby, Jellyfin, or Silo and only that server's fields appear.
@@ -503,9 +504,9 @@ services:
     restart: unless-stopped
 ```
 
-Then open `http://<your-host>:8901` in your browser. The setup wizard guides you through the main
-settings, your first sources, users, and optional plugins; everything else can be configured in the
-Web UI afterwards. See [Getting Started](docs/src/getting-started.md) and
+Then open `http://<your-host>:8901` in your browser. The setup wizard starts in *Easy* mode:
+administrator, source, player access, done. *Expert* mode shows every setting; everything can also be
+changed in the Web UI afterwards. See [Getting Started](docs/src/getting-started.md) and
 [Installation](docs/src/installation.md) for binaries and details.
 
 ## Configuration and secrets

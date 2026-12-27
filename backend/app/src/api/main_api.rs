@@ -637,8 +637,9 @@ async fn wait_for_shutdown_signal() -> Result<&'static str, std::io::Error> {
     }
 }
 
-fn exec_update_on_boot(app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>) -> bool {
-    if !app_state.app_config.config.load().update_on_boot {
+/// After the setup the first playlist update always runs, else players would find no channels.
+fn exec_update_on_boot(app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>, setup_completed: bool) -> bool {
+    if !setup_completed && !app_state.app_config.config.load().update_on_boot {
         return false;
     }
     let job = PlaylistUpdateJob::new(Arc::clone(targets)).resolved_against(&app_state.app_config.sources.load());
@@ -761,7 +762,11 @@ pub(in crate::api) fn start_hdhomerun(
 }
 
 #[allow(clippy::too_many_lines)]
-pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTargets>) -> Result<(), TuliproxError> {
+pub async fn start_server(
+    app_config: Arc<AppConfig>,
+    targets: Arc<ProcessTargets>,
+    setup_completed: bool,
+) -> Result<(), TuliproxError> {
     let mut infos = Vec::new();
     let cfg = app_config.config.load();
     let host = cfg.api.host.clone();
@@ -816,7 +821,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     exec_system_usage(&app_state);
 
-    if !exec_update_on_boot(&app_state, &targets) {
+    if !exec_update_on_boot(&app_state, &targets, setup_completed) {
         sync_panel_api_exp_dates_on_boot(&app_state).await;
     }
 
@@ -1614,15 +1619,20 @@ mod tests {
         });
 
         let disabled_state = crate::api::model::create_test_app_state(config.clone());
-        assert!(!super::exec_update_on_boot(&disabled_state, &targets));
+        assert!(!super::exec_update_on_boot(&disabled_state, &targets, false));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let first_state = crate::api::model::create_test_app_state_with_manual_update_sender(config.clone(), tx);
+        assert!(super::exec_update_on_boot(&first_state, &targets, true), "the first start after the setup updates");
+        assert!(rx.try_recv().is_ok());
 
         config.update_on_boot = true;
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let enabled_state = crate::api::model::create_test_app_state_with_manual_update_sender(config, tx);
 
-        assert!(super::exec_update_on_boot(&enabled_state, &targets), "accepted boot update returns true");
+        assert!(super::exec_update_on_boot(&enabled_state, &targets, false), "accepted boot update returns true");
         // Channel capacity 1 is now full, so a second submission is rejected -> returns false.
-        assert!(!super::exec_update_on_boot(&enabled_state, &targets), "rejected boot update returns false");
+        assert!(!super::exec_update_on_boot(&enabled_state, &targets, false), "rejected boot update returns false");
         assert!(rx.try_recv().is_ok());
     }
 

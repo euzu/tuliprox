@@ -2,7 +2,7 @@ use crate::{
     model::WebConfig,
     services::{
         AuthService, ConfigService, EventService, ExpirationsService, FlagsService, MusicService, PlaylistService,
-        PluginService, RbacService, StatusService, StreamHistoryService, StreamsService, ToastrService,
+        PluginService, RbacService, SetupService, StatusService, StreamHistoryService, StreamsService, ToastrService,
         TvChannelsService, UserApiService, UserService, WebSocketService,
     },
 };
@@ -29,6 +29,7 @@ pub struct Services {
     pub expirations: Rc<ExpirationsService>,
     pub music: Rc<MusicService>,
     pub tv_channels: Rc<TvChannelsService>,
+    pub setup: Rc<SetupService>,
 }
 
 impl Services {
@@ -52,6 +53,7 @@ impl Services {
         let expirations = Rc::new(ExpirationsService::new());
         let music = Rc::new(MusicService::new());
         let tv_channels = Rc::new(TvChannelsService::new());
+        let setup = Rc::new(SetupService::new());
         Self {
             auth,
             user_settings,
@@ -72,6 +74,7 @@ impl Services {
             expirations,
             music,
             tv_channels,
+            setup,
         }
     }
 }
@@ -101,6 +104,7 @@ impl Services {
             expirations: Rc::clone(&self.expirations),
             music,
             tv_channels: Rc::clone(&self.tv_channels),
+            setup: Rc::clone(&self.setup),
         }
     }
 }
