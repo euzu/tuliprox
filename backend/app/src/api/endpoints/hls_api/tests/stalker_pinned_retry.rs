@@ -169,27 +169,37 @@ impl StalkerRetryFixture {
     }
 
     async fn call_entry(&self, user_session: Option<&crate::api::model::UserSession>) -> Response<Body> {
+        self.call_with_stage(user_session, super::super::HlsRequestStage::Entry, "http://streams.example/live/101.m3u8")
+            .await
+    }
+
+    async fn call_with_stage(
+        &self,
+        user_session: Option<&crate::api::model::UserSession>,
+        stage: super::super::HlsRequestStage<'_>,
+        url: &str,
+    ) -> Response<Body> {
         let entry_path =
             super::super::build_virtual_hls_entry_path(&self.target, &self.input, &self.user, STALKER_VIRTUAL_ID);
-        super::super::handle_hls_stream_request(
-            &self.fingerprint,
-            &self.app_state,
-            &self.user,
-            &self.target,
+        super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+            fingerprint: &self.fingerprint,
+            app_state: &self.app_state,
+            user: &self.user,
+            target: &self.target,
             user_session,
-            None,
-            "http://streams.example/live/101.m3u8",
-            None,
-            test_hls_entry_stream_context(STALKER_VIRTUAL_ID, STALKER_STREAM_REF, None),
-            &self.input,
-            &HeaderMap::new(),
-            UserConnectionPermission::Allowed,
-            Some(ConnectionKind::Normal),
-            &entry_path,
-            super::super::HlsRequestStage::Entry,
-            None,
-            false,
-        )
+            session_token_hint: None,
+            hls_url: url,
+            archive_reference: None,
+            stream_context: test_hls_entry_stream_context(STALKER_VIRTUAL_ID, STALKER_STREAM_REF, None),
+            input: &self.input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            original_hls_entry_path: &entry_path,
+            stage,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response()
     }
@@ -447,4 +457,59 @@ async fn pinned_stalker_playlist_does_not_overwrite_rebound_session_or_store_ret
             .await,
         SessionProviderHeaders::NoHeaders
     );
+}
+
+#[tokio::test]
+async fn pinned_stalker_legacy_variant_is_rejected_without_new_link_or_download() {
+    let fixture = StalkerRetryFixture::setup("stalker-retry-legacy-variant", false).await;
+    let session_token = fixture.pin_initial_session().await;
+    let session = fixture
+        .app_state
+        .active_users
+        .get_user_session(&fixture.user.username, &session_token)
+        .await
+        .expect("pinned session exists");
+    let sealed_url = fixture.link_url(1);
+
+    let response =
+        fixture.call_with_stage(Some(&session), super::super::HlsRequestStage::LegacyVariant, &sealed_url).await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(fixture.portal.create_link_call_count(), 1);
+    assert_eq!(fixture.playlist.request_count("1"), 1);
+    assert_eq!(fixture.playlist.request_count("2"), 0);
+    assert_eq!(fixture.app_state.active_provider.get_provider_connections_count(), 0);
+    let after = fixture
+        .app_state
+        .active_users
+        .get_user_session(&fixture.user.username, &session_token)
+        .await
+        .expect("pinned session remains");
+    assert_eq!(after.stream_url.as_ref(), fixture.link_url(1).as_str());
+}
+
+#[tokio::test]
+async fn pinned_stalker_variant_from_origin_account_is_accepted_as_sealed() {
+    let fixture = StalkerRetryFixture::setup("stalker-retry-variant-accept", false).await;
+    let session_token = fixture.pin_initial_session().await;
+    let session = fixture
+        .app_state
+        .active_users
+        .get_user_session(&fixture.user.username, &session_token)
+        .await
+        .expect("pinned session exists");
+    let sealed_url = fixture.link_url(1);
+    let stage = super::super::HlsRequestStage::Variant {
+        source: crate::processing::parser::hls::HlsManifestSource::Child,
+        origin_provider: Some(session.provider.as_ref()),
+        origin_member_vid: None,
+    };
+
+    let response = fixture.call_with_stage(Some(&session), stage, &sealed_url).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.portal.create_link_call_count(), 1);
+    assert_eq!(fixture.playlist.request_count("1"), 2);
+    assert_eq!(fixture.playlist.request_count("2"), 0);
+    assert_eq!(fixture.app_state.active_provider.get_provider_connections_count(), 0);
 }

@@ -179,25 +179,25 @@ async fn hls_cache_entry_master_playlist_uses_cache_when_target_hls_share_enable
     let target = test_hls_share_target(true);
     let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
 
-    let response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        None,
-        None,
-        "http://origin.example.com/live/user/pass/1001.m3u8",
-        None,
-        test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &original_hls_entry_path,
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -242,46 +242,46 @@ async fn hls_cache_entry_shares_content_session_across_targets_but_keeps_distinc
     let mut second_target = test_hls_share_target(true);
     second_target.id = 2;
 
-    let first_response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &first_target,
-        None,
-        None,
-        "http://origin.example.com/live/user/pass/1001.m3u8",
-        None,
-        test_hls_entry_stream_context(1001, "80510", None),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &super::super::build_virtual_hls_entry_path(&first_target, &input, &user, 1001),
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let first_response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &first_target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &super::super::build_virtual_hls_entry_path(&first_target, &input, &user, 1001),
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
-    let second_response = super::super::handle_hls_stream_request(
-        &test_fingerprint_with_addr(test_addr_with_port(55124)),
-        &app_state,
-        &user,
-        &second_target,
-        None,
-        None,
-        "http://origin.example.com/live/user/pass/9007.m3u8",
-        None,
-        test_hls_entry_stream_context(9007, "80510", None),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &super::super::build_virtual_hls_entry_path(&second_target, &input, &user, 9007),
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let second_response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint_with_addr(test_addr_with_port(55124)),
+        app_state: &app_state,
+        user: &user,
+        target: &second_target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/9007.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(9007, "80510", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &super::super::build_virtual_hls_entry_path(&second_target, &input, &user, 9007),
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -324,25 +324,25 @@ async fn hls_cache_entry_uses_legacy_path_when_target_hls_share_disabled() {
     let target = test_hls_share_target(false);
     let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345);
 
-    let response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        None,
-        None,
-        "http://origin.example.com/live/user/pass/12345.m3u8",
-        None,
-        test_hls_entry_stream_context(12345, "80510", None),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &original_hls_entry_path,
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(12345, "80510", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -1050,25 +1050,25 @@ async fn hls_entry_for_input_in_maintenance_opens_no_session() {
     let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
     app_state.maintenance.add(&input.name, None, 1).await.expect("maintenance");
 
-    let response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        None,
-        None,
-        "http://origin.example.com/live/user/pass/1001.m3u8",
-        None,
-        test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &original_hls_entry_path,
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -1105,25 +1105,25 @@ async fn hls_entry_for_input_in_maintenance_records_get_but_not_head() {
     let writer = app_state.connection_manager.history_writer().load_full().expect("history writer");
 
     for (is_head, expected) in [(true, 0), (false, 1)] {
-        let response = super::super::handle_hls_stream_request(
-            &test_fingerprint(),
-            &app_state,
-            &user,
-            &target,
-            None,
-            None,
-            "http://origin.example.com/live/user/pass/1001.m3u8",
-            None,
-            test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
-            &input,
-            &HeaderMap::new(),
-            UserConnectionPermission::Allowed,
-            Some(ConnectionKind::Normal),
-            &original_hls_entry_path,
-            super::super::HlsRequestStage::Entry,
-            None,
+        let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+            fingerprint: &test_fingerprint(),
+            app_state: &app_state,
+            user: &user,
+            target: &target,
+            user_session: None,
+            session_token_hint: None,
+            hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+            archive_reference: None,
+            stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+            input: &input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            original_hls_entry_path: &original_hls_entry_path,
+            stage: super::super::HlsRequestStage::Entry,
+            entry_identity: None,
             is_head,
-        )
+        })
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1161,25 +1161,25 @@ async fn hls_entry_refresh_of_a_running_session_is_not_gated() {
         ..Default::default()
     };
 
-    let response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        Some(&session),
-        None,
-        "http://origin.example.com/live/user/pass/1001.m3u8",
-        None,
-        test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &original_hls_entry_path,
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -1208,25 +1208,25 @@ async fn hls_entry_with_an_expired_session_is_gated() {
         ..Default::default()
     };
 
-    let response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        Some(&session),
-        None,
-        "http://origin.example.com/live/user/pass/1001.m3u8",
-        None,
-        test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &original_hls_entry_path,
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -1332,25 +1332,25 @@ async fn hls_cache_fresh_entry_uses_the_route_entry_identity() {
     );
     let entry_identity = ResolvedIdentity::Classic(fp.key.clone());
 
-    let response = super::super::handle_hls_stream_request(
-        &fp,
-        &app_state,
-        &user,
-        &target,
-        None,
-        None,
-        "http://origin.example.com/live/user/pass/1001.m3u8",
-        None,
-        test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &original_hls_entry_path,
-        super::super::HlsRequestStage::Entry,
-        Some(&entry_identity),
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &fp,
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: Some(&entry_identity),
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -1366,4 +1366,356 @@ async fn hls_cache_fresh_entry_uses_the_route_entry_identity() {
     );
     assert_eq!(session_token.len(), expected_prefix.len() + 43);
     assert_eq!(&session_token[expected_prefix.len() + 16..expected_prefix.len() + 27], "|hls-cache|");
+}
+
+#[tokio::test]
+async fn missing_server_info_answers_503_without_lease_or_session() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    app_state.app_config.api_proxy.store(None);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let input = test_hls_input();
+    let target = test_hls_share_target(true);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(app_state.hls.proxy.access_leases().read().await.is_empty(), "no lease without server info");
+    assert_eq!(app_state.active_users.active_streams().await.len(), 0);
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+}
+
+#[tokio::test]
+async fn cache_entry_with_unresolvable_origin_answers_503_without_lease_or_session() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    configure_default_test_server(&app_state);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let input = test_hls_input();
+    let target = test_hls_share_target(true);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "provider://unknown-provider/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(app_state.hls.proxy.access_leases().read().await.is_empty(), "no lease for an unresolvable origin");
+    assert_eq!(app_state.active_users.active_streams().await.len(), 0);
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+}
+
+#[tokio::test]
+async fn variant_refresh_is_not_gated_by_maintenance() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    configure_default_test_server(&app_state);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let input = test_hls_input();
+    let target = test_hls_share_target(true);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
+    app_state.maintenance.add(&input.name, None, 1).await.expect("maintenance");
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://origin.example.com/live/user/pass/1001.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Variant {
+            source: crate::processing::parser::hls::HlsManifestSource::Child,
+            origin_provider: None,
+            origin_member_vid: None,
+        },
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK, "a variant refresh is not gated by maintenance");
+    assert_eq!(app_state.hls.proxy.access_leases().read().await.len(), 1);
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+}
+
+#[tokio::test]
+async fn pinned_session_with_blocked_provider_account_answers_503() {
+    let mut input = single_hls_provider_input("available-provider");
+    input.account_disabled = true;
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    configure_default_test_server(&app_state);
+    assert!(
+        app_state.active_provider.find_provider_config(&input.name).is_some_and(|config| config.is_account_blocked()),
+        "precondition: the pinned account is blocked"
+    );
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let target = test_hls_share_target(false);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345);
+    let session = crate::api::model::UserSession {
+        token: "pinned-blocked-session".to_string(),
+        virtual_id: 12345,
+        provider: Arc::clone(&input.name),
+        lifecycle: crate::api::model::PlaybackLifecycle::Active,
+        ..Default::default()
+    };
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: "http://account.example.com/live/account-user/account-pass/12345.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(12345, "12345", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+    assert!(app_state.active_users.get_user_session(&user.username, &session.token).await.is_none());
+}
+
+#[tokio::test]
+async fn pinned_session_with_unconfigured_provider_answers_503_without_rebinding() {
+    let input = single_hls_provider_input("available-provider");
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    configure_default_test_server(&app_state);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let target = test_hls_share_target(false);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345);
+    let removed_provider: Arc<str> = Arc::from("removed-provider");
+    assert!(app_state.active_provider.find_provider_config(&removed_provider).is_none(), "precondition: provider gone");
+    let fingerprint = test_fingerprint();
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: "pinned-removed-session",
+            virtual_id: 12345,
+            provider: &removed_provider,
+            stream_url: "http://account.example.com/live/account-user/account-pass/12345.m3u8",
+            addr: &fingerprint.addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let session = app_state
+        .active_users
+        .get_user_session(&user.username, "pinned-removed-session")
+        .await
+        .expect("pinned session stored");
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: "http://account.example.com/live/account-user/account-pass/12345.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(12345, "12345", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let after = app_state
+        .active_users
+        .get_user_session(&user.username, "pinned-removed-session")
+        .await
+        .expect("pinned session remains");
+    assert_eq!(after.provider.as_ref(), "removed-provider");
+    assert_eq!(after.stream_url.as_ref(), "http://account.example.com/live/account-user/account-pass/12345.m3u8");
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+}
+
+#[tokio::test]
+async fn pinned_session_gone_at_refresh_answers_503() {
+    let input = single_hls_provider_input("available-provider");
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    configure_default_test_server(&app_state);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let target = test_hls_share_target(false);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345);
+    let session = crate::api::model::UserSession {
+        token: "pinned-gone-session".to_string(),
+        virtual_id: 12345,
+        provider: Arc::clone(&input.name),
+        lifecycle: crate::api::model::PlaybackLifecycle::Active,
+        ..Default::default()
+    };
+    let url = "http://account.example.com/live/account-user/account-pass/12345.m3u8";
+    let provider_config =
+        app_state.active_provider.find_provider_config(&input.name).expect("precondition: provider configured");
+    let selected =
+        crate::api::api_utils::select_provider_stream_url(url, &input, &provider_config, false, &app_state.app_config)
+            .await;
+    assert!(selected.is_some(), "precondition: the stream resolves for the pinned account");
+    assert_eq!(app_state.active_users.session_identity(&user.username, &session.token).await, None);
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: url,
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(12345, "12345", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+    assert!(app_state.active_users.get_user_session(&user.username, &session.token).await.is_none());
+}
+
+#[tokio::test]
+async fn plain_entry_without_free_account_answers_503_and_releases_slot() {
+    let input = single_hls_provider_input("available-provider");
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    configure_default_test_server(&app_state);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let target = test_hls_share_target(false);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345);
+    let occupying = super::super::try_reserve_hls_entry_origin_account_for_redirect(
+        &app_state,
+        &test_fingerprint(),
+        &user,
+        &input,
+        12345,
+        "http://account.example.com/live/account-user/account-pass/12345.m3u8",
+        "occupying-token",
+        "occupying-token",
+        crate::model::PlaybackKind::LiveHls,
+        super::super::hls_origin_account_reservation_ttl_secs_fallback(),
+        UserConnectionPermission::Allowed,
+        ConnectionKind::Normal,
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("precondition: the single account slot is occupied");
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 1);
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://account.example.com/live/account-user/account-pass/12345.m3u8",
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(12345, "12345", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    app_state.connection_manager.release_provider_handle(occupying.provider_handle);
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
 }

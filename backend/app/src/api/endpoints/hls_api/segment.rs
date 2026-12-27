@@ -37,7 +37,7 @@ pub(super) use access::{
     HlsResourceAccess,
 };
 pub(in crate::api) use entry::{
-    build_virtual_hls_entry_path, handle_hls_stream_request, manual_switch_legacy_hls_group_session,
+    build_virtual_hls_entry_path, handle_hls_stream_request, manual_switch_legacy_hls_group_session, HlsStreamRequest,
     LegacySwitchOutcome,
 };
 pub(super) use entry::{get_stream_channel, HlsCacheManifestOrigin, HlsCacheOriginResolution};

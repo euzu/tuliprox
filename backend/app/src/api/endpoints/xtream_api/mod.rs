@@ -27,7 +27,7 @@ use crate::{
                 build_virtual_hls_entry_path, handle_hls_stream_request, hls_admission_failure_manifest_response,
                 hls_custom_video_manifest_response, m3u_archive_epg_reference_ts,
                 m3u_catchup_epg_reference_from_session_token, user_allows_entry_filter, user_allows_entry_output,
-                HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
+                HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage, HlsStreamRequest,
             },
             list_etag::{self, ListRequest},
             recording_api::AppRecordingVisibility,
@@ -1092,25 +1092,25 @@ async fn xtream_player_api_stream_with_query(
             let archive_reference = m3u_archive_epg_reference_ts(stream_url.as_ref())
                 .or_else(|| m3u_archive_epg_reference_ts(pli.url.as_ref()))
                 .or_else(|| m3u_catchup_epg_reference_from_session_token(&session_key));
-            return handle_hls_stream_request(
+            return handle_hls_stream_request(HlsStreamRequest {
                 fingerprint,
                 app_state,
-                &user,
-                &target,
-                user_session.as_ref(),
-                Some(session_key.as_str()),
-                &stream_url,
+                user: &user,
+                target: &target,
+                user_session: user_session.as_ref(),
+                session_token_hint: Some(session_key.as_str()),
+                hls_url: &stream_url,
                 archive_reference,
                 stream_context,
-                &input,
+                input: &input,
                 req_headers,
                 connection_permission,
-                connection_admission.kind(),
-                &original_hls_entry_path,
-                HlsRequestStage::Entry,
-                Some(&identity),
+                connection_kind: connection_admission.kind(),
+                original_hls_entry_path: &original_hls_entry_path,
+                stage: HlsRequestStage::Entry,
+                entry_identity: Some(&identity),
                 is_head,
-            )
+            })
             .await
             .into_response();
         }
@@ -1784,25 +1784,25 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             let original_hls_entry_path = build_virtual_hls_entry_path(&target, &input, &user, virtual_id.get());
-            return handle_hls_stream_request(
+            return handle_hls_stream_request(HlsStreamRequest {
                 fingerprint,
                 app_state,
-                &user,
-                &target,
-                None,
-                Some(session_key.as_str()),
-                &pli.url,
-                m3u_archive_epg_reference_ts(pli.url.as_ref()),
+                user: &user,
+                target: &target,
+                user_session: None,
+                session_token_hint: Some(session_key.as_str()),
+                hls_url: &pli.url,
+                archive_reference: m3u_archive_epg_reference_ts(pli.url.as_ref()),
                 stream_context,
-                &input,
+                input: &input,
                 req_headers,
-                UserConnectionPermission::Allowed,
-                Some(crate::api::model::ConnectionKind::Normal),
-                &original_hls_entry_path,
-                HlsRequestStage::Entry,
-                Some(&identity),
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                original_hls_entry_path: &original_hls_entry_path,
+                stage: HlsRequestStage::Entry,
+                entry_identity: Some(&identity),
                 is_head,
-            )
+            })
             .await
             .into_response();
         }

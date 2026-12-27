@@ -19,6 +19,7 @@ use crate::{
                 build_virtual_hls_entry_path, handle_hls_stream_request, hls_admission_failure_manifest_response,
                 hls_custom_video_manifest_response, m3u_archive_epg_reference_ts, user_allows_entry_filter,
                 user_allows_entry_output, HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
+                HlsStreamRequest,
             },
             list_etag::{self, ListRequest},
             xtream_api::{ApiStreamContext, ApiStreamRequest},
@@ -856,25 +857,25 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         };
         let original_hls_entry_path = build_virtual_hls_entry_path(&target, &input, &user, pli.virtual_id.get());
         return StreamPlaybackOutcome::success(
-            handle_hls_stream_request(
+            handle_hls_stream_request(HlsStreamRequest {
                 fingerprint,
                 app_state,
-                &user,
-                &target,
-                user_session.as_ref(),
-                Some(session_key.as_str()),
-                &pli.url,
+                user: &user,
+                target: &target,
+                user_session: user_session.as_ref(),
+                session_token_hint: Some(session_key.as_str()),
+                hls_url: &pli.url,
                 archive_reference,
                 stream_context,
-                &input,
+                input: &input,
                 req_headers,
                 connection_permission,
-                Some(connection_kind),
-                &original_hls_entry_path,
-                HlsRequestStage::Entry,
-                Some(&identity),
+                connection_kind: Some(connection_kind),
+                original_hls_entry_path: &original_hls_entry_path,
+                stage: HlsRequestStage::Entry,
+                entry_identity: Some(&identity),
                 is_head,
-            )
+            })
             .await
             .into_response(),
         );

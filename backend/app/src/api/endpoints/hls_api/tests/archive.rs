@@ -253,25 +253,25 @@ async fn hls_cache_archive_entry_uses_distinct_identity_and_preserves_origin() -
     let target = test_hls_share_target(true);
     let archive_url = "http://origin.example.com/live/user/pass/timeshift_abs-1784898000.m3u8";
 
-    let response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        None,
-        None,
-        archive_url,
-        Some(1_784_898_000),
-        test_hls_entry_stream_context(12345, "80510", None),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345),
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: archive_url,
+        archive_reference: Some(1_784_898_000),
+        stream_context: test_hls_entry_stream_context(12345, "80510", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345),
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 

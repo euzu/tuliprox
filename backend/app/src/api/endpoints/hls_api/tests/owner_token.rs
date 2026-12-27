@@ -151,50 +151,50 @@ fn client(ip: &str, port: u16) -> Fingerprint {
 impl OwnerTokenFixture {
     async fn entry(&self, fingerprint: &Fingerprint) -> Response<Body> {
         let entry_path = super::super::build_virtual_hls_entry_path(&self.target, &self.input, &self.user, VIRTUAL_ID);
-        super::super::handle_hls_stream_request(
+        super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
             fingerprint,
-            &self.app_state,
-            &self.user,
-            &self.target,
-            None,
-            None,
-            &self.entry_url,
-            None,
-            test_hls_entry_stream_context(VIRTUAL_ID, STREAM_REF, Some(2_500_000)),
-            &self.input,
-            &HeaderMap::new(),
-            UserConnectionPermission::Allowed,
-            Some(ConnectionKind::Normal),
-            &entry_path,
-            super::super::HlsRequestStage::Entry,
-            None,
-            false,
-        )
+            app_state: &self.app_state,
+            user: &self.user,
+            target: &self.target,
+            user_session: None,
+            session_token_hint: None,
+            hls_url: &self.entry_url,
+            archive_reference: None,
+            stream_context: test_hls_entry_stream_context(VIRTUAL_ID, STREAM_REF, Some(2_500_000)),
+            input: &self.input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            original_hls_entry_path: &entry_path,
+            stage: super::super::HlsRequestStage::Entry,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response()
     }
 
     async fn entry_with_archive(&self, fingerprint: &Fingerprint, archive_reference: i64) -> Response<Body> {
         let entry_path = super::super::build_virtual_hls_entry_path(&self.target, &self.input, &self.user, VIRTUAL_ID);
-        super::super::handle_hls_stream_request(
+        super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
             fingerprint,
-            &self.app_state,
-            &self.user,
-            &self.target,
-            None,
-            None,
-            &self.entry_url,
-            Some(archive_reference),
-            test_hls_entry_stream_context(VIRTUAL_ID, STREAM_REF, None),
-            &self.input,
-            &HeaderMap::new(),
-            UserConnectionPermission::Allowed,
-            Some(ConnectionKind::Normal),
-            &entry_path,
-            super::super::HlsRequestStage::Entry,
-            None,
-            false,
-        )
+            app_state: &self.app_state,
+            user: &self.user,
+            target: &self.target,
+            user_session: None,
+            session_token_hint: None,
+            hls_url: &self.entry_url,
+            archive_reference: Some(archive_reference),
+            stream_context: test_hls_entry_stream_context(VIRTUAL_ID, STREAM_REF, None),
+            input: &self.input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            original_hls_entry_path: &entry_path,
+            stage: super::super::HlsRequestStage::Entry,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response()
     }
@@ -288,6 +288,41 @@ async fn second_variant_request_after_handoff_fetches_upstream() {
     assert_eq!(fixture.token_request(&ip1, &token, HeaderMap::new()).await.status(), StatusCode::OK);
     assert_eq!(fixture.origin.manifest_requests(), 2);
     assert!(fixture.app_state.hls.playlist_handoff.take(&session_token, &fixture.entry_url).is_none());
+}
+
+#[tokio::test]
+async fn plain_entry_releases_provider_handle_before_download() {
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let app_state_slot: Arc<std::sync::OnceLock<Arc<AppState>>> = Arc::new(std::sync::OnceLock::new());
+    let handler_app_state = Arc::clone(&app_state_slot);
+    let handler_observed = Arc::clone(&observed);
+    let handler: OriginHandler = Arc::new(move |path| {
+        if path.contains(".m3u8") {
+            if let Some(app_state) = handler_app_state.get() {
+                handler_observed.store(
+                    app_state.active_provider.get_provider_connections_count(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            (StatusCode::OK, Vec::new(), MEDIA_PLAYLIST.as_bytes().to_vec())
+        } else {
+            (StatusCode::OK, Vec::new(), b"segment".to_vec())
+        }
+    });
+    let fixture = owner_token_fixture(handler).await;
+    let _ = app_state_slot.set(Arc::clone(&fixture.app_state));
+    assert_eq!(fixture.app_state.active_provider.get_provider_connections_count(), 0);
+
+    let response = fixture.entry(&client("10.0.0.1", 50_091)).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.origin.manifest_requests(), 1);
+    assert_eq!(
+        observed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the provider handle is released before the manifest download"
+    );
+    assert_eq!(fixture.app_state.active_provider.get_provider_connections_count(), 0);
 }
 
 #[tokio::test]

@@ -133,25 +133,25 @@ async fn stalker_group_member_refresh_resolves_its_own_link_instead_of_replaying
         .await
         .expect("group stream context");
 
-    let response = super::super::handle_hls_stream_request(
-        &fingerprint,
-        &env.app_state,
-        &user,
-        &env.target,
-        Some(&session),
-        None,
-        &session.stream_url,
-        None,
-        source.stream_context,
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        "/live/viewer/secret/1.m3u8",
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &fingerprint,
+        app_state: &env.app_state,
+        user: &user,
+        target: &env.target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: &session.stream_url,
+        archive_reference: None,
+        stream_context: source.stream_context,
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: "/live/viewer/secret/1.m3u8",
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -866,6 +866,75 @@ async fn hls_entry_refused_by_maintenance_records_the_channel() {
     assert_eq!(refused.group.as_deref(), Some(channel.group.as_ref()));
     assert_eq!(refused.virtual_id, Some(env.plain_vid));
     assert_eq!(refused.provider_id, Some(channel.provider_id));
+}
+
+#[tokio::test]
+async fn blocked_user_entry_answers_bad_request_without_origin_fetch() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).hls().build().await;
+    let first = env.get_hls_manifest(env.plain_vid).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let user = env.app_state.app_config.get_user_credentials("viewer").expect("test user");
+    let input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("plain input");
+    let channel = super::super::get_stream_channel(&env.app_state, &env.target, env.plain_vid).await.expect("channel");
+    let addr: SocketAddr = "127.0.0.1:55151".parse().expect("blocked test addr");
+    let fingerprint = Fingerprint::new(format!("fp-{addr}"), addr.ip().to_string(), addr);
+    env.app_state.active_users.add_connection(&addr).await;
+    env.app_state
+        .active_users
+        .update_connection(crate::api::model::ActiveUserConnectionParams {
+            uid: 9101,
+            meter_uid: 0,
+            username: &user.username,
+            max_connections: user.max_connections,
+            soft_connections: user.soft_connections,
+            connection_kind: ConnectionKind::Normal,
+            priority: 9,
+            soft_priority: 9,
+            fingerprint: &fingerprint,
+            provider: Arc::clone(&input.name),
+            stream_channel: &channel,
+            user_agent: std::borrow::Cow::Borrowed("player/1.0"),
+            session_token: Some("blocked-test-session"),
+            history: tuliprox_session::HistoryDecision::default(),
+        })
+        .await
+        .expect("plain stream registers");
+    env.app_state.active_users.block_user_for_stream(&addr, shared::model::VirtualId::new(env.plain_vid), 60).await;
+    assert!(
+        env.app_state
+            .active_users
+            .is_user_blocked_for_stream("viewer", shared::model::VirtualId::new(env.plain_vid))
+            .await,
+        "precondition: the viewer is blocked for the plain channel"
+    );
+    let hits_before = env.origin_hits("solis");
+    let entry_path = super::super::build_virtual_hls_entry_path(&env.target, &input, &user, env.plain_vid);
+
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &super::test_fingerprint(),
+        app_state: &env.app_state,
+        user: &user,
+        target: &env.target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: "http://127.0.0.1/live/101.m3u8",
+        archive_reference: None,
+        stream_context: super::test_hls_entry_stream_context(env.plain_vid, "101", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.origin_hits("solis"), hits_before);
+    assert_eq!(env.slots_in_use(), 0);
 }
 
 #[tokio::test]
@@ -2035,25 +2104,25 @@ async fn legacy_removed_bound_member_does_not_panic() {
         .expect("group stream context");
 
     // The removed member cannot resolve a playlist URL; the request must fail without panicking.
-    let response = super::super::handle_hls_stream_request(
-        &fingerprint,
-        &env.app_state,
-        &user,
-        &env.target,
-        Some(&session),
-        None,
-        &session.stream_url,
-        None,
-        source.stream_context,
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        "/live/viewer/secret/1.m3u8",
-        super::super::HlsRequestStage::LegacyVariant,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &fingerprint,
+        app_state: &env.app_state,
+        user: &user,
+        target: &env.target,
+        user_session: Some(&session),
+        session_token_hint: None,
+        hls_url: &session.stream_url,
+        archive_reference: None,
+        stream_context: source.stream_context,
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: "/live/viewer/secret/1.m3u8",
+        stage: super::super::HlsRequestStage::LegacyVariant,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2123,25 +2192,25 @@ async fn manifest_success_with_rebound_session_does_not_commit_stale_failover_st
         .await
         .expect("group stream context");
 
-    let response = super::super::handle_hls_stream_request(
-        &fingerprint,
-        &env.app_state,
-        &user,
-        &env.target,
-        Some(&session_snapshot),
-        None,
-        &session_snapshot.stream_url,
-        None,
-        source.stream_context,
-        &solis_input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        "/live/viewer/secret/1.m3u8",
-        super::super::HlsRequestStage::LegacyVariant,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &fingerprint,
+        app_state: &env.app_state,
+        user: &user,
+        target: &env.target,
+        user_session: Some(&session_snapshot),
+        session_token_hint: None,
+        hls_url: &session_snapshot.stream_url,
+        archive_reference: None,
+        stream_context: source.stream_context,
+        input: &solis_input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: "/live/viewer/secret/1.m3u8",
+        stage: super::super::HlsRequestStage::LegacyVariant,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
@@ -2228,25 +2297,25 @@ async fn same_provider_member_switch_away_and_back_rejects_a_pre_switch_manifest
     let source = super::super::resolve_hls_virtual_source_for_target(&env.app_state, &env.target, env.group_vid)
         .await
         .expect("group stream context");
-    let response = super::super::handle_hls_stream_request(
-        &fingerprint,
-        &env.app_state,
-        &user,
-        &env.target,
-        Some(&session_snapshot),
-        None,
-        &session_snapshot.stream_url,
-        None,
-        source.stream_context,
-        &solis_input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        "/live/viewer/secret/1.m3u8",
-        super::super::HlsRequestStage::LegacyVariant,
-        None,
-        false,
-    )
+    let response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &fingerprint,
+        app_state: &env.app_state,
+        user: &user,
+        target: &env.target,
+        user_session: Some(&session_snapshot),
+        session_token_hint: None,
+        hls_url: &session_snapshot.stream_url,
+        archive_reference: None,
+        stream_context: source.stream_context,
+        input: &solis_input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: "/live/viewer/secret/1.m3u8",
+        stage: super::super::HlsRequestStage::LegacyVariant,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
 
