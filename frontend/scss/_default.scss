@@ -105,6 +105,12 @@ option {
   fill: currentcolor !important;
 }
 
+// Icons inherit their fill, and without this the browser default is black. `currentColor` is
+// inherited as a keyword, so every icon takes the text colour of its own place.
+:root {
+  fill: currentColor;
+}
+
 .svg-icon {
   display: block;
   pointer-events: none;
