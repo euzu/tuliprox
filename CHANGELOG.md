@@ -52,6 +52,9 @@
   hand every web player on this stream goes on with the new source.
 - Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web
   UI, and count at once, also with `config_hot_reload` off.
+- Fixed: deleting a user runs every cleanup step even when one file cannot be removed, reports all failures together, and
+  still sends the deletion event. A new account with the same name clears leftover settings, watch progress, favourites and
+  teams first and is refused when a leftover cannot be cleared, so it never inherits the deleted account's data.
 - Fixed: the user list shows the connections of the plan for users without an own limit, not an unlimited sign. In the user
   form the field is empty while the limit comes from the plan. An edited plan shows in the list at once.
 - Fixed: live TV in the web player has a slim bar of its own over the picture, with pause, stop, sound, previous and next

@@ -2182,6 +2182,11 @@ async fn wait_for_validated_account(accounts: &mut watch::Receiver<BTreeSet<Stri
         .is_ok_and(|seen| seen.is_ok())
 }
 
+/// The playback a DELETE of a stream stops: the named one, or the user's last started playback.
+fn playback_stopped_on_delete<'a>(named: Option<&'a str>, last_started: Option<&'a str>) -> Option<&'a str> {
+    named.or(last_started)
+}
+
 fn matches_expected_eviction(
     playback_id: &str,
     expected_terminations: &HashSet<String>,
@@ -4537,18 +4542,18 @@ async fn execute_scenario_steps_with_probe<'a>(
                     sleep_poll_step(poll_interval, deadline).await;
                 }
                 if api_req.method.eq_ignore_ascii_case("DELETE") && path.contains("/me/streams/") && status == 204 {
-                    if let Some(oracles) = admission_oracles.as_mut() {
-                        if let Some(oracle) = oracles.get_mut(username) {
-                            if let Some(pid) = actor_playbacks.get(username) {
+                    let stopped = playback_stopped_on_delete(
+                        api_req.playback_id.as_deref(),
+                        actor_playbacks.get(username).map(String::as_str),
+                    );
+                    if let Some(pid) = stopped {
+                        if let Some(oracles) = admission_oracles.as_mut() {
+                            if let Some(oracle) = oracles.get_mut(username) {
                                 let _ = oracle.release(pid);
-                                stopped_playbacks.insert(pid.clone());
-                                expected_terminations.insert(pid.clone());
                             }
                         }
-                    }
-                    if let Some(pid) = &api_req.playback_id {
-                        stopped_playbacks.insert(pid.clone());
-                        expected_terminations.insert(pid.clone());
+                        stopped_playbacks.insert(pid.to_owned());
+                        expected_terminations.insert(pid.to_owned());
                     }
                 }
                 if succeeded {
@@ -6024,6 +6029,14 @@ fn marker_from_url(url: &str) -> Result<u32, TestkitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_stops_named_playback_only_and_falls_back_without_a_name() {
+        assert_eq!(playback_stopped_on_delete(Some("a"), Some("b")), Some("a"));
+        assert_eq!(playback_stopped_on_delete(Some("a"), None), Some("a"));
+        assert_eq!(playback_stopped_on_delete(None, Some("b")), Some("b"));
+        assert_eq!(playback_stopped_on_delete(None, None), None);
+    }
 
     #[test]
     fn tv_playlist_segment_detection_uses_segment_uri_not_duration() {

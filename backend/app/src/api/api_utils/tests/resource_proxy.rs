@@ -961,3 +961,33 @@ async fn unread_resource_body_releases_host_permit_after_attempt_timeout() {
     drop(responses);
     origin.task.abort();
 }
+
+#[tokio::test]
+async fn cached_download_keeps_permit_after_client_disconnect() {
+    let origin = spawn_holding_origin().await;
+    let app_state = create_test_app_state();
+    holding_origin_client(&app_state, &origin);
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let cache = LRUResourceCache::new(1024, temp_dir.path().to_string_lossy().as_ref());
+    app_state.cache.store(Some(Arc::new(RwLock::new(cache))));
+    let host = "8.8.8.24";
+
+    let response = fetch_holding_response(&app_state, host, "imgcache").await;
+    let semaphore = get_resource_host_semaphore(host).expect("host semaphore");
+    assert_eq!(semaphore.available_permits(), 5, "one download holds one permit");
+
+    // The client goes away; the cache download continues in the background.
+    drop(response);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(semaphore.available_permits(), 5, "cache download keeps its permit after the client disconnect");
+
+    origin.release_all();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while semaphore.available_permits() != 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("finished cache download releases its permit");
+    origin.task.abort();
+}

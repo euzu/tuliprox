@@ -23,6 +23,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use bytes::Bytes;
 use futures::{Stream, TryStreamExt};
 use log::{debug, error, warn};
 use shared::{
@@ -32,11 +33,14 @@ use shared::{
 use std::{
     collections::HashMap,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
-use tokio::sync::{oneshot, OwnedSemaphorePermit, RwLock};
+use tokio::sync::{watch, OwnedSemaphorePermit, RwLock};
 use url::Url;
 
 pub(crate) async fn force_hls_resource_response(
@@ -109,39 +113,109 @@ pub(super) fn get_mime_type(headers: &HeaderMap, resource_url: &str) -> Option<S
         })
 }
 
-/// Body stream that signals the permit holder when it ends. Dropping the stream drops the sender and signals as well.
+/// Body stream whose transfer owns the host permit until it ends.
+///
+/// A watcher task owns the permit. The stream reports every received byte to
+/// the watcher, which resets its idle deadline, so a slow but active download
+/// stays counted. The watcher releases the permit exactly once: when the
+/// stream ends or errors (its sender is dropped), when the stream is dropped,
+/// or when no byte arrives for the idle timeout. On idle it also marks the
+/// stream ended and wakes it, so the upstream transfer stops.
 struct PermitBodyStream<S> {
-    inner: S,
-    release: Option<oneshot::Sender<()>>,
+    inner: Option<S>,
+    activity: Option<watch::Sender<tokio::time::Instant>>,
+    ended: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    done: bool,
 }
 
-impl<S: Stream + Unpin> Stream for PermitBodyStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let result = Pin::new(&mut self.inner).poll_next(cx);
-        if matches!(result, Poll::Ready(None)) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-        }
-        result
+impl<S: Unpin> PermitBodyStream<S> {
+    /// Drops the inner stream and the activity sender, which releases the permit in the watcher.
+    fn finish(mut self: Pin<&mut Self>) {
+        self.done = true;
+        self.activity.take();
+        self.inner.take();
     }
 }
 
-/// A spawned task owns the permit until the body stream releases it or the timeout passes.
-/// The timeout starts with the response headers, so a client that never reads the body cannot hold the host permit for all users.
+impl<S: Stream<Item = Result<Bytes, StreamError>> + Unpin> Stream for PermitBodyStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if self.ended.load(Ordering::SeqCst) {
+            self.as_mut().finish();
+            return Poll::Ready(None);
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match Pin::new(inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                if !bytes.is_empty() {
+                    if let Some(activity) = self.activity.as_ref() {
+                        activity.send_modify(|instant| *instant = tokio::time::Instant::now());
+                    }
+                }
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.as_mut().finish();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.as_mut().finish();
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if let Ok(mut slot) = self.waker.lock() {
+                    *slot = Some(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
 fn with_permit_held<S>(stream: S, permit: Option<OwnedSemaphorePermit>) -> PermitBodyStream<S> {
+    let ended = Arc::new(AtomicBool::new(false));
+    let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
     let Some(permit) = permit else {
-        return PermitBodyStream { inner: stream, release: None };
+        return PermitBodyStream { inner: Some(stream), activity: None, ended, waker, done: false };
     };
-    let (release, released) = oneshot::channel();
-    tokio::spawn(async move {
-        // The task owns the permit until the wait ends: the body ended, was dropped, or the timeout passed.
-        let _permit = permit;
-        let _ = tokio::time::timeout(RESOURCE_ATTEMPT_TIMEOUT, released).await;
+    let (activity_tx, mut activity_rx) = watch::channel(tokio::time::Instant::now());
+    tokio::spawn({
+        let ended = Arc::clone(&ended);
+        let waker = Arc::clone(&waker);
+        async move {
+            // The task owns the permit until the wait ends: the body ended, errored or was
+            // dropped (the activity sender is gone), or no byte arrived for the idle timeout.
+            let _permit = permit;
+            let mut deadline = *activity_rx.borrow() + RESOURCE_ATTEMPT_TIMEOUT;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {
+                        ended.store(true, Ordering::SeqCst);
+                        if let Ok(mut slot) = waker.lock() {
+                            if let Some(waker) = slot.take() {
+                                waker.wake();
+                            }
+                        }
+                        break;
+                    }
+                    changed = activity_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        deadline = *activity_rx.borrow() + RESOURCE_ATTEMPT_TIMEOUT;
+                    }
+                }
+            }
+        }
     });
-    PermitBodyStream { inner: stream, release: Some(release) }
+    PermitBodyStream { inner: Some(stream), activity: Some(activity_tx), ended, waker, done: false }
 }
 
 pub(super) async fn build_resource_stream_response(
@@ -180,7 +254,7 @@ pub(super) async fn build_resource_stream_response(
         response_builder = response_builder.header(header::CACHE_CONTROL, "public, max-age=14400");
     }
 
-    let byte_stream = response.bytes_stream().map_err(|err| StreamError::reqwest(&err));
+    let byte_stream = with_permit_held(response.bytes_stream().map_err(|err| StreamError::reqwest(&err)), permit);
     // Cache only complete responses (200 OK without Content-Range)
     let can_cache = status == StatusCode::OK && !has_content_range;
     if can_cache {
@@ -197,8 +271,9 @@ pub(super) async fn build_resource_stream_response(
                         debug!("Persisting resource stream {sanitized_resource_url} to {}", resource_path.display());
                         let writer = async_file_writer(file);
                         let add_cache_content = get_add_cache_content(cache_key, mime_type, &app_state.cache);
+                        // The permit rides on the upstream stream inside the tee, so a cache
+                        // download that continues after a client disconnect stays counted.
                         let tee = tee_stream(byte_stream, writer, &resource_path, add_cache_content);
-                        let tee = with_permit_held(tee, permit);
                         return try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(tee)));
                     }
                     Err(err) => {
@@ -216,7 +291,7 @@ pub(super) async fn build_resource_stream_response(
         }
     }
 
-    try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(with_permit_held(byte_stream, permit))))
+    try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(byte_stream)))
 }
 
 /// Whether outbound requests of this selection may leave through a proxy, including one provided by
@@ -736,4 +811,119 @@ async fn resource_response_with_selection(
     }
     error!("Url is malformed {}", sanitize_sensitive_info(resource_url));
     StatusCode::BAD_REQUEST.into_response()
+}
+
+#[cfg(test)]
+mod permit_tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        task::Waker,
+    };
+    use tokio::sync::Semaphore;
+
+    type ControlledItems = Arc<Mutex<VecDeque<Result<Bytes, StreamError>>>>;
+
+    /// Stream whose items the test pushes one by one.
+    struct ControlledStream {
+        items: ControlledItems,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl ControlledStream {
+        fn new() -> (Self, ControlledItems) {
+            let items = Arc::new(Mutex::new(VecDeque::new()));
+            (Self { items: Arc::clone(&items), waker: Arc::new(Mutex::new(None)) }, items)
+        }
+    }
+
+    impl Stream for ControlledStream {
+        type Item = Result<Bytes, StreamError>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if let Some(item) = self.items.lock().expect("items lock").pop_front() {
+                return Poll::Ready(Some(item));
+            }
+            if let Ok(mut slot) = self.waker.lock() {
+                *slot = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        }
+    }
+
+    fn poll<S>(stream: &mut S, cx: &mut Context<'_>) -> Poll<Option<S::Item>>
+    where
+        S: Stream + Unpin,
+    {
+        Pin::new(stream).poll_next(cx)
+    }
+
+    async fn pump() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn one_permit() -> Arc<Semaphore> { Arc::new(Semaphore::new(1)) }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_active_transfer_keeps_permit_until_idle() {
+        let semaphore = one_permit();
+        let permit = semaphore.clone().acquire_owned().await.expect("permit");
+        let (inner, items) = ControlledStream::new();
+        let mut stream = with_permit_held(inner, Some(permit));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        for gap_secs in [10_u64, 10, 10] {
+            items.lock().expect("items lock").push_back(Ok(Bytes::from_static(b"chunk")));
+            assert!(
+                matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Ok(ref bytes))) if &**bytes == b"chunk"),
+                "chunk is delivered"
+            );
+            assert_eq!(semaphore.available_permits(), 0, "active transfer holds its permit");
+            tokio::time::advance(Duration::from_secs(gap_secs)).await;
+            pump().await;
+            assert_eq!(semaphore.available_permits(), 0, "permit survives past the total attempt timeout");
+        }
+
+        // No byte for the idle timeout: the transfer ends and frees the permit.
+        tokio::time::advance(RESOURCE_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
+        pump().await;
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(None)), "idle transfer ends");
+        assert_eq!(semaphore.available_permits(), 1, "idle end releases the permit exactly once");
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(None)));
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_error_releases_permit_once() {
+        let semaphore = one_permit();
+        let permit = semaphore.clone().acquire_owned().await.expect("permit");
+        let (inner, items) = ControlledStream::new();
+        let mut stream = with_permit_held(inner, Some(permit));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        items.lock().expect("items lock").push_back(Err(StreamError::Stream("boom".to_string())));
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Err(_)))), "error is delivered");
+        pump().await;
+        assert_eq!(semaphore.available_permits(), 1, "error releases the permit");
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(None)), "stream ends after the error");
+        assert_eq!(semaphore.available_permits(), 1, "permit released exactly once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_stream_releases_permit() {
+        let semaphore = one_permit();
+        let permit = semaphore.clone().acquire_owned().await.expect("permit");
+        let (inner, _items) = ControlledStream::new();
+        let stream = with_permit_held(inner, Some(permit));
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(stream);
+        pump().await;
+        assert_eq!(semaphore.available_permits(), 1, "drop releases the permit");
+    }
 }

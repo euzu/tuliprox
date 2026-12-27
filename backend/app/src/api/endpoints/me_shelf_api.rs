@@ -20,7 +20,7 @@ use crate::{
     model::{ConfigTarget, ProxyUserCredentials},
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -891,7 +891,7 @@ pub async fn put_me_shelf_team(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     Path(id_raw): Path<String>,
-    Json(body): Json<PlayerTeamRequest>,
+    body: Result<Json<PlayerTeamRequest>, JsonRejection>,
 ) -> Response {
     if let Err((status, code)) = ensure_web_player_enabled(&api_user) {
         return error_response(status, code);
@@ -899,6 +899,10 @@ pub async fn put_me_shelf_team(
     let id = match parse_team_id(&id_raw) {
         Ok(id) => id,
         Err((status, code)) => return error_response(status, code),
+    };
+    // A body that is not valid JSON gets the team error shape, not the framework rejection.
+    let Ok(Json(body)) = body else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_team");
     };
     let (Some(name), Some(league)) =
         (parse_team_field(&body.name, MAX_TEAM_NAME_CHARS), parse_team_field(&body.league, MAX_TEAM_LEAGUE_CHARS))
@@ -1565,6 +1569,9 @@ mod tests {
             r#"{"name":"Bad\u0001Name","league":"nfl"}"#.to_string(),
             r#"{"name":"X","league":"n\nfl"}"#.to_string(),
             r#"{"name":"X"}"#.to_string(),
+            r#"{"name":"X","league":"#.to_string(),
+            r#"{"name":42,"league":"nfl"}"#.to_string(),
+            "not json".to_string(),
         ];
         for body_text in &bodies {
             let (st, _, body) =

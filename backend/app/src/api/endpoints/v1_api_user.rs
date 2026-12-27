@@ -48,6 +48,69 @@ async fn acquire_user_move_guards(
     })
 }
 
+struct UserStoreCleanupGuards {
+    _settings: tuliprox_core::utils::FileWriteGuard,
+    _progress: tuliprox_core::utils::FileWriteGuard,
+    _favourites: tuliprox_core::utils::FileWriteGuard,
+    _teams: tuliprox_core::utils::FileWriteGuard,
+}
+
+/// Clears the per-user files of a deleted account under their write locks, in
+/// the lock order of the delete flow. The returned guards are held by the
+/// caller until the new account is published.
+async fn clear_new_user_leftovers(
+    app_state: &AppState,
+    config_path: &str,
+    username: &str,
+) -> Result<UserStoreCleanupGuards, String> {
+    let base = Path::new(config_path);
+    let owner = tuliprox_repository::user_settings_repository::SettingsOwner::authenticated(
+        &shared::model::UserId::api(username),
+        username,
+    )
+    .map_err(|err| format!("settings: {err}"))?;
+    let settings_path = tuliprox_repository::user_settings_repository::settings_path(base, &owner)
+        .map_err(|err| format!("settings: {err}"))?;
+    let settings_guard = app_state.app_config.file_locks.write_lock(&settings_path).await;
+    let progress_path = tuliprox_repository::watch_progress_repository::watch_progress_path(base, username)
+        .map_err(|err| format!("watch progress: {err}"))?;
+    let progress_guard = app_state.app_config.file_locks.write_lock(&progress_path).await;
+    let favourites_path = tuliprox_repository::player_favourites_repository::favourites_path(base, username)
+        .map_err(|err| format!("favourites: {err}"))?;
+    let favourites_guard = app_state.app_config.file_locks.write_lock(&favourites_path).await;
+    let teams_path = tuliprox_repository::player_teams_repository::teams_path(base, username)
+        .map_err(|err| format!("favourite teams: {err}"))?;
+    let teams_guard = app_state.app_config.file_locks.write_lock(&teams_path).await;
+
+    let mut errors = Vec::new();
+    if let Err(err) =
+        tuliprox_repository::user_settings_repository::remove_settings_unlocked(&settings_path, &owner).await
+    {
+        errors.push(format!("settings: {err}"));
+    }
+    if let Err(err) = tuliprox_repository::watch_progress_repository::remove_progress_unlocked(&progress_path).await {
+        errors.push(format!("watch progress: {err}"));
+    }
+    if let Err(err) =
+        tuliprox_repository::player_favourites_repository::remove_favourites_unlocked(&favourites_path).await
+    {
+        errors.push(format!("favourites: {err}"));
+    }
+    if let Err(err) = tuliprox_repository::player_teams_repository::remove_teams_unlocked(&teams_path).await {
+        errors.push(format!("favourite teams: {err}"));
+    }
+    if errors.is_empty() {
+        Ok(UserStoreCleanupGuards {
+            _settings: settings_guard,
+            _progress: progress_guard,
+            _favourites: favourites_guard,
+            _teams: teams_guard,
+        })
+    } else {
+        Err(format!("Cannot clear leftover data of deleted user {username}: {}", errors.join("; ")))
+    }
+}
+
 async fn clear_user_target_state_on_move(app_state: &AppState, guards: UserMoveCleanupGuards) -> Result<(), String> {
     tuliprox_repository::watch_progress_repository::remove_target_progress_unlocked(
         &guards.progress_path,
@@ -272,6 +335,22 @@ async fn save_config_api_proxy_user(
         None
     };
 
+    // A deleted user's files can survive a failed removal on delete. A new
+    // account must not inherit them: clear the leftovers first and refuse the
+    // create when a file cannot be cleared. The guards stay held to the end
+    // of the handler, so no writer can refill a cleared file before publish.
+    let _leftover_guards = if is_update {
+        None
+    } else {
+        match clear_new_user_leftovers(&app_state, &paths.config_path, new_user.username.as_str()).await {
+            Ok(guards) => Some(guards),
+            Err(err) => {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err})))
+                    .into_response();
+            }
+        }
+    };
+
     if let Err(err) = save_api_users(&app_state.app_config, &new_api_proxy).await {
         error!("Failed to save user {}: {err}", new_user.username);
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
@@ -440,33 +519,37 @@ async fn delete_config_api_proxy_user(
                     app_state.subsonic_users.delete_state_for_key(key).await;
                 }
             }
+            // The account removal is committed, so every cleanup step must run even
+            // when an earlier one fails. Errors are collected and reported at the end.
+            let mut cleanup_errors: Vec<String> = Vec::new();
             if let Err(err) =
                 tuliprox_repository::user_settings_repository::remove_settings_unlocked(&settings_path, &settings_owner)
                     .await
             {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
-                    .into_response();
+                error!("Failed to delete settings of user {username}: {err}");
+                cleanup_errors.push(format!("settings: {err}"));
             }
             if let Err(err) =
                 tuliprox_repository::watch_progress_repository::remove_progress_unlocked(&progress_path).await
             {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
-                    .into_response();
+                error!("Failed to delete watch progress of user {username}: {err}");
+                cleanup_errors.push(format!("watch progress: {err}"));
             }
             if let Err(err) =
                 tuliprox_repository::player_favourites_repository::remove_favourites_unlocked(&favourites_path).await
             {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
-                    .into_response();
+                error!("Failed to delete favourites of user {username}: {err}");
+                cleanup_errors.push(format!("favourites: {err}"));
             }
             if let Err(err) = tuliprox_repository::player_teams_repository::remove_teams_unlocked(&teams_path).await {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
-                    .into_response();
+                error!("Failed to delete favourite teams of user {username}: {err}");
+                cleanup_errors.push(format!("favourite teams: {err}"));
             }
             // The category order files live in the user storage directory, which the
             // delete flow otherwise leaves behind; a recreated user must not inherit them.
             if let Err(err) = tuliprox_repository::delete_user_category_orders(&app_state.app_config, &username).await {
                 error!("Failed to delete category orders of user {username}: {err}");
+                cleanup_errors.push(format!("category orders: {err}"));
             }
 
             let config = app_state.app_config.config.load();
@@ -480,11 +563,8 @@ async fn delete_config_api_proxy_user(
                     }
                 }
                 Err(err) => {
-                    return (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        axum::Json(json!({"error": err.to_string()})),
-                    )
-                        .into_response();
+                    error!("Failed to delete recording rules of user {username}: {err}");
+                    cleanup_errors.push(format!("recording rules: {err}"));
                 }
             }
 
@@ -493,6 +573,13 @@ async fn delete_config_api_proxy_user(
                 target_name.as_str().into(),
                 UserLifecycleState::Deleted,
             )));
+            if !cleanup_errors.is_empty() {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error": cleanup_errors.join("; ")})),
+                )
+                    .into_response();
+            }
         } else {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
@@ -1005,6 +1092,109 @@ mod tests {
             tuliprox_repository::player_teams_repository::list_teams(&teams_path, &app_state.app_config.file_locks)
                 .await?;
         assert_eq!(teams, Vec::new(), "recreated user inherits no favourite teams");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_file_removal_still_cleans_up_and_blocks_recreate() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (app_state, writer) = bob_delete_test_state(&dir, "blocked-delete-test", false)?;
+        {
+            let mut cfg = (**app_state.app_config.config.load()).clone();
+            cfg.storage_dir = dir.path().to_string_lossy().into_owned();
+            app_state.app_config.config.store(Arc::new(cfg));
+        }
+
+        let settings_owner =
+            tuliprox_repository::user_settings_repository::SettingsOwner::authenticated(&UserId::api("bob"), "bob")?;
+        let settings_path = tuliprox_repository::user_settings_repository::settings_path(dir.path(), &settings_owner)?;
+        let progress_path = tuliprox_repository::watch_progress_repository::watch_progress_path(dir.path(), "bob")?;
+        let favourites_path = tuliprox_repository::player_favourites_repository::favourites_path(dir.path(), "bob")?;
+        let teams_path = tuliprox_repository::player_teams_repository::teams_path(dir.path(), "bob")?;
+
+        for path in [&settings_path, &progress_path, &favourites_path] {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, b"[]")?;
+        }
+        // A directory at the teams path cannot be removed or overwritten.
+        std::fs::create_dir_all(&teams_path)?;
+        std::fs::write(teams_path.join("entry"), b"leftover")?;
+
+        let rule_repo = create_bob_recording_rule(dir.path()).await?;
+        let mut events = app_state.event_manager.get_event_channel();
+
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/user/main/bob")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "the failed removal is reported");
+
+        assert!(!settings_path.exists(), "settings removal still runs");
+        assert!(!progress_path.exists(), "progress removal still runs");
+        assert!(!favourites_path.exists(), "favourites removal still runs");
+        assert!(rule_repo.list().await?.is_empty(), "recording rules still removed");
+        let creds = app_state.app_config.api_proxy.load().as_ref().unwrap().user[0].credentials.clone();
+        assert!(creds.is_empty(), "user is removed from credentials");
+
+        let deleted_event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Ok(shared::model::EventMessage::UserLifecycle(event))
+                        if event.username.as_ref() == "bob"
+                            && event.state == shared::model::UserLifecycleState::Deleted =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => panic!("event channel failed: {err}"),
+                }
+            }
+        })
+        .await;
+        assert!(deleted_event.is_ok(), "deletion event is sent despite the failed removal");
+
+        // Recreating bob must refuse while the leftover teams entry cannot be cleared.
+        let recreated = shared::model::ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "pass2".to_string(),
+            ui_enabled: true,
+            ..Default::default()
+        };
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/user/main")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&recreated)?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "create refuses uncleared leftovers");
+        let api_proxy = app_state.app_config.api_proxy.load();
+        assert!(
+            !api_proxy.as_ref().unwrap().user.iter().flat_map(|t| &t.credentials).any(|c| c.username == "bob"),
+            "refused create leaves no bob account"
+        );
+
+        // Once the obstacle is gone, bob can be created again and starts empty.
+        std::fs::remove_dir_all(&teams_path)?;
+        recreate_user_via_api(&app_state, &writer, "bob", "pass2").await?;
+        let teams =
+            tuliprox_repository::player_teams_repository::list_teams(&teams_path, &app_state.app_config.file_locks)
+                .await?;
+        assert_eq!(teams, Vec::new(), "recreated user inherits no teams");
 
         Ok(())
     }
