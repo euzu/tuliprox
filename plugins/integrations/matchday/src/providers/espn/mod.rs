@@ -8,19 +8,30 @@
 pub mod client;
 pub mod mma;
 pub mod parse;
+pub mod standings;
 pub mod tennis;
 pub mod tournament;
 
 use crate::{
     leagues,
-    model::{Event, EventType, Team, TeamStats},
+    model::{Event, EventType, StandingsTable, Team, TeamStats},
 };
 use chrono_tz::Tz;
 pub use client::Client;
 use serde_json::Value;
+use std::{collections::HashSet, time::Duration};
 
 /// The provider id stored on every entity this module produces.
 pub const PROVIDER: &str = "espn";
+
+/// The most games one team season carries into the cache and the answer.
+pub const MAX_SEASON_GAMES: usize = 200;
+
+/// The `byeWeek` number of a schedule payload, when it names one.
+fn bye_week_of(payload: &Value) -> Option<i64> {
+    let week = payload.get("byeWeek")?.as_i64().or_else(|| payload.get("byeWeek")?.as_f64().map(|n| n as i64))?;
+    (1..=53).contains(&week).then_some(week)
+}
 
 /// Why a provider call produced no events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +118,53 @@ impl Provider {
         }
         let payload = self.client.team_schedule(&route.sport, &route.league, team_id)?;
         Ok(parse::events(&payload, league, &route.sport, tz))
+    }
+
+    /// The league standings table. A league without a table answers an empty
+    /// table; a league without team endpoints answers empty without a request.
+    pub fn standings(&self, league: &str) -> Result<StandingsTable, Error> {
+        let route = self.route(league)?;
+        if team_endpoints_absent(&route) {
+            return Ok(StandingsTable::default());
+        }
+        let payload = self.client.standings(&route.sport, &route.league)?;
+        Ok(standings::parse(&payload, &route.sport))
+    }
+
+    /// One team's season for a player answer: every played and coming game,
+    /// earliest first, plus the bye week an American schedule names.
+    ///
+    /// Soccer splits the season over two answers - the plain schedule carries
+    /// the played games, `schedule?fixture=true` the coming ones - so both are
+    /// fetched and joined by event id, the played copy winning a duplicate.
+    /// Every other sport needs the one schedule answer. Each URL is asked
+    /// once with `timeout`; a failed answer fails the season.
+    pub fn team_season(
+        &self,
+        league: &str,
+        team_id: &str,
+        tz: &Tz,
+        timeout: Duration,
+    ) -> Result<(Vec<Event>, Option<i64>), Error> {
+        let route = self.route(league)?;
+        if team_endpoints_absent(&route) {
+            return Ok((Vec::new(), None));
+        }
+        let played = self.client.team_schedule_once(&route.sport, &route.league, team_id, timeout)?;
+        let bye_week = bye_week_of(&played);
+        let mut games = parse::events(&played, league, &route.sport, tz);
+        if route.sport.eq_ignore_ascii_case("soccer") {
+            let coming = self.client.team_schedule_fixture_once(&route.sport, &route.league, team_id, timeout)?;
+            let mut seen: HashSet<String> = games.iter().map(|game| game.id.clone()).collect();
+            for game in parse::events(&coming, league, &route.sport, tz) {
+                if seen.insert(game.id.clone()) {
+                    games.push(game);
+                }
+            }
+        }
+        games.sort_by(|left, right| (left.start_unix, &left.id).cmp(&(right.start_unix, &right.id)));
+        games.truncate(MAX_SEASON_GAMES);
+        Ok((games, bye_week))
     }
 
     /// One event by id, or `None` when the provider answers no event for it.
@@ -426,5 +484,115 @@ mod tests {
         let atp = provider.scoreboard("atp", 20241103, &utc()).expect("the fake espn answers");
         assert_eq!(atp.len(), 2);
         assert_eq!(atp[0].name, "Paris Masters: Jannik Sinner vs Alexander Zverev");
+    }
+
+    #[test]
+    fn a_standings_call_requests_the_standings_path_and_parses_the_table() {
+        mock::reset();
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/football/nfl/standings"),
+            200,
+            include_str!("../../../tests/fixtures/espn_standings_nfl.json"),
+        );
+        let provider = Provider::new(BASE);
+        let table = provider.standings("nfl").expect("the fake espn answers");
+        assert_eq!(table.groups.len(), 2);
+        assert_eq!(table.groups[0].rows[0].team.name, "Buffalo Bills");
+        assert_eq!(mock::http_requests()[0].url(), format!("{BASE}/football/nfl/standings"));
+    }
+
+    #[test]
+    fn a_league_without_a_table_answers_empty_and_a_card_league_asks_nothing() {
+        mock::reset();
+        mock::http_respond(http::Method::Get, &format!("{BASE}/basketball/nba/standings"), 200, "{}");
+        let provider = Provider::new(BASE);
+        assert_eq!(provider.standings("nba"), Ok(crate::model::StandingsTable::default()));
+        assert_eq!(provider.standings("ufc"), Ok(crate::model::StandingsTable::default()));
+        assert_eq!(mock::http_requests().len(), 1, "only the nba table was asked for");
+    }
+
+    #[test]
+    fn a_soccer_season_joins_the_played_and_the_coming_answers_without_doubles() {
+        const PLAYED: &str = include_str!("../../../tests/fixtures/espn_team_season_soccer.json");
+        const COMING: &str = include_str!("../../../tests/fixtures/espn_team_season_soccer_fixture.json");
+        mock::reset();
+        // The recorded played answer is empty (between the season parts); the
+        // test puts the first coming game into it as its played copy, so the
+        // join has one id in both answers.
+        let mut played: Value = serde_json::from_str(PLAYED).expect("the fixture is json");
+        let coming: Value = serde_json::from_str(COMING).expect("the fixture is json");
+        let mut first = coming["events"][0].clone();
+        first["name"] = Value::String("Played Copy".to_string());
+        played["events"] = json!([first]);
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/soccer/ger.1/teams/132/schedule"),
+            200,
+            played.to_string(),
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/soccer/ger.1/teams/132/schedule?fixture=true"),
+            200,
+            COMING,
+        );
+        let provider = Provider::new(BASE);
+        let (games, bye_week) = provider
+            .team_season("ger.1", "132", &utc(), std::time::Duration::from_secs(2))
+            .expect("the fake espn answers");
+        assert_eq!(bye_week, None);
+        let ids: Vec<&str> = games.iter().map(|game| game.id.as_str()).collect();
+        assert_eq!(ids, ["401934397", "401884687", "401884682"]);
+        assert_eq!(games[0].name, "Played Copy", "the played copy wins the duplicate id");
+        assert_eq!(games[1].name, "Bayern Munich at Borussia Mönchengladbach");
+        let urls: Vec<String> = mock::http_requests().iter().map(|request| request.url().to_string()).collect();
+        assert_eq!(
+            urls,
+            [
+                format!("{BASE}/soccer/ger.1/teams/132/schedule"),
+                format!("{BASE}/soccer/ger.1/teams/132/schedule?fixture=true"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_soccer_season_fails_when_the_coming_answer_fails() {
+        mock::reset();
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/soccer/ger.1/teams/132/schedule"),
+            200,
+            include_str!("../../../tests/fixtures/espn_team_season_soccer.json"),
+        );
+        mock::http_respond(http::Method::Get, &format!("{BASE}/soccer/ger.1/teams/132/schedule?fixture=true"), 503, "");
+        let provider = Provider::new(BASE);
+        assert_eq!(
+            provider.team_season("ger.1", "132", &utc(), std::time::Duration::from_secs(2)),
+            Err(Error::Http(client::Error::Status(503)))
+        );
+        assert_eq!(mock::http_requests().len(), 2, "each answer was asked once");
+    }
+
+    #[test]
+    fn a_one_answer_season_carries_the_bye_week_and_sorts_by_start() {
+        mock::reset();
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/football/nfl/teams/8/schedule"),
+            200,
+            include_str!("../../../tests/fixtures/espn_team_season_nfl.json"),
+        );
+        let provider = Provider::new(BASE);
+        let (games, bye_week) =
+            provider.team_season("nfl", "8", &utc(), std::time::Duration::from_secs(2)).expect("the fake espn answers");
+        assert_eq!(bye_week, Some(6));
+        let ids: Vec<&str> = games.iter().map(|game| game.id.as_str()).collect();
+        assert_eq!(ids, ["401872923", "401873020", "401873155"]);
+        assert_eq!(games[0].status.state, StatusState::Final);
+        assert_eq!(games[0].home.name, "Detroit Lions");
+        assert_eq!(games[2].status.state, StatusState::Scheduled);
+        assert_eq!(games[2].away.name, "New York Giants");
+        assert_eq!(mock::http_requests().len(), 1, "a non-soccer season asks one answer");
     }
 }

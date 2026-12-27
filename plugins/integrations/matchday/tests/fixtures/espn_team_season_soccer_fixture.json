@@ -1,0 +1,268 @@
+{
+ "timestamp": "2026-12-26T19:58:00Z",
+ "status": "success",
+ "season": {
+  "year": 2026,
+  "type": 14358,
+  "name": "2026-27 German Bundesliga",
+  "displayName": "2026-27 German Bundesliga",
+  "half": 1
+ },
+ "team": {
+  "id": "132",
+  "displayName": "Bayern Munich",
+  "abbreviation": "MUN",
+  "location": "Bayern Munich",
+  "name": "Bayern Munich",
+  "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/132.png",
+  "color": "dc052d"
+ },
+ "events": [
+  {
+   "id": "401934397",
+   "date": "2027-01-05T17:15Z",
+   "name": "Ajax Amsterdam at Bayern Munich",
+   "shortName": "AJA @ MUN",
+   "season": {
+    "year": 2027,
+    "displayName": "2027 Club Friendly"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401934397",
+     "date": "2027-01-05T17:15Z",
+     "neutralSite": false,
+     "timeValid": true,
+     "status": {
+      "type": {
+       "id": "1",
+       "name": "STATUS_SCHEDULED",
+       "state": "pre",
+       "completed": false,
+       "description": "Scheduled"
+      },
+      "period": 0,
+      "displayClock": "0'"
+     },
+     "competitors": [
+      {
+       "id": "132",
+       "homeAway": "home",
+       "winner": false,
+       "team": {
+        "id": "132",
+        "displayName": "Bayern Munich",
+        "shortDisplayName": "Bayern",
+        "abbreviation": "MUN",
+        "location": "Bayern Munich",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/soccer/500/132.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2022-07-27T14:42Z"
+         }
+        ]
+       }
+      },
+      {
+       "id": "139",
+       "homeAway": "away",
+       "winner": false,
+       "team": {
+        "id": "139",
+        "displayName": "Ajax Amsterdam",
+        "shortDisplayName": "Ajax",
+        "abbreviation": "AJA",
+        "location": "Ajax Amsterdam",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/soccer/500/139.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2025-07-10T21:12Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401884687",
+   "date": "2027-01-09T17:30Z",
+   "name": "Bayern Munich at Borussia Mönchengladbach",
+   "shortName": "MUN @ BMG",
+   "season": {
+    "year": 2026,
+    "displayName": "2026-27 German Bundesliga"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401884687",
+     "date": "2027-01-09T17:30Z",
+     "neutralSite": false,
+     "timeValid": true,
+     "status": {
+      "type": {
+       "id": "1",
+       "name": "STATUS_SCHEDULED",
+       "state": "pre",
+       "completed": false,
+       "description": "Scheduled"
+      },
+      "period": 0,
+      "displayClock": "0'"
+     },
+     "competitors": [
+      {
+       "id": "268",
+       "homeAway": "home",
+       "winner": false,
+       "team": {
+        "id": "268",
+        "displayName": "Borussia Mönchengladbach",
+        "shortDisplayName": "Gladbach",
+        "abbreviation": "BMG",
+        "location": "Borussia Mönchengladbach",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/soccer/500/268.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2019-05-08T16:07Z"
+         }
+        ]
+       }
+      },
+      {
+       "id": "132",
+       "homeAway": "away",
+       "winner": false,
+       "team": {
+        "id": "132",
+        "displayName": "Bayern Munich",
+        "shortDisplayName": "Bayern",
+        "abbreviation": "MUN",
+        "location": "Bayern Munich",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/soccer/500/132.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2022-07-27T14:42Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401884682",
+   "date": "2027-01-13T19:30Z",
+   "name": "Bayer Leverkusen at Bayern Munich",
+   "shortName": "B04 @ MUN",
+   "season": {
+    "year": 2026,
+    "displayName": "2026-27 German Bundesliga"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401884682",
+     "date": "2027-01-13T19:30Z",
+     "neutralSite": false,
+     "timeValid": true,
+     "status": {
+      "type": {
+       "id": "1",
+       "name": "STATUS_SCHEDULED",
+       "state": "pre",
+       "completed": false,
+       "description": "Scheduled"
+      },
+      "period": 0,
+      "displayClock": "0'"
+     },
+     "competitors": [
+      {
+       "id": "132",
+       "homeAway": "home",
+       "winner": false,
+       "team": {
+        "id": "132",
+        "displayName": "Bayern Munich",
+        "shortDisplayName": "Bayern",
+        "abbreviation": "MUN",
+        "location": "Bayern Munich",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/soccer/500/132.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2022-07-27T14:42Z"
+         }
+        ]
+       }
+      },
+      {
+       "id": "131",
+       "homeAway": "away",
+       "winner": false,
+       "team": {
+        "id": "131",
+        "displayName": "Bayer Leverkusen",
+        "shortDisplayName": "Leverkusen",
+        "abbreviation": "B04",
+        "location": "Bayer Leverkusen",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/soccer/500/131.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-01-04T17:49Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

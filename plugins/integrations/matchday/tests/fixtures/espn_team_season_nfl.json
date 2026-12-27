@@ -1,0 +1,285 @@
+{
+ "timestamp": "2026-12-26T19:57:58Z",
+ "status": "success",
+ "season": {
+  "year": 2026,
+  "type": 2,
+  "name": "Regular Season",
+  "displayName": "2026",
+  "half": 1
+ },
+ "team": {
+  "id": "8",
+  "displayName": "Detroit Lions",
+  "abbreviation": "DET",
+  "location": "Detroit",
+  "name": "Lions",
+  "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png",
+  "color": "0076b6"
+ },
+ "byeWeek": 6,
+ "events": [
+  {
+   "id": "401872923",
+   "date": "2026-09-13T17:00Z",
+   "name": "New Orleans Saints at Detroit Lions",
+   "shortName": "NO @ DET",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401872923",
+     "date": "2026-09-13T17:00Z",
+     "neutralSite": false,
+     "timeValid": true,
+     "status": {
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "description": "Final"
+      },
+      "period": 5,
+      "displayClock": "0:00"
+     },
+     "competitors": [
+      {
+       "id": "8",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 31.0,
+        "displayValue": "31"
+       },
+       "team": {
+        "id": "8",
+        "displayName": "Detroit Lions",
+        "shortDisplayName": "Lions",
+        "abbreviation": "DET",
+        "location": "Detroit",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-06-25T18:48Z"
+         }
+        ]
+       }
+      },
+      {
+       "id": "18",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 30.0,
+        "displayValue": "30"
+       },
+       "team": {
+        "id": "18",
+        "displayName": "New Orleans Saints",
+        "shortDisplayName": "Saints",
+        "abbreviation": "NO",
+        "location": "New Orleans",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/no.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-06-25T18:54Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401873020",
+   "date": "2026-10-25T20:25Z",
+   "name": "Green Bay Packers at Detroit Lions",
+   "shortName": "GB @ DET",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401873020",
+     "date": "2026-10-25T20:25Z",
+     "neutralSite": false,
+     "timeValid": true,
+     "status": {
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "description": "Final"
+      },
+      "period": 4,
+      "displayClock": "0:00"
+     },
+     "competitors": [
+      {
+       "id": "8",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 20.0,
+        "displayValue": "20"
+       },
+       "team": {
+        "id": "8",
+        "displayName": "Detroit Lions",
+        "shortDisplayName": "Lions",
+        "abbreviation": "DET",
+        "location": "Detroit",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-06-25T18:48Z"
+         }
+        ]
+       }
+      },
+      {
+       "id": "9",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 17.0,
+        "displayValue": "17"
+       },
+       "team": {
+        "id": "9",
+        "displayName": "Green Bay Packers",
+        "shortDisplayName": "Packers",
+        "abbreviation": "GB",
+        "location": "Green Bay",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/gb.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-10-28T18:22Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401873155",
+   "date": "2026-12-29T01:15Z",
+   "name": "New York Giants at Detroit Lions",
+   "shortName": "NYG @ DET",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401873155",
+     "date": "2026-12-29T01:15Z",
+     "neutralSite": false,
+     "timeValid": true,
+     "status": {
+      "type": {
+       "id": "1",
+       "name": "STATUS_SCHEDULED",
+       "state": "pre",
+       "completed": false,
+       "description": "Scheduled"
+      },
+      "period": 0,
+      "displayClock": "0:00"
+     },
+     "competitors": [
+      {
+       "id": "8",
+       "homeAway": "home",
+       "winner": false,
+       "team": {
+        "id": "8",
+        "displayName": "Detroit Lions",
+        "shortDisplayName": "Lions",
+        "abbreviation": "DET",
+        "location": "Detroit",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-06-25T18:48Z"
+         }
+        ]
+       }
+      },
+      {
+       "id": "19",
+       "homeAway": "away",
+       "winner": false,
+       "team": {
+        "id": "19",
+        "displayName": "New York Giants",
+        "shortDisplayName": "Giants",
+        "abbreviation": "NYG",
+        "location": "New York",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/nyg.png",
+          "width": 500,
+          "height": 500,
+          "alt": "",
+          "rel": [
+           "full",
+           "default"
+          ],
+          "lastUpdated": "2024-06-25T18:55Z"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

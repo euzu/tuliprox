@@ -501,6 +501,77 @@ pub enum EventType {
     Event,
 }
 
+/// One league table as the standings parser reduced it: a fixed, small set of
+/// display stats per row, ready to cache and to serve to the player answer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingsTable {
+    /// The season the provider names (`2026`, `2026-27 ...`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<StandingsGroup>,
+    /// `true` when the parser bounds cut groups or rows from the answer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl StandingsTable {
+    /// Whether the table carries at least one row.
+    #[must_use]
+    pub fn has_rows(&self) -> bool { self.groups.iter().any(|group| !group.rows.is_empty()) }
+}
+
+/// One group (conference, or the league itself) of a standings table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingsGroup {
+    pub name: String,
+    #[serde(default)]
+    pub rows: Vec<StandingsRow>,
+}
+
+/// One team row of a standings table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingsRow {
+    /// The provider's rank of the row, from its note or its `rank` stat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    pub team: StandingsTeam,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<StandingsNote>,
+    #[serde(default)]
+    pub stats: Vec<StandingsStat>,
+}
+
+/// One team of a standings row. `id` is the provider team id, not a player
+/// team key: the answer builds the key from it and the league's sport.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingsTeam {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abbreviation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+}
+
+/// The note of a standings row: a playoff or relegation line from the provider.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingsNote {
+    pub text: String,
+    /// A `#RRGGBB` colour, only when the provider's value has that shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+/// One display stat of a standings row. `key` is the fixed answer key the
+/// player UI translates; `value` is the provider's display text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingsStat {
+    pub key: String,
+    pub value: String,
+}
+
 impl League {
     /// Whether ESPN serves this league.
     #[must_use]

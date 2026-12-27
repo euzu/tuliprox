@@ -11,6 +11,11 @@
 - **Matchday player answer with league list and team keys.** `get-player-events` now lists every league it reads under
   `leagues` (code, name, short name and logo, also for a league without an event in the range) and carries the stable team
   key as the `id` of `home` and `away`. The same club keys alike in its league and in a cup.
+- **Matchday league tables and team seasons for players.** The new player methods `get-player-standings` and
+  `get-player-team-season` answer the league table of a configured ESPN league and the played and coming games of one
+  favourite team. The table comes only from the cache the `refresh-schedules` task fills (one request per league per
+  hour); a season may reach ESPN, bounded by a three-hour cache, at most 20 fetches in 10 minutes for the whole plugin,
+  the ESPN backoff gate and a short timeout per request, with a stale season served when no fetch is allowed.
 - **Stalker portals get the configured device identity.** Serial number, device ID, device ID 2, signature and device
   profile of a Stalker input are now sent with `get_profile`; until now they were saved but had no effect. Empty fields are
   not sent and not made up. An alias with a MAC address of its own does not take the serial number, device IDs and

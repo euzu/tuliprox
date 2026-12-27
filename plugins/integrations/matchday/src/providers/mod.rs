@@ -65,13 +65,31 @@ pub(crate) fn http_get_json_redacted(
     route: &str,
     user_agent: Option<&str>,
 ) -> Result<Value, HttpError> {
+    http_get_json_policy(gate, url, log_url, secret, route, user_agent, HTTP_MAX_ATTEMPTS, HTTP_TIMEOUT)
+}
+
+/// [`http_get_json_redacted`] with a caller-chosen attempt count and per-attempt
+/// timeout. A hook that answers a player may send exactly one attempt per URL
+/// with a timeout that keeps every request of the call inside the hook
+/// deadline; the backoff gate and the status handling stay the same.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn http_get_json_policy(
+    gate: Gate,
+    url: &str,
+    log_url: &str,
+    secret: Option<&str>,
+    route: &str,
+    user_agent: Option<&str>,
+    attempts: u32,
+    timeout: Duration,
+) -> Result<Value, HttpError> {
     if let Some(until) = gate.active(clock::now_unix()) {
         return Err(HttpError::Backoff { until });
     }
     let label = gate.label();
     let mut last = HttpError::Transport("no attempt was made".to_string());
-    for _ in 0..HTTP_MAX_ATTEMPTS {
-        let request = http::Client::new().timeout(HTTP_TIMEOUT).get(url).header("accept", "application/json");
+    for _ in 0..attempts.max(1) {
+        let request = http::Client::new().timeout(timeout).get(url).header("accept", "application/json");
         let request = match user_agent {
             Some(agent) => request.header("user-agent", agent),
             None => request,

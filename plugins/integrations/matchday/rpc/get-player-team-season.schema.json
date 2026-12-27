@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "title": "get-player-team-season",
+  "description": "One team's played and coming games. The answer may fetch from ESPN within strict limits when the season is not cached; a stale season is served when no fetch is allowed.",
+  "properties": {
+    "team": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9:._-]+$",
+      "maxLength": 128,
+      "description": "Team key as carried by get-player-events (<provider>:<sport>:<provider team id>). Required."
+    },
+    "league": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "ESPN league code. Required, and one of the leagues the player answer reads."
+    }
+  },
+  "required": [
+    "team",
+    "league"
+  ],
+  "additionalProperties": false
+}

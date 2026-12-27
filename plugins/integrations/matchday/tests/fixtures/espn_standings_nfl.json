@@ -1,0 +1,654 @@
+{
+ "id": "9",
+ "name": "National Football League",
+ "abbreviation": "NFL",
+ "season": {
+  "year": 2026,
+  "startDate": "2026-08-06T07:00Z",
+  "endDate": "2027-02-16T07:59Z",
+  "displayName": "2026"
+ },
+ "children": [
+  {
+   "name": "American Football Conference",
+   "abbreviation": "AFC",
+   "standings": {
+    "entries": [
+     {
+      "team": {
+       "id": "34",
+       "displayName": "Houston Texans",
+       "shortDisplayName": "Texans",
+       "abbreviation": "HOU",
+       "location": "Houston",
+       "name": "Texans",
+       "logos": [
+        {
+         "href": "https://a.espncdn.com/i/teamlogos/nfl/500/hou.png",
+         "width": 500,
+         "height": 500,
+         "alt": "",
+         "rel": [
+          "full",
+          "default"
+         ],
+         "lastUpdated": "2024-06-25T18:50Z"
+        }
+       ]
+      },
+      "stats": [
+       {
+        "name": "gamesBehind",
+        "displayName": "Games Back",
+        "shortDisplayName": "GB",
+        "description": "Games Back",
+        "abbreviation": "GB",
+        "type": "gamesbehind",
+        "value": 7.0,
+        "displayValue": "7"
+       },
+       {
+        "name": "losses",
+        "displayName": "Losses",
+        "shortDisplayName": "L",
+        "description": "Losses",
+        "abbreviation": "L",
+        "type": "losses",
+        "value": 9.0,
+        "displayValue": "9"
+       },
+       {
+        "name": "playoffSeed",
+        "displayName": "Position",
+        "shortDisplayName": "POS",
+        "description": "Playoff Seed",
+        "abbreviation": "SEED",
+        "type": "playoffseed",
+        "value": 9.0,
+        "displayValue": "9"
+       },
+       {
+        "name": "pointDifferential",
+        "displayName": "Point Differential",
+        "shortDisplayName": "DIFF",
+        "description": "Point Differential",
+        "abbreviation": "DIFF",
+        "type": "pointdifferential",
+        "value": 32.0,
+        "displayValue": "+32"
+       },
+       {
+        "name": "pointsAgainst",
+        "displayName": "Points Against",
+        "shortDisplayName": "PA",
+        "description": "Total Points Against",
+        "abbreviation": "PA",
+        "type": "pointsagainst",
+        "value": 309.0,
+        "displayValue": "309"
+       },
+       {
+        "name": "pointsFor",
+        "displayName": "Points For",
+        "shortDisplayName": "PF",
+        "description": "Total Points For",
+        "abbreviation": "PF",
+        "type": "pointsfor",
+        "value": 341.0,
+        "displayValue": "341"
+       },
+       {
+        "name": "streak",
+        "displayName": "Streak",
+        "shortDisplayName": "STRK",
+        "description": "Current Streak",
+        "abbreviation": "STRK",
+        "type": "streak",
+        "value": 1.0,
+        "displayValue": "W1"
+       },
+       {
+        "name": "ties",
+        "displayName": "Ties",
+        "shortDisplayName": "T",
+        "description": "Ties",
+        "abbreviation": "T",
+        "type": "ties",
+        "value": 0.0,
+        "displayValue": "0"
+       },
+       {
+        "name": "winPercent",
+        "displayName": "Win Percentage",
+        "shortDisplayName": "PCT",
+        "description": "Winning Percentage",
+        "abbreviation": "PCT",
+        "type": "winpercent",
+        "value": 0.4,
+        "displayValue": ".400"
+       },
+       {
+        "name": "wins",
+        "displayName": "Wins",
+        "shortDisplayName": "W",
+        "description": "Wins",
+        "abbreviation": "W",
+        "type": "wins",
+        "value": 6.0,
+        "displayValue": "6"
+       }
+      ]
+     },
+     {
+      "team": {
+       "id": "2",
+       "displayName": "Buffalo Bills",
+       "shortDisplayName": "Bills",
+       "abbreviation": "BUF",
+       "location": "Buffalo",
+       "name": "Bills",
+       "logos": [
+        {
+         "href": "https://a.espncdn.com/i/teamlogos/nfl/500/buf.png",
+         "width": 500,
+         "height": 500,
+         "alt": "",
+         "rel": [
+          "full",
+          "default"
+         ],
+         "lastUpdated": "2024-06-25T18:45Z"
+        }
+       ]
+      },
+      "stats": [
+       {
+        "name": "gamesBehind",
+        "displayName": "Games Back",
+        "shortDisplayName": "GB",
+        "description": "Games Back",
+        "abbreviation": "GB",
+        "type": "gamesbehind",
+        "value": 0.0,
+        "displayValue": "-"
+       },
+       {
+        "name": "losses",
+        "displayName": "Losses",
+        "shortDisplayName": "L",
+        "description": "Losses",
+        "abbreviation": "L",
+        "type": "losses",
+        "value": 2.0,
+        "displayValue": "2"
+       },
+       {
+        "name": "playoffSeed",
+        "displayName": "Position",
+        "shortDisplayName": "POS",
+        "description": "Playoff Seed",
+        "abbreviation": "SEED",
+        "type": "playoffseed",
+        "value": 1.0,
+        "displayValue": "1"
+       },
+       {
+        "name": "pointDifferential",
+        "displayName": "Point Differential",
+        "shortDisplayName": "DIFF",
+        "description": "Point Differential",
+        "abbreviation": "DIFF",
+        "type": "pointdifferential",
+        "value": 119.0,
+        "displayValue": "+119"
+       },
+       {
+        "name": "pointsAgainst",
+        "displayName": "Points Against",
+        "shortDisplayName": "PA",
+        "description": "Total Points Against",
+        "abbreviation": "PA",
+        "type": "pointsagainst",
+        "value": 329.0,
+        "displayValue": "329"
+       },
+       {
+        "name": "pointsFor",
+        "displayName": "Points For",
+        "shortDisplayName": "PF",
+        "description": "Total Points For",
+        "abbreviation": "PF",
+        "type": "pointsfor",
+        "value": 448.0,
+        "displayValue": "448"
+       },
+       {
+        "name": "streak",
+        "displayName": "Streak",
+        "shortDisplayName": "STRK",
+        "description": "Current Streak",
+        "abbreviation": "STRK",
+        "type": "streak",
+        "value": 3.0,
+        "displayValue": "W3"
+       },
+       {
+        "name": "ties",
+        "displayName": "Ties",
+        "shortDisplayName": "T",
+        "description": "Ties",
+        "abbreviation": "T",
+        "type": "ties",
+        "value": 0.0,
+        "displayValue": "0"
+       },
+       {
+        "name": "winPercent",
+        "displayName": "Win Percentage",
+        "shortDisplayName": "PCT",
+        "description": "Winning Percentage",
+        "abbreviation": "PCT",
+        "type": "winpercent",
+        "value": 0.8666667,
+        "displayValue": ".867"
+       },
+       {
+        "name": "wins",
+        "displayName": "Wins",
+        "shortDisplayName": "W",
+        "description": "Wins",
+        "abbreviation": "W",
+        "type": "wins",
+        "value": 13.0,
+        "displayValue": "13"
+       }
+      ]
+     },
+     {
+      "team": {
+       "id": "30",
+       "displayName": "Jacksonville Jaguars",
+       "shortDisplayName": "Jaguars",
+       "abbreviation": "JAX",
+       "location": "Jacksonville",
+       "name": "Jaguars",
+       "logos": [
+        {
+         "href": "https://a.espncdn.com/i/teamlogos/nfl/500/jax.png",
+         "width": 500,
+         "height": 500,
+         "alt": "",
+         "rel": [
+          "full",
+          "default"
+         ],
+         "lastUpdated": "2024-06-25T18:50Z"
+        }
+       ]
+      },
+      "stats": [
+       {
+        "name": "gamesBehind",
+        "displayName": "Games Back",
+        "shortDisplayName": "GB",
+        "description": "Games Back",
+        "abbreviation": "GB",
+        "type": "gamesbehind",
+        "value": 2.5,
+        "displayValue": "2.5"
+       },
+       {
+        "name": "losses",
+        "displayName": "Losses",
+        "shortDisplayName": "L",
+        "description": "Losses",
+        "abbreviation": "L",
+        "type": "losses",
+        "value": 4.0,
+        "displayValue": "4"
+       },
+       {
+        "name": "playoffSeed",
+        "displayName": "Position",
+        "shortDisplayName": "POS",
+        "description": "Playoff Seed",
+        "abbreviation": "SEED",
+        "type": "playoffseed",
+        "value": 3.0,
+        "displayValue": "3"
+       },
+       {
+        "name": "pointDifferential",
+        "displayName": "Point Differential",
+        "shortDisplayName": "DIFF",
+        "description": "Point Differential",
+        "abbreviation": "DIFF",
+        "type": "pointdifferential",
+        "value": 143.0,
+        "displayValue": "+143"
+       },
+       {
+        "name": "pointsAgainst",
+        "displayName": "Points Against",
+        "shortDisplayName": "PA",
+        "description": "Total Points Against",
+        "abbreviation": "PA",
+        "type": "pointsagainst",
+        "value": 233.0,
+        "displayValue": "233"
+       },
+       {
+        "name": "pointsFor",
+        "displayName": "Points For",
+        "shortDisplayName": "PF",
+        "description": "Total Points For",
+        "abbreviation": "PF",
+        "type": "pointsfor",
+        "value": 376.0,
+        "displayValue": "376"
+       },
+       {
+        "name": "streak",
+        "displayName": "Streak",
+        "shortDisplayName": "STRK",
+        "description": "Current Streak",
+        "abbreviation": "STRK",
+        "type": "streak",
+        "value": 2.0,
+        "displayValue": "W2"
+       },
+       {
+        "name": "ties",
+        "displayName": "Ties",
+        "shortDisplayName": "T",
+        "description": "Ties",
+        "abbreviation": "T",
+        "type": "ties",
+        "value": 0.0,
+        "displayValue": "0"
+       },
+       {
+        "name": "winPercent",
+        "displayName": "Win Percentage",
+        "shortDisplayName": "PCT",
+        "description": "Winning Percentage",
+        "abbreviation": "PCT",
+        "type": "winpercent",
+        "value": 0.71428573,
+        "displayValue": ".714"
+       },
+       {
+        "name": "wins",
+        "displayName": "Wins",
+        "shortDisplayName": "W",
+        "description": "Wins",
+        "abbreviation": "W",
+        "type": "wins",
+        "value": 10.0,
+        "displayValue": "10"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "National Football Conference",
+   "abbreviation": "NFC",
+   "standings": {
+    "entries": [
+     {
+      "team": {
+       "id": "25",
+       "displayName": "San Francisco 49ers",
+       "shortDisplayName": "49ers",
+       "abbreviation": "SF",
+       "location": "San Francisco",
+       "name": "49ers",
+       "logos": [
+        {
+         "href": "https://a.espncdn.com/i/teamlogos/nfl/500/sf.png",
+         "width": 500,
+         "height": 500,
+         "alt": "",
+         "rel": [
+          "full",
+          "default"
+         ],
+         "lastUpdated": "2024-06-25T18:56Z"
+        }
+       ]
+      },
+      "stats": [
+       {
+        "name": "gamesBehind",
+        "displayName": "Games Back",
+        "shortDisplayName": "GB",
+        "description": "Games Back",
+        "abbreviation": "GB",
+        "type": "gamesbehind",
+        "value": 0.0,
+        "displayValue": "-"
+       },
+       {
+        "name": "losses",
+        "displayName": "Losses",
+        "shortDisplayName": "L",
+        "description": "Losses",
+        "abbreviation": "L",
+        "type": "losses",
+        "value": 1.0,
+        "displayValue": "1"
+       },
+       {
+        "name": "playoffSeed",
+        "displayName": "Position",
+        "shortDisplayName": "POS",
+        "description": "Playoff Seed",
+        "abbreviation": "SEED",
+        "type": "playoffseed",
+        "value": 1.0,
+        "displayValue": "1"
+       },
+       {
+        "name": "pointDifferential",
+        "displayName": "Point Differential",
+        "shortDisplayName": "DIFF",
+        "description": "Point Differential",
+        "abbreviation": "DIFF",
+        "type": "pointdifferential",
+        "value": 148.0,
+        "displayValue": "+148"
+       },
+       {
+        "name": "pointsAgainst",
+        "displayName": "Points Against",
+        "shortDisplayName": "PA",
+        "description": "Total Points Against",
+        "abbreviation": "PA",
+        "type": "pointsagainst",
+        "value": 279.0,
+        "displayValue": "279"
+       },
+       {
+        "name": "pointsFor",
+        "displayName": "Points For",
+        "shortDisplayName": "PF",
+        "description": "Total Points For",
+        "abbreviation": "PF",
+        "type": "pointsfor",
+        "value": 427.0,
+        "displayValue": "427"
+       },
+       {
+        "name": "streak",
+        "displayName": "Streak",
+        "shortDisplayName": "STRK",
+        "description": "Current Streak",
+        "abbreviation": "STRK",
+        "type": "streak",
+        "value": 7.0,
+        "displayValue": "W7"
+       },
+       {
+        "name": "ties",
+        "displayName": "Ties",
+        "shortDisplayName": "T",
+        "description": "Ties",
+        "abbreviation": "T",
+        "type": "ties",
+        "value": 0.0,
+        "displayValue": "0"
+       },
+       {
+        "name": "winPercent",
+        "displayName": "Win Percentage",
+        "shortDisplayName": "PCT",
+        "description": "Winning Percentage",
+        "abbreviation": "PCT",
+        "type": "winpercent",
+        "value": 0.9285714,
+        "displayValue": ".929"
+       },
+       {
+        "name": "wins",
+        "displayName": "Wins",
+        "shortDisplayName": "W",
+        "description": "Wins",
+        "abbreviation": "W",
+        "type": "wins",
+        "value": 13.0,
+        "displayValue": "13"
+       }
+      ]
+     },
+     {
+      "team": {
+       "id": "29",
+       "displayName": "Carolina Panthers",
+       "shortDisplayName": "Panthers",
+       "abbreviation": "CAR",
+       "location": "Carolina",
+       "name": "Panthers",
+       "logos": [
+        {
+         "href": "https://a.espncdn.com/i/teamlogos/nfl/500/car.png",
+         "width": 500,
+         "height": 500,
+         "alt": "",
+         "rel": [
+          "full",
+          "default"
+         ],
+         "lastUpdated": "2024-06-25T18:45Z"
+        }
+       ]
+      },
+      "stats": [
+       {
+        "name": "gamesBehind",
+        "displayName": "Games Back",
+        "shortDisplayName": "GB",
+        "description": "Games Back",
+        "abbreviation": "GB",
+        "type": "gamesbehind",
+        "value": 5.0,
+        "displayValue": "5"
+       },
+       {
+        "name": "losses",
+        "displayName": "Losses",
+        "shortDisplayName": "L",
+        "description": "Losses",
+        "abbreviation": "L",
+        "type": "losses",
+        "value": 6.0,
+        "displayValue": "6"
+       },
+       {
+        "name": "playoffSeed",
+        "displayName": "Position",
+        "shortDisplayName": "POS",
+        "description": "Playoff Seed",
+        "abbreviation": "SEED",
+        "type": "playoffseed",
+        "value": 4.0,
+        "displayValue": "4"
+       },
+       {
+        "name": "pointDifferential",
+        "displayName": "Point Differential",
+        "shortDisplayName": "DIFF",
+        "description": "Point Differential",
+        "abbreviation": "DIFF",
+        "type": "pointdifferential",
+        "value": 32.0,
+        "displayValue": "+32"
+       },
+       {
+        "name": "pointsAgainst",
+        "displayName": "Points Against",
+        "shortDisplayName": "PA",
+        "description": "Total Points Against",
+        "abbreviation": "PA",
+        "type": "pointsagainst",
+        "value": 374.0,
+        "displayValue": "374"
+       },
+       {
+        "name": "pointsFor",
+        "displayName": "Points For",
+        "shortDisplayName": "PF",
+        "description": "Total Points For",
+        "abbreviation": "PF",
+        "type": "pointsfor",
+        "value": 406.0,
+        "displayValue": "406"
+       },
+       {
+        "name": "streak",
+        "displayName": "Streak",
+        "shortDisplayName": "STRK",
+        "description": "Current Streak",
+        "abbreviation": "STRK",
+        "type": "streak",
+        "value": 2.0,
+        "displayValue": "W2"
+       },
+       {
+        "name": "ties",
+        "displayName": "Ties",
+        "shortDisplayName": "T",
+        "description": "Ties",
+        "abbreviation": "T",
+        "type": "ties",
+        "value": 0.0,
+        "displayValue": "0"
+       },
+       {
+        "name": "winPercent",
+        "displayName": "Win Percentage",
+        "shortDisplayName": "PCT",
+        "description": "Winning Percentage",
+        "abbreviation": "PCT",
+        "type": "winpercent",
+        "value": 0.5714286,
+        "displayValue": ".571"
+       },
+       {
+        "name": "wins",
+        "displayName": "Wins",
+        "shortDisplayName": "W",
+        "description": "Wins",
+        "abbreviation": "W",
+        "type": "wins",
+        "value": 8.0,
+        "displayValue": "8"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ ]
+}

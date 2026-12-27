@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "title": "get-player-standings",
+  "description": "The cached standings table of one configured league. The answer reads the cache only; the refresh-schedules task writes the table.",
+  "properties": {
+    "league": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "ESPN league code. Required, and one of the leagues the player answer reads."
+    }
+  },
+  "required": [
+    "league"
+  ],
+  "additionalProperties": false
+}

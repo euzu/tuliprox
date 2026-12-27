@@ -31,7 +31,9 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
   (`team_schedule_days_ahead`, up to 8 rounds per run) via `eventsround.php`, and for configured team channels fetches
   `search_all_teams.php` once per league merged with cached event teams (the default free key `123` caps
   `eventsday.php` at 3 events and lists at 10; a premium `thesportsdb_api_key` avoids the caps).
-  Team stats and records run for ESPN leagues only and are not available for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues. When the set of
+  Team stats and records run for ESPN leagues only and are not available for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues.
+  After the schedules, the run refreshes the standings table of every ESPN league the player answer reads (one request
+  per league per hour; a league without a table caches the empty answer). When the set of
   events whose create window opened or whose delete time passed — or a configured team's game window — changed since
   the last run, the task asks the host for a playlist update. `busy` and `rate-limited` are normal answers and never
   fail the run.
@@ -274,7 +276,9 @@ schedules:
     task: refresh-schedules
 ```
 
-`concurrency: skip` drops a new run while one is still going. In the Web UI, you can schedule the task under
+After the schedules, a run also refreshes the standings table of every ESPN league the player answer reads that has
+team endpoints: one request per league per hour, a league without a table caches the empty answer for that hour, and
+a failed request keeps the cached table. `concurrency: skip` drops a new run while one is still going. In the Web UI, you can schedule the task under
 **Config -> Schedules** (**Plugin task** -> `matchday` / `refresh-schedules`) and run it immediately on **Plugins -> Tasks ->
 Run now**. Over HTTP, a manual run is `POST /api/v1/plugins/matchday/tasks/refresh-schedules/run` and the plugin's
 task list is `GET /api/v1/plugins/matchday/tasks`. Run it after changing leagues, because the cached schedules of a new
@@ -551,8 +555,8 @@ admin approved the plugin with MCP exposure and `mcp.plugin_tools` is enabled; t
 | `set-correction` | write | — | Pin the stream `stream_key` of `input` to an event id, or to `ignore` (both fields required; `input` is matched case-insensitively). |
 | `delete-correction` | write | — | Remove the correction of `stream_key` of `input`. |
 
-`get-player-events` is not on this route and not an MCP tool: it is the player-audience method, see
-[Player API](#player-api-get-player-events) below.
+`get-player-events`, `get-player-standings` and `get-player-team-season` are not on this route and not MCP tools:
+they are the player-audience methods, see [Player API](#player-api-get-player-events) below.
 
 ## Player API (`get-player-events`)
 
@@ -569,7 +573,8 @@ tool. The caller needs the `player_features.plugin_rpc` plan feature (default `f
 cluster; only then does `GET /api/v1/me/capabilities` list it under `plugin_rpc`. The route allows 30 calls per minute
 per user and plugin.
 
-The request reads the cache only — a player call never triggers a provider request. Every field is optional:
+This request reads the cache only — a `get-player-events` call never triggers a provider request (the team season
+method below is the one exception). Every field is optional:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -663,6 +668,125 @@ playlist and removes the whole element when the caller's playlist does not carry
 `"channels": []` means the caller's playlist carries none of the event's channels; it is not an error. An input name
 appears only inside `managed_channel_ref.name`, which the host drops with the reference.
 
+### League standings (`get-player-standings`)
+
+`POST /api/v1/me/plugins/matchday/rpc/get-player-standings` answers the league table of one league. It reads the
+cache only and never makes a request: only the `refresh-schedules` task writes the table, for every league the player
+answer reads whose provider is ESPN and that has team endpoints, at most once an hour per league. A stale table is
+served; a failed refresh keeps it.
+
+```json
+{"league": "nfl"}
+```
+
+```json
+{
+  "league": "nfl",
+  "name": "National Football League",
+  "season": "2026",
+  "updated": 1795953000,
+  "available": true,
+  "truncated": false,
+  "groups": [
+    {
+      "name": "American Football Conference",
+      "rows": [
+        {
+          "team": {"id": "espn:football:2", "name": "Buffalo Bills", "abbreviation": "BUF", "logo": "https://…"},
+          "stats": [
+            {"key": "wins", "value": "13"},
+            {"key": "losses", "value": "2"},
+            {"key": "pct", "value": ".867"},
+            {"key": "gb", "value": "-"},
+            {"key": "diff", "value": "+119"},
+            {"key": "streak", "value": "W3"}
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `league` is required and must be a league the player answer reads; an unknown or not configured league is an
+  error. A known league without a table answers `available: false` with no groups and no error.
+- `groups` are the provider's groups (the conferences of a US league, the league itself for soccer), each with its
+  rows in table order: by rank when the provider names one, else by playoff seed, else the provider's order. `rank`
+  and the optional `note` (`text`, plus `color` only when the provider's color is a `#RRGGBB` value) come from the
+  row. `team.id` is the same favourite-team key as in `get-player-events`.
+- `stats` is a fixed, small key set in a fixed order; the player UI translates the keys. Soccer serves `played`,
+  `wins`, `draws`, `losses`, `goals_for`, `goals_against`, `diff` and `points`. Every other sport serves `wins`,
+  `losses`, `ties`, `pct`, `gb`, `diff` and `streak` — only the keys the provider actually has, and `ties` only when
+  some row of the league has a tie count other than zero. Hockey additionally serves `points` and `ot_losses` when
+  present. `value` is the provider's display text, not a number the client has to format.
+- `season` is the provider's season name and `updated` the host clock the cached table was fetched at; both are
+  omitted when the cache holds no table.
+- `truncated: true` means the parser bounds (40 groups, 400 rows) or the answer size budget cut the table short.
+
+### One team's season (`get-player-team-season`)
+
+`POST /api/v1/me/plugins/matchday/rpc/get-player-team-season` answers one team's played and coming games, for a
+favourite team the plugin does not otherwise know. This is the one player method that may reach ESPN:
+
+```json
+{"team": "espn:football:8", "league": "nfl"}
+```
+
+`team` is a team key as `get-player-events` carries it in `home.id` and `away.id`; `league` is a league code the
+player answer reads. The key is parsed strictly: the provider must be `espn`, the sport must be the sport of the
+league's route, and the id must be a provider id. A key of another provider or sport, a league the player answer does
+not read, and a league without team endpoints answer `available: false` with `reason: "unsupported"`; a malformed
+key or league code is an error.
+
+The fetch is bounded so a player call cannot turn into an ESPN lane:
+
+- a season is cached for three hours; a stale season is served when no fetch is allowed or a fetch fails;
+- at most 20 fetches in 10 minutes for the whole plugin, counted before the request (the counter lives in the plugin
+  KV store, which all plugin instances share) — over the limit no request is sent and the answer is the stale season
+  or `available: false` with `reason: "busy"`;
+- the ESPN backoff gate applies as everywhere; each URL is asked once with a two-second timeout, so even the two
+  requests of a soccer team stay below the five-second hook deadline;
+- a failed fetch is remembered for five minutes, so a broken team is not asked on every click (`reason: "failed"`
+  when no stale season exists);
+- seasons live in 128 fixed slots, hashed from league and team; a team that lands in an occupied slot evicts the
+  previous season, and the sweep never manages seasons (with at most 200 games per season, the slots bound the
+  storage).
+
+Soccer needs both ESPN answers — the plain schedule carries the played games, `schedule?fixture=true` the coming
+ones — joined by event id; every other sport needs the one schedule answer. The answer carries the same game shape as
+`get-player-events` events, without channels:
+
+```json
+{
+  "team": "espn:football:8",
+  "league": "nfl",
+  "now": 1795953600,
+  "timezone": "UTC",
+  "updated": 1795953000,
+  "available": true,
+  "bye_week": 6,
+  "truncated": false,
+  "games": [
+    {
+      "id": "401872923",
+      "league": "nfl",
+      "sport": "football",
+      "name": "New Orleans Saints at Detroit Lions",
+      "start": 1789315200,
+      "end": 1789326600,
+      "status": "final",
+      "home": {"id": "espn:football:8", "name": "Detroit Lions", "abbreviation": "DET", "score": 31},
+      "away": {"id": "espn:football:18", "name": "New Orleans Saints", "abbreviation": "NO", "score": 17},
+      "channels": []
+    }
+  ]
+}
+```
+
+- `games` are sorted by start and bounded at 200; `truncated: true` says the bound or the answer budget cut them.
+- `bye_week` is present only when the provider names a bye week (the American schedules).
+- `updated` is the host clock the served season was fetched at.
+
 ## Limits
 
 | Limit | Value |
@@ -680,6 +804,8 @@ appears only inside `managed_channel_ref.name`, which the host drops with the re
 | Work per `playlist.loaded` call | 1 s inventory scan budget; at most 4,000 streams and 3 s from hook entry for matching |
 | Logos | through the host image cache: 2 MiB per image, 64 MiB per plugin |
 | Upstream requests | host outbound HTTP limits: 30 s per attempt, 8 concurrent, 20 per second (burst 40), circuit breaker after 5 failures for 30 s |
+| Standings tables | written by the `refresh-schedules` task only: one request per league per hour, 40 groups and 400 rows per table |
+| Team seasons from a player call | at most 20 fetches in 10 minutes for the whole plugin, one attempt per URL at a 2 s timeout; 128 fixed season slots with at most 200 games each |
 
 The match work is bounded: what does not fit into one `playlist.loaded` call is left for the next run. When the
 channel or programme budget of a binding runs out, the remaining team guides are omitted and the cut is logged, so the
