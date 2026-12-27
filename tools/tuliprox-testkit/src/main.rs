@@ -2182,9 +2182,36 @@ async fn wait_for_validated_account(accounts: &mut watch::Receiver<BTreeSet<Stri
         .is_ok_and(|seen| seen.is_ok())
 }
 
-/// The playback a DELETE of a stream stops: the named one, or the user's last started playback.
-fn playback_stopped_on_delete<'a>(named: Option<&'a str>, last_started: Option<&'a str>) -> Option<&'a str> {
-    named.or(last_started)
+/// The playback a DELETE of a stream stops: the named one, or the one resolved by the deleted stream's uid.
+fn playback_stopped_on_delete<'a>(named: Option<&'a str>, by_uid: Option<&'a str>) -> Option<&'a str> {
+    named.or(by_uid)
+}
+
+/// The playback whose stream session carries `uid` in its low half, if known.
+fn playback_for_stream_uid(sessions: &HashMap<String, u64>, uid: u64) -> Option<&str> {
+    sessions
+        .iter()
+        .find(|(_, session_id)| **session_id & 0xffff_ffff == uid)
+        .map(|(playback_id, _)| playback_id.as_str())
+}
+
+/// Releases `pid` from the oracle of `username` and drops its playback-user
+/// entry, so a later stop does not release the same playback twice. Returns
+/// whether the oracle released it; a failed release keeps the entry.
+fn release_deleted_playback(
+    oracles: &mut HashMap<String, AdmissionOracle>,
+    playback_users: &mut HashMap<String, String>,
+    username: &str,
+    pid: &str,
+) -> bool {
+    let Some(oracle) = oracles.get_mut(username) else {
+        return false;
+    };
+    if oracle.release(pid).is_err() {
+        return false;
+    }
+    playback_users.remove(pid);
+    true
 }
 
 fn matches_expected_eviction(
@@ -4370,6 +4397,7 @@ async fn execute_scenario_steps_with_probe<'a>(
                     }
                 };
                 let mut path = api_req.path.clone().unwrap_or_default();
+                let mut deleted_stream_uid: Option<u64> = None;
                 if path.contains("{uid}") {
                     let streams_res = http_client
                         .get(format!("{}/api/v1/me/streams", scenario.tuliprox.base_url.trim_end_matches('/')))
@@ -4380,6 +4408,7 @@ async fn execute_scenario_steps_with_probe<'a>(
                     let streams: Vec<serde_json::Value> = streams_res.json().await.unwrap_or_default();
                     let stream_uid = streams.first().and_then(|s| s.get("uid")).and_then(serde_json::Value::as_u64);
                     if let Some(uid) = stream_uid {
+                        deleted_stream_uid = Some(uid);
                         path = path.replace("{uid}", &uid.to_string());
                     }
                 }
@@ -4542,15 +4571,13 @@ async fn execute_scenario_steps_with_probe<'a>(
                     sleep_poll_step(poll_interval, deadline).await;
                 }
                 if api_req.method.eq_ignore_ascii_case("DELETE") && path.contains("/me/streams/") && status == 204 {
-                    let stopped = playback_stopped_on_delete(
-                        api_req.playback_id.as_deref(),
-                        actor_playbacks.get(username).map(String::as_str),
-                    );
+                    // Without a named playback, the deleted stream itself is stopped:
+                    // resolve it by its uid, never by the last started playback.
+                    let by_uid = deleted_stream_uid.and_then(|uid| playback_for_stream_uid(&playback_session_ids, uid));
+                    let stopped = playback_stopped_on_delete(api_req.playback_id.as_deref(), by_uid);
                     if let Some(pid) = stopped {
                         if let Some(oracles) = admission_oracles.as_mut() {
-                            if let Some(oracle) = oracles.get_mut(username) {
-                                let _ = oracle.release(pid);
-                            }
+                            release_deleted_playback(oracles, &mut playback_users, username, pid);
                         }
                         stopped_playbacks.insert(pid.to_owned());
                         expected_terminations.insert(pid.to_owned());
@@ -6036,6 +6063,55 @@ mod tests {
         assert_eq!(playback_stopped_on_delete(Some("a"), None), Some("a"));
         assert_eq!(playback_stopped_on_delete(None, Some("b")), Some("b"));
         assert_eq!(playback_stopped_on_delete(None, None), None);
+    }
+
+    #[test]
+    fn a_delete_without_a_playback_id_resolves_the_deleted_stream_by_uid() {
+        let sessions: HashMap<String, u64> =
+            [("playback-a".to_string(), (123_u64 << 32) | 0x11), ("playback-b".to_string(), (123_u64 << 32) | 0x12)]
+                .into();
+        assert_eq!(playback_for_stream_uid(&sessions, 17), Some("playback-a"));
+        assert_eq!(playback_for_stream_uid(&sessions, 18), Some("playback-b"));
+        assert_eq!(playback_for_stream_uid(&sessions, 19), None);
+        assert_eq!(
+            playback_stopped_on_delete(None, playback_for_stream_uid(&sessions, 17)),
+            Some("playback-a"),
+            "the deleted stream, not the last started one"
+        );
+        assert_eq!(
+            playback_stopped_on_delete(None, playback_for_stream_uid(&sessions, 19)),
+            None,
+            "an unresolved uid marks nothing"
+        );
+        assert_eq!(
+            playback_stopped_on_delete(Some("playback-b"), playback_for_stream_uid(&sessions, 17)),
+            Some("playback-b"),
+            "a named playback wins"
+        );
+    }
+
+    #[test]
+    fn releasing_a_deleted_playback_clears_its_playback_user() {
+        let mut oracle = AdmissionOracle::new(2, Vec::new());
+        oracle
+            .admit(AdmissionRequest {
+                playback_id: "playback-a".to_string(),
+                client_ip: "10.0.0.1".to_string(),
+                started_order: 1,
+            })
+            .expect("the playback is admitted");
+        let mut oracles = HashMap::from([("alice".to_string(), oracle)]);
+        let mut users = HashMap::from([
+            ("playback-a".to_string(), "alice".to_string()),
+            ("playback-b".to_string(), "alice".to_string()),
+        ]);
+
+        assert!(release_deleted_playback(&mut oracles, &mut users, "alice", "playback-a"));
+        assert!(!users.contains_key("playback-a"), "a later stop must not release the playback again");
+        assert!(users.contains_key("playback-b"));
+
+        assert!(!release_deleted_playback(&mut oracles, &mut users, "alice", "playback-b"));
+        assert!(users.contains_key("playback-b"), "a failed release keeps the ownership entry");
     }
 
     #[test]
