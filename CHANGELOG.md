@@ -14,6 +14,11 @@
   parked account stays in the file with its state.
 - **Explorer next to EPG in the sidebar.** *Explorer* and *Metadata queue* changed places, so *Explorer* and *EPG* are
   neighbours.
+- **HLS start gives the account back.** When a player left while its HLS stream was being prepared, the provider account
+  could stay in use until the server restarted.
+- **Finished metadata workers leave the list.** They stayed listed until the next task of their input arrived.
+- **Icons take the text color.** Icons without a color of their own were black, for example in the search field of the
+  plugins page.
 - **Plugin runtime update.** wasmtime moves to 50.0.5, which closes several security holes in the plugin sandbox, among
   them RUSTSEC-2026-0634 and RUSTSEC-2026-0637.
 - **Favourite teams on the shelf.** Users with `web_player` can save up to 100 favourite teams under
