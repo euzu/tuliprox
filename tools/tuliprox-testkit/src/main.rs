@@ -2186,11 +2186,11 @@ fn matches_expected_eviction(
     playback_id: &str,
     expected_terminations: &HashSet<String>,
     outcome: &PlaybackOutcome,
-    kicked_session: bool,
+    ended_session: bool,
 ) -> bool {
     expected_terminations.contains(playback_id)
         && (matches!(outcome, PlaybackOutcome::UnexpectedEof { .. })
-            || (kicked_session && matches!(outcome, PlaybackOutcome::StreamInterrupted { .. })))
+            || (ended_session && matches!(outcome, PlaybackOutcome::StreamInterrupted { .. })))
 }
 
 fn observe_new_stream_session(
@@ -2216,19 +2216,31 @@ fn observe_new_stream_session(
     session_id
 }
 
-fn history_confirms_kick(history: &serde_json::Value, session_id: u64) -> bool {
+/// The reason the history has for a stream the server ended: closed when the viewer stopped it, otherwise kicked.
+const fn expected_end_reason(stopped_by_viewer: bool) -> &'static str {
+    if stopped_by_viewer {
+        "client_closed"
+    } else {
+        "client_kicked"
+    }
+}
+
+fn history_confirms_end(history: &serde_json::Value, session_id: u64, reason: &str) -> bool {
     history["items"].as_array().is_some_and(|items| {
         items.iter().any(|item| {
-            item["session_id"].as_u64() == Some(session_id)
-                && item["disconnect_reason"].as_str() == Some("client_kicked")
+            item["session_id"].as_u64() == Some(session_id) && item["disconnect_reason"].as_str() == Some(reason)
         })
     })
 }
 
-async fn wait_for_kicked_session(observer: &TuliproxObserver, session_id: u64) -> bool {
+async fn wait_for_ended_session(observer: &TuliproxObserver, session_id: u64, reason: &str) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if observer.stream_history(session_id).await.is_ok_and(|history| history_confirms_kick(&history, session_id)) {
+        if observer
+            .stream_history(session_id)
+            .await
+            .is_ok_and(|history| history_confirms_end(&history, session_id, reason))
+        {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -4230,6 +4242,7 @@ async fn execute_scenario_steps_with_probe<'a>(
     let mut tv_ts_playbacks: HashMap<String, TvTsPlayback> = HashMap::new();
     let mut remote_playbacks: HashMap<String, String> = HashMap::new();
     let mut expected_terminations = HashSet::new();
+    let mut stopped_playbacks = HashSet::new();
     let mut playback_users = HashMap::new();
     let mut seen_stream_uids = HashSet::new();
     let mut playback_session_ids = HashMap::new();
@@ -4528,11 +4541,13 @@ async fn execute_scenario_steps_with_probe<'a>(
                         if let Some(oracle) = oracles.get_mut(username) {
                             if let Some(pid) = actor_playbacks.get(username) {
                                 let _ = oracle.release(pid);
+                                stopped_playbacks.insert(pid.clone());
                                 expected_terminations.insert(pid.clone());
                             }
                         }
                     }
                     if let Some(pid) = &api_req.playback_id {
+                        stopped_playbacks.insert(pid.clone());
                         expected_terminations.insert(pid.clone());
                     }
                 }
@@ -5624,13 +5639,14 @@ async fn execute_scenario_steps_with_probe<'a>(
                     any_failed = true;
                 }
                 Ok(Ok(Ok(outcome))) => {
-                    let kicked_session = matches!(outcome, PlaybackOutcome::StreamInterrupted { .. })
+                    let reason = expected_end_reason(stopped_playbacks.contains(&held.playback_id));
+                    let ended_session = matches!(outcome, PlaybackOutcome::StreamInterrupted { .. })
                         && if let Some(session_id) = playback_session_ids.get(&held.playback_id) {
-                            wait_for_kicked_session(observer, *session_id).await
+                            wait_for_ended_session(observer, *session_id, reason).await
                         } else {
                             false
                         };
-                    if matches_expected_eviction(&held.playback_id, &expected_terminations, &outcome, kicked_session) {
+                    if matches_expected_eviction(&held.playback_id, &expected_terminations, &outcome, ended_session) {
                         events.push((event_playback_id, "evicted"));
                     } else {
                         events.push((event_playback_id, "unexpected_eviction_terminal"));
@@ -6158,7 +6174,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_stream_needs_matching_kick_record() {
+    fn interrupted_stream_needs_matching_end_record() {
         let streams = serde_json::json!([
             {"uid": 17, "ts": 123, "username": "alice"},
             {"uid": 18, "ts": 123, "username": "bob"}
@@ -6170,11 +6186,14 @@ mod tests {
             {"session_id": (123_u64 << 32) | 0x12, "disconnect_reason": "client_kicked"},
             {"session_id": (123_u64 << 32) | 0x11, "disconnect_reason": "client_closed"}
         ]});
-        assert!(!history_confirms_kick(&history, session_id.unwrap_or_default()));
+        let session_id = session_id.unwrap_or_default();
+        assert!(!history_confirms_end(&history, session_id, expected_end_reason(false)));
+        assert!(history_confirms_end(&history, session_id, expected_end_reason(true)));
         let kicked = serde_json::json!({"items": [
             {"session_id": (123_u64 << 32) | 0x11, "disconnect_reason": "client_kicked"}
         ]});
-        assert!(history_confirms_kick(&kicked, session_id.unwrap_or_default()));
+        assert!(history_confirms_end(&kicked, session_id, expected_end_reason(false)));
+        assert!(!history_confirms_end(&kicked, session_id, expected_end_reason(true)));
     }
 
     #[test]
