@@ -19,8 +19,8 @@ use crate::{
             resource_proxy_response, resource_redirect_or_proxy, separate_number_and_remainder, serve_recording_vod,
             should_allow_exhausted_shared_reconnect, stream_response, stream_response_with_provider_handle,
             try_option_bad_request, try_result_bad_request, try_unwrap_body, tv_channel_id_for, tv_entry_head_response,
-            tv_stream_response_guarded, visible_recording_by_vod_id, AppendRecordingVod, RedirectParams,
-            RedirectSigningItem,
+            tv_stream_response_guarded, visible_recording_by_vod_id, AppendRecordingVod, ProviderStreamRequest,
+            RedirectParams, RedirectSigningItem,
         },
         endpoints::{
             hls_api::{
@@ -1832,27 +1832,27 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         let is_live = stream_req.context != ApiStreamContext::Timeshift && pli.item_type != PlaylistItemType::Catchup;
         let source = resolve_playback_source(&resolved_target, is_live, &input, &stream_url, None);
 
-        let outcome = stream_response_with_provider_handle(
+        let outcome = stream_response_with_provider_handle(ProviderStreamRequest {
             fingerprint,
             app_state,
-            session_key.as_str(),
-            None,
+            session_token: session_key.as_str(),
+            request_class: None,
             stream_channel,
             source,
-            None,
+            pinned_provider: None,
             req_headers,
-            &target,
-            &user,
-            UserConnectionPermission::Allowed,
-            crate::api::model::ConnectionKind::Normal,
-            false,
-            None,
+            target: &target,
+            user: &user,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: crate::api::model::ConnectionKind::Normal,
+            allow_exhausted_shared_reconnect: false,
+            grace_mode: None,
             preacquired_provider_handle,
             join_shared,
-            false,
-            false,
+            is_free_join: false,
+            dedicated: false,
             is_head,
-        )
+        })
         .await;
 
         // A failed HEAD probe stays read-only: no binding, no failure handling.

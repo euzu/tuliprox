@@ -8,8 +8,8 @@ use super::{
     should_defer_provider_open_for_grace_hold, should_refresh_stalker_playback, split_provider_stream_open,
     stalker_stream_kind, stream_admission_rejected_response, stream_response_with_provider_handle, try_unwrap_body,
     ConnectFailedAttempt, CurrentSessionGuard, ForceStreamRequestContext, PlaybackRequestClass, PlaybackSource,
-    RedirectParams, ResourceFetchPolicy, StreamMeteringConfig, StreamOptions, StreamPlaybackOutcome,
-    StreamResponseMode, HLS_MEDIA_CAPACITY_WAIT,
+    ProviderStreamRequest, RedirectParams, ResourceFetchPolicy, StreamMeteringConfig, StreamOptions,
+    StreamPlaybackOutcome, StreamResponseMode, HLS_MEDIA_CAPACITY_WAIT,
 };
 use crate::{
     api::{
@@ -1264,7 +1264,7 @@ pub(crate) async fn stream_response(
     dedicated: bool,
     is_head: bool,
 ) -> StreamPlaybackOutcome {
-    stream_response_with_provider_handle(
+    stream_response_with_provider_handle(ProviderStreamRequest {
         fingerprint,
         app_state,
         session_token,
@@ -1279,12 +1279,12 @@ pub(crate) async fn stream_response(
         connection_kind,
         allow_exhausted_shared_reconnect,
         grace_mode,
-        None,
-        false,
+        preacquired_provider_handle: None,
+        join_shared: false,
         is_free_join,
         dedicated,
         is_head,
-    )
+    })
     .await
 }
 
