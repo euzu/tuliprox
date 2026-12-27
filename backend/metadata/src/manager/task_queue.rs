@@ -31,11 +31,14 @@ pub(super) struct WorkerRegistration {
     pub(super) workers: Arc<DashMap<Arc<str>, InputWorkerContext>>,
     pub(super) input_name: Arc<str>,
     pub(super) worker_id: u64,
+    pub(super) queue_changed: Arc<super::queue_view::QueueChangeSignal>,
 }
 
 impl Drop for WorkerRegistration {
     fn drop(&mut self) {
-        MetadataUpdateManager::remove_worker_context_if_id(&self.workers, &self.input_name, self.worker_id);
+        if MetadataUpdateManager::remove_worker_context_if_id(&self.workers, &self.input_name, self.worker_id) {
+            self.queue_changed.bump();
+        }
     }
 }
 
@@ -382,6 +385,7 @@ impl MetadataUpdateManager {
                     workers: Arc::clone(&self.workers),
                     input_name: input_name.clone(),
                     worker_id,
+                    queue_changed: Arc::clone(&self.queue_changed),
                 };
                 self.spawn(async move {
                     let _registration = registration;

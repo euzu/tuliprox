@@ -4,7 +4,7 @@ use super::{
     TASK_ERR_UPDATE_IN_PROGRESS,
 };
 use crate::ctx::{BoundMetadataUpdateCtx, MetadataUpdateCtx};
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use shared::{
     model::{
@@ -98,12 +98,8 @@ impl MetadataUpdateManager {
         workers: &DashMap<Arc<str>, InputWorkerContext>,
         input_name: &Arc<str>,
         worker_id: u64,
-    ) {
-        if let Entry::Occupied(entry) = workers.entry(input_name.clone()) {
-            if entry.get().worker_id == worker_id {
-                entry.remove();
-            }
-        }
+    ) -> bool {
+        workers.remove_if(input_name, |_, context| context.worker_id == worker_id).is_some()
     }
 
     /// Get the number of active workers (for monitoring/debugging)

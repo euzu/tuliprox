@@ -997,16 +997,28 @@ pub async fn csv_patch_batch_update_credentials(
         .map_err(|err| TuliproxError::ConfigInput(format!("{err}")))
         .await?;
     // Exactly one row changes: a parked row further down can still hold the old credentials.
-    // The main account of a batch goes by the name of its input. That name may belong to no row, or to a
-    // disabled row of another account, so a name alone counts only when no row has the credentials.
-    let has_new = |alias: &ConfigInputAliasDto| csv_alias_has_credentials(alias, new_username, new_password);
-    let has_old = |alias: &ConfigInputAliasDto| csv_alias_has_credentials(alias, old_username, old_password);
+    // The main account of a batch goes by the name of its input. That name may belong to no row, or to a row of
+    // another account, so a name alone counts least. The main account is an enabled row, so a disabled row
+    // is taken only when nothing else matches.
+    let rank = |alias: &ConfigInputAliasDto| {
+        let named = &alias.name == account_name;
+        let has_new = csv_alias_has_credentials(alias, new_username, new_password);
+        let has_old = csv_alias_has_credentials(alias, old_username, old_password);
+        let class = match (named, has_new, has_old) {
+            (true, true, _) | (true, _, true) => 0,
+            (_, true, _) => 1,
+            (_, _, true) => 2,
+            (true, ..) => 3,
+            _ => return None,
+        };
+        Some((!alias.enabled, class))
+    };
     let row = aliases
         .iter()
-        .position(|alias| &alias.name == account_name && (has_new(alias) || has_old(alias)))
-        .or_else(|| aliases.iter().position(has_new))
-        .or_else(|| aliases.iter().position(has_old))
-        .or_else(|| aliases.iter().position(|alias| &alias.name == account_name));
+        .enumerate()
+        .filter_map(|(index, alias)| rank(alias).map(|rank| (rank, index)))
+        .min()
+        .map(|(_, index)| index);
 
     if let Some(alias) = row.and_then(|row| aliases.get_mut(row)) {
         alias.username = Some(new_username.to_string());
@@ -1868,20 +1880,31 @@ another;old-user;old-pass;http://p.example:8080;1;1;2020-01-01 00:00:00\n";
     #[tokio::test]
     async fn credentials_update_picks_the_row_of_the_account_not_of_its_name() -> Result<(), Box<dyn std::error::Error>>
     {
-        type Row = (&'static str, &'static str, &'static str);
-        // Each case: rows as name, user, password; the index of the one row that changes.
-        let cases: [([Row; 2], usize); 4] = [
-            ([("iptv", "dead", "dead"), ("slot-2", "old-user", "old-pass")], 1),
-            ([("slot-1", "old-user", "old-pass"), ("slot-2", "new-user", "new-pass")], 1),
-            ([("slot-1", "old-user", "old-pass"), ("iptv", "old-user", "old-pass")], 1),
-            ([("slot-1", "other", "other"), ("iptv", "edited", "edited")], 1),
+        type Row = (&'static str, &'static str, &'static str, &'static str);
+        // Each case: rows as name, enabled, user, password; the index of the one row that changes.
+        let cases: [([Row; 2], usize); 6] = [
+            ([("iptv", "1", "dead", "dead"), ("slot-2", "1", "old-user", "old-pass")], 1),
+            ([("slot-1", "1", "old-user", "old-pass"), ("slot-2", "1", "new-user", "new-pass")], 1),
+            ([("slot-1", "1", "old-user", "old-pass"), ("iptv", "1", "old-user", "old-pass")], 1),
+            ([("slot-1", "1", "other", "other"), ("iptv", "1", "edited", "edited")], 1),
+            ([("slot-1", "0", "old-user", "old-pass"), ("slot-2", "1", "old-user", "old-pass")], 1),
+            ([("slot-1", "1", "other", "other"), ("slot-2", "0", "old-user", "old-pass")], 1),
         ];
         for (rows, changed) in cases {
             let dir = tempfile::tempdir()?;
             let csv_path = dir.path().join("aliases.csv");
             let mut raw = String::from("#name;username;password;url;enabled;max_connections;exp_date\n");
-            for (name, user, password) in rows {
-                raw.extend([name, ";", user, ";", password, ";http://p.example:8080;1;1;2020-01-01 00:00:00\n"]);
+            for (name, enabled, user, password) in rows {
+                raw.extend([
+                    name,
+                    ";",
+                    user,
+                    ";",
+                    password,
+                    ";http://p.example:8080;",
+                    enabled,
+                    ";1;2020-01-01 00:00:00\n",
+                ]);
             }
             tokio::fs::write(&csv_path, raw).await?;
             super::csv_patch_batch_update_credentials(
@@ -1898,7 +1921,7 @@ another;old-user;old-pass;http://p.example:8080;1;1;2020-01-01 00:00:00\n";
             .await?;
             let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
             assert_eq!(aliases.len(), rows.len());
-            for (index, (name, user, password)) in rows.iter().enumerate() {
+            for (index, (name, _, user, password)) in rows.iter().enumerate() {
                 let alias = aliases.iter().find(|alias| alias.name.as_ref() == *name).expect("row");
                 let (user, password) = if index == changed { ("new-user", "new-pass") } else { (*user, *password) };
                 assert_eq!(alias.username.as_deref(), Some(user), "rows={rows:?} row={name}");
