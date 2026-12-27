@@ -97,6 +97,12 @@ play right in the browser. One service, one Web UI, no database to run.
         <img src="https://github.com/user-attachments/assets/26d65135-e9ac-43f2-a723-477beba0437e" alt="Programme guide"></a><br>Programme guide
     </td>
   </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <a href="https://github.com/user-attachments/assets/9077007f-d04f-4227-bbab-5290131f53d5">
+        <img src="https://github.com/user-attachments/assets/9077007f-d04f-4227-bbab-5290131f53d5" alt="Setup wizard" width="50%"></a><br>Setup wizard
+    </td>
+  </tr>
 </table>
 
 The pictures show made-up channels, titles and teams.
