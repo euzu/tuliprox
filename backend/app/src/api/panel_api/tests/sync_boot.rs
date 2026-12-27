@@ -263,6 +263,9 @@ fn build_case(
     let config =
         Config { backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()), ..Config::default() };
     let app_state = crate::api::model::create_test_app_state(config);
+    let mut paths = (**app_state.app_config.paths.load()).clone();
+    paths.config_path = dir.path().to_string_lossy().into_owned();
+    app_state.app_config.paths.store(Arc::new(paths));
     let routed = if routed_without_aliases {
         let mut stored = (*input).clone();
         stored.aliases = None;
@@ -976,9 +979,9 @@ async fn boot_sync_updates_csv_rows_and_parks_expiring_root() {
     assert_eq!(root.exp_date, Some(FAR));
     assert_eq!(csv_row(&rows, "boot-csv-alias").exp_date, Some(FAR));
     let parked = csv_row(&rows, "boot-csv-root-user");
-    assert_eq!(parked.username.as_deref(), Some("new-user"));
-    assert_eq!(parked.password.as_deref(), Some("new-pass"));
-    assert_eq!(parked.exp_date, Some(FAR));
+    assert_eq!(parked.username.as_deref(), Some(ROOT_USER));
+    assert_eq!(parked.password.as_deref(), Some(ROOT_PASS));
+    assert_eq!(parked.exp_date, Some(stored));
     mock.task.abort();
 }
 

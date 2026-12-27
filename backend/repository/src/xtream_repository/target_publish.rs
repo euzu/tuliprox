@@ -18,7 +18,7 @@ use crate::{
         BPlusTreeUpdate, IndexSnapshot,
     },
     error_macros::cant_write_result,
-    m3u_repository::{item_batches, item_stream_channel, run_item_stream, ItemStreamReceiver},
+    item_stream::{item_batches, item_stream_channel, run_item_stream, ItemStreamReceiver, StreamAborted},
     playlist_backend::PlaylistKey,
     playlist_repository::OrdinaryPublication,
     playlist_scratch::PlaylistScratch,
@@ -106,16 +106,16 @@ where
                 Err(err) => return (false, Err(err)),
             };
             loop {
-                match rx.blocking_recv() {
-                    Some(Some(batch)) => {
+                match rx.next_batch() {
+                    Ok(Some(batch)) => {
                         for item in &batch {
                             if let Err(err) = writer.push(key_of(item), item) {
                                 return (false, Err(err));
                             }
                         }
                     }
-                    Some(None) => break,
-                    None => {
+                    Ok(None) => break,
+                    Err(StreamAborted) => {
                         return (
                             false,
                             Err(io::Error::new(io::ErrorKind::InvalidInput, "stream closed before completion")),
@@ -981,14 +981,14 @@ fn run_xtream_stage_consumer(
     if use_memory_cache {
         let mut tree = BPlusTree::new();
         loop {
-            match rx.blocking_recv() {
-                Some(Some(batch)) => {
+            match rx.next_batch() {
+                Ok(Some(batch)) => {
                     for item in batch {
                         tree.insert(item.virtual_id.get(), item);
                     }
                 }
-                Some(None) => break,
-                None => return Err(stage_error(&"stream closed before completion")),
+                Ok(None) => break,
+                Err(StreamAborted) => return Err(stage_error(&"stream closed before completion")),
             }
         }
         tree.store_with_index(staging_database, |item| item.source_ordinal).map_err(|error| stage_error(&error))?;
@@ -997,14 +997,14 @@ fn run_xtream_stage_consumer(
         let mut writer = BPlusTreeBulkWriter::<u32, XtreamPlaylistItem>::try_new(staging_database)
             .map_err(|error| stage_error(&error))?;
         loop {
-            match rx.blocking_recv() {
-                Some(Some(batch)) => {
+            match rx.next_batch() {
+                Ok(Some(batch)) => {
                     for item in &batch {
                         writer.push(item.virtual_id.get(), item).map_err(|error| stage_error(&error))?;
                     }
                 }
-                Some(None) => break,
-                None => return Err(stage_error(&"stream closed before completion")),
+                Ok(None) => break,
+                Err(StreamAborted) => return Err(stage_error(&"stream closed before completion")),
             }
         }
         writer

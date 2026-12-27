@@ -5,6 +5,7 @@ use crate::{
         IndexSnapshot,
     },
     error_macros::{cant_read_result, cant_write_result},
+    item_stream::{item_batches, item_stream_channel, run_item_stream, ItemStreamReceiver, StreamAborted},
     m3u_playlist_iterator::M3uPlaylistM3uTextIterator,
     playlist_backend::{ensure_storage_path, iter_raw_playlist, M3u, PlaylistBackend},
     playlist_repository::get_input_m3u_playlist_file_path,
@@ -45,56 +46,6 @@ use tuliprox_core::{
 };
 
 const M3U_TEXT_HEADER: &[u8] = b"#EXTM3U\n";
-
-pub(crate) const ITEM_STREAM_BATCH_ITEMS: usize = 512;
-const ITEM_STREAM_CHANNEL_CAPACITY: usize = 4;
-
-/// Groups a converted item iterator into bounded batches for a writer task.
-pub(crate) fn item_batches<T>(mut items: impl Iterator<Item = T>) -> impl Iterator<Item = Vec<T>> {
-    std::iter::from_fn(move || {
-        let mut batch = Vec::with_capacity(ITEM_STREAM_BATCH_ITEMS);
-        for _ in 0..ITEM_STREAM_BATCH_ITEMS {
-            match items.next() {
-                Some(item) => batch.push(item),
-                None => break,
-            }
-        }
-        if batch.is_empty() {
-            None
-        } else {
-            Some(batch)
-        }
-    })
-}
-
-pub(crate) type ItemStreamSender<T> = tokio::sync::mpsc::Sender<Option<Vec<T>>>;
-pub(crate) type ItemStreamReceiver<T> = tokio::sync::mpsc::Receiver<Option<Vec<T>>>;
-
-pub(crate) fn item_stream_channel<T>() -> (ItemStreamSender<T>, ItemStreamReceiver<T>) {
-    tokio::sync::mpsc::channel(ITEM_STREAM_CHANNEL_CAPACITY)
-}
-
-/// Feeds batches to a consumer while it runs. A `None` batch ends the
-/// stream normally; a closed channel without it aborts the consumer, so
-/// a cancelled caller never publishes a partial result.
-pub(crate) async fn run_item_stream<T, O>(
-    tx: ItemStreamSender<T>,
-    batches: impl Iterator<Item = Vec<T>>,
-    mut consumer: std::pin::Pin<Box<dyn std::future::Future<Output = O> + Send>>,
-) -> O {
-    for batch in batches {
-        tokio::select! {
-            sent = tx.send(Some(batch)) => {
-                if sent.is_err() {
-                    break;
-                }
-            }
-            output = &mut consumer => return output,
-        }
-    }
-    let _ = tx.send(None).await;
-    consumer.await
-}
 
 pub fn m3u_get_file_path_for_db(target_path: &Path) -> PathBuf {
     target_path.join(storage_const::PATH_M3U).join(concat_string!(
@@ -440,30 +391,25 @@ impl M3uTextWriter {
         Ok(())
     }
 
-    fn finish(
-        mut self,
-        provider_published: Option<&Path>,
-        owner_published: Option<&Path>,
-        owner_staging: Option<&Path>,
-    ) -> Result<(), TuliproxError> {
+    fn finish(mut self, provider_export: Option<&ProviderExportStaging>) -> Result<(), TuliproxError> {
         if let Some(main) = self.main.take() {
             main.finish()?;
         }
         if let Some(provider) = self.provider.take() {
             let staging = provider.path.clone();
             provider.finish()?;
-            if let (Some(published), Some(owner_path), Some(owner_stage)) =
-                (provider_published, owner_published, owner_staging)
-            {
+            if let Some(export) = provider_export {
+                let published = &export.published;
+                let owner_path = &export.owner_published;
                 let digest = file_digest(&staging)
-                    .map_err(|err| cant_read_result!(RepositoryM3u, "staged provider export", &published, err))?;
+                    .map_err(|err| cant_read_result!(RepositoryM3u, "staged provider export", published, err))?;
                 let bytes = serde_json::to_vec(&ProviderExportOwner {
-                    path: published.to_path_buf(),
+                    path: published.clone(),
                     digest: digest.to_hex().to_string(),
                 })
-                .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", &owner_path, err))?;
-                std::fs::write(owner_stage, bytes)
-                    .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", &owner_path, err))?;
+                .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", owner_path, err))?;
+                std::fs::write(&export.owner_staging, bytes)
+                    .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", owner_path, err))?;
             }
         }
         if let Some((tmp_path, filename)) = self.atomic.take() {
@@ -557,6 +503,15 @@ fn m3u_converted_items(playlist: &[PlaylistGroup]) -> impl Iterator<Item = M3uPl
         .map(M3uPlaylistItem::from)
 }
 
+/// Staged provider export files for one target write.
+struct ProviderExportStaging {
+    staging: PathBuf,
+    staging_private: bool,
+    published: PathBuf,
+    owner_published: PathBuf,
+    owner_staging: PathBuf,
+}
+
 enum M3uTextMode {
     None,
     Atomic {
@@ -565,11 +520,7 @@ enum M3uTextMode {
     Staged {
         main_staging: PathBuf,
         main_private: bool,
-        provider_staging: Option<PathBuf>,
-        provider_private: bool,
-        provider_published: Option<PathBuf>,
-        owner_published: Option<PathBuf>,
-        owner_staging: Option<PathBuf>,
+        provider: Option<ProviderExportStaging>,
         files: Vec<TargetFileReplacement>,
         filename: PathBuf,
     },
@@ -588,13 +539,11 @@ impl M3uTextPlan {
         match &self.mode {
             M3uTextMode::None => Ok(None),
             M3uTextMode::Atomic { filename } => Ok(Some(M3uTextWriter::new_atomic(filename)?)),
-            M3uTextMode::Staged { main_staging, main_private, provider_staging, provider_private, .. } => {
-                Ok(Some(M3uTextWriter::new_staged(
-                    main_staging,
-                    *main_private,
-                    provider_staging.as_deref().map(|path| (path, *provider_private)),
-                )?))
-            }
+            M3uTextMode::Staged { main_staging, main_private, provider, .. } => Ok(Some(M3uTextWriter::new_staged(
+                main_staging,
+                *main_private,
+                provider.as_ref().map(|provider| (provider.staging.as_path(), provider.staging_private)),
+            )?)),
         }
     }
 }
@@ -637,6 +586,52 @@ async fn plan_provider_export(
     })
 }
 
+/// Builds the staged provider export for one write and adds its file
+/// replacements to `files`. An owned export without provider inputs
+/// adds removal replacements instead and returns `None`. When
+/// `private_when_existing` holds, the staging file stays private while
+/// an owned file is replaced.
+#[allow(clippy::too_many_arguments)]
+async fn plan_provider_export_staging(
+    path: &Path,
+    database: &Path,
+    target_options: Option<&ConfigTargetOptions>,
+    ownership: ProviderExportOwnership,
+    provider_inputs_empty: bool,
+    private_when_existing: bool,
+    token: uuid::fmt::Simple,
+    files: &mut Vec<TargetFileReplacement>,
+) -> Result<Option<ProviderExportStaging>, TuliproxError> {
+    let owner_path = provider_export_owner_path(database);
+    Ok(match plan_provider_export(path, database, target_options, ownership, provider_inputs_empty).await? {
+        ProviderExportDecision::Write(digest) => {
+            let mut provider = TargetFileReplacement::staged_file(path, token);
+            provider.expect_previous_file(digest);
+            let staging_private = private_when_existing && provider.expects_existing_file();
+            let staging = provider.staging_path().to_path_buf();
+            let owner = TargetFileReplacement::staged_file(&owner_path, token);
+            let owner_staging = owner.staging_path().to_path_buf();
+            files.push(provider);
+            files.push(owner);
+            Some(ProviderExportStaging {
+                staging,
+                staging_private,
+                published: path.to_path_buf(),
+                owner_published: owner_path,
+                owner_staging,
+            })
+        }
+        ProviderExportDecision::RemoveOwned(digest) => {
+            let mut removal = TargetFileReplacement::new(path, None, token);
+            removal.expect_previous_file(Some(digest));
+            files.push(removal);
+            files.push(TargetFileReplacement::new(&owner_path, None, token));
+            None
+        }
+        ProviderExportDecision::Absent => None,
+    })
+}
+
 async fn plan_m3u_text_ordinary(
     app: &AppConfig,
     target: &ConfigTarget,
@@ -661,71 +656,28 @@ async fn plan_m3u_text_ordinary(
     let (text_replacement, provider_path) =
         checked_m3u_text_paths(app, cfg, target, filename.clone(), true, false, token).await?;
     let mut files = Vec::new();
-    let (provider_staging, provider_published, owner_published, owner_staging) = if let Some(path) = &provider_path {
-        match plan_provider_export(
-            path,
-            database,
-            base.target_options.as_ref(),
-            ProviderExportOwnership::AdoptLegacy,
-            false,
-        )
-        .await?
-        {
-            ProviderExportDecision::Write(digest) => {
-                let mut provider = TargetFileReplacement::staged_file(path, token);
-                provider.expect_previous_file(digest);
-                let provider_staging = provider.staging_path().to_path_buf();
-                let owner_path = provider_export_owner_path(database);
-                let owner = TargetFileReplacement::staged_file(&owner_path, token);
-                let owner_staging = owner.staging_path().to_path_buf();
-                files.push(provider);
-                files.push(owner);
-                (Some(provider_staging), Some(path.clone()), Some(owner_path), Some(owner_staging))
-            }
-            _ => (None, None, None, None),
+    let provider = match &provider_path {
+        Some(path) => {
+            plan_provider_export_staging(
+                path,
+                database,
+                base.target_options.as_ref(),
+                ProviderExportOwnership::AdoptLegacy,
+                false,
+                false,
+                token,
+                &mut files,
+            )
+            .await?
         }
-    } else {
-        (None, None, None, None)
+        None => None,
     };
     let main_staging = text_replacement.staging_path().to_path_buf();
     files.push(text_replacement);
     Ok(M3uTextPlan {
-        mode: M3uTextMode::Staged {
-            main_staging,
-            main_private: false,
-            provider_staging,
-            provider_private: false,
-            provider_published,
-            owner_published,
-            owner_staging,
-            files,
-            filename,
-        },
+        mode: M3uTextMode::Staged { main_staging, main_private: false, provider, files, filename },
         ..base
     })
-}
-
-/// Stores a converted item list in virtual-id order. Test reference
-/// for the streaming writers; production writes stream through
-/// `BPlusTreeBulkWriter` instead.
-#[cfg(test)]
-fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> (bool, Result<(), TuliproxError>) {
-    items.sort_by_key(|item| item.virtual_id.get());
-    items.dedup_by(|next, kept| {
-        if next.virtual_id.get() == kept.virtual_id.get() {
-            std::mem::swap(kept, next);
-            true
-        } else {
-            false
-        }
-    });
-    let (committed, result) = BPlusTree::store_sorted_with_index_published(
-        path,
-        BPlusTreeMetadata::Empty,
-        items.into_iter().map(|item| (item.virtual_id.get(), item)),
-        |item| item.source_ordinal,
-    );
-    (committed, result.map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err)).map(|_| ()))
 }
 
 /// Runs the ordinary M3U write in a blocking task: stream items into
@@ -747,8 +699,8 @@ fn run_m3u_ordinary_consumer(
     };
     let mut skipped = 0usize;
     loop {
-        match rx.blocking_recv() {
-            Some(Some(batch)) => {
+        match rx.next_batch() {
+            Ok(Some(batch)) => {
                 for item in &batch {
                     // The static file has no viewer to sign for, so items of a signed input stay out of it.
                     if plan.signed_inputs.contains(&item.input_name) {
@@ -765,8 +717,8 @@ fn run_m3u_ordinary_consumer(
                     }
                 }
             }
-            Some(None) => break,
-            None => {
+            Ok(None) => break,
+            Err(StreamAborted) => {
                 return (
                     false,
                     Err(TuliproxError::RepositoryM3u(format!(
@@ -785,18 +737,14 @@ fn run_m3u_ordinary_consumer(
         M3uTextMode::None => {}
         M3uTextMode::Atomic { .. } => {
             if let Some(text_writer) = text.take() {
-                if let Err(err) = text_writer.finish(None, None, None) {
+                if let Err(err) = text_writer.finish(None) {
                     return (false, Err(err));
                 }
             }
         }
-        M3uTextMode::Staged { provider_published, owner_published, owner_staging, mut files, filename, .. } => {
+        M3uTextMode::Staged { provider, mut files, filename, .. } => {
             if let Some(text_writer) = text.take() {
-                if let Err(err) = text_writer.finish(
-                    provider_published.as_deref(),
-                    owner_published.as_deref(),
-                    owner_staging.as_deref(),
-                ) {
+                if let Err(err) = text_writer.finish(provider.as_ref()) {
                     return (false, Err(err));
                 }
             }
@@ -832,8 +780,8 @@ fn run_m3u_stage_consumer(
         )
     };
     loop {
-        match rx.blocking_recv() {
-            Some(Some(batch)) => {
+        match rx.next_batch() {
+            Ok(Some(batch)) => {
                 for item in batch {
                     if !plan.signed_inputs.contains(&item.input_name) {
                         if let Some(text_writer) = &mut text {
@@ -850,21 +798,19 @@ fn run_m3u_stage_consumer(
                     }
                 }
             }
-            Some(None) => break,
-            None => {
+            Ok(None) => break,
+            Err(StreamAborted) => {
                 return Err(TuliproxError::RepositoryM3u("M3U staging stream closed before completion".to_string()));
             }
         }
     }
     let M3uTextPlan { mode, .. } = plan;
     if let Some(text_writer) = text.take() {
-        let (provider_published, owner_published, owner_staging) = match &mode {
-            M3uTextMode::Staged { provider_published, owner_published, owner_staging, .. } => {
-                (provider_published.as_deref(), owner_published.as_deref(), owner_staging.as_deref())
-            }
-            _ => (None, None, None),
+        let provider = match &mode {
+            M3uTextMode::Staged { provider, .. } => provider.as_ref(),
+            _ => None,
         };
-        text_writer.finish(provider_published, owner_published, owner_staging)?;
+        text_writer.finish(provider)?;
     }
     match sink {
         M3uDbSink::Tree(mut tree) => {
@@ -992,58 +938,23 @@ pub(crate) async fn stage_m3u_playlist(
         .await?;
         let main_private = text_replacement.expects_existing_file();
         let main_staging = text_replacement.staging_path().to_path_buf();
-        let (provider_staging, provider_private, provider_published, owner_published, owner_staging) =
-            if let Some(path) = &provider_filename {
-                let owner_path = provider_export_owner_path(&database);
-                match plan_provider_export(
+        let provider = match &provider_filename {
+            Some(path) => {
+                plan_provider_export_staging(
                     path,
                     &database,
                     plan.target_options.as_ref(),
                     ProviderExportOwnership::Verify,
                     plan.provider_inputs.is_empty(),
+                    true,
+                    token,
+                    &mut files,
                 )
                 .await?
-                {
-                    ProviderExportDecision::RemoveOwned(digest) => {
-                        let mut removal = TargetFileReplacement::new(path, None, token);
-                        removal.expect_previous_file(Some(digest));
-                        files.push(removal);
-                        files.push(TargetFileReplacement::new(&owner_path, None, token));
-                        (None, false, None, None, None)
-                    }
-                    ProviderExportDecision::Write(digest) => {
-                        let mut provider = TargetFileReplacement::staged_file(path, token);
-                        provider.expect_previous_file(digest);
-                        let provider_private = provider.expects_existing_file();
-                        let provider_staging = provider.staging_path().to_path_buf();
-                        let owner = TargetFileReplacement::staged_file(&owner_path, token);
-                        let owner_staging = owner.staging_path().to_path_buf();
-                        files.push(provider);
-                        files.push(owner);
-                        (
-                            Some(provider_staging),
-                            provider_private,
-                            Some(path.clone()),
-                            Some(owner_path),
-                            Some(owner_staging),
-                        )
-                    }
-                    ProviderExportDecision::Absent => (None, false, None, None, None),
-                }
-            } else {
-                (None, false, None, None, None)
-            };
-        plan.mode = M3uTextMode::Staged {
-            main_staging,
-            main_private,
-            provider_staging,
-            provider_private,
-            provider_published,
-            owner_published,
-            owner_staging,
-            files: Vec::new(),
-            filename,
+            }
+            None => None,
         };
+        plan.mode = M3uTextMode::Staged { main_staging, main_private, provider, files: Vec::new(), filename };
         files.push(text_replacement);
     }
     let (tx, rx) = item_stream_channel();
@@ -1209,8 +1120,8 @@ fn run_input_m3u_consumer(
     let mut indexed_urls: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::new();
     let mut merge_failed = false;
     loop {
-        match rx.blocking_recv() {
-            Some(Some(batch)) => {
+        match rx.next_batch() {
+            Ok(Some(batch)) => {
                 for mut item in batch {
                     if !merge_failed {
                         merge_failed = !merge_preserved_m3u_item(stored.as_mut(), &mut item, m3u_path);
@@ -1228,8 +1139,8 @@ fn run_input_m3u_consumer(
                     }
                 }
             }
-            Some(None) => break,
-            None => {
+            Ok(None) => break,
+            Err(StreamAborted) => {
                 return Err(TuliproxError::RepositoryM3u(format!(
                     "failed to write m3u playlist: {} - stream closed before completion",
                     m3u_path.display()
@@ -1426,19 +1337,44 @@ pub async fn load_input_m3u_playlist(
 mod tests {
     use super::{load_input_m3u_stream_url, persist_input_m3u_playlist, replace_m3u_url_line};
     use crate::{
+        bplustree::{BPlusTree, BPlusTreeMetadata},
+        error_macros::cant_write_result,
         get_input_m3u_playlist_file_path, get_input_storage_path,
         test_config::{app_config, app_config_in},
         BPlusTreeQuery,
     };
     use shared::{
+        error::TuliproxError,
         model::{
-            LiveStreamProperties, PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType,
+            LiveStreamProperties, M3uPlaylistItem, PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType,
             SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties, SeriesStreamProperties,
             StreamProperties, XtreamCluster,
         },
         utils::Internable,
     };
-    use std::sync::Arc;
+    use std::{path::Path, sync::Arc};
+
+    /// Stores a converted item list in virtual-id order. Test reference
+    /// for the streaming writers; production writes stream through
+    /// `BPlusTreeBulkWriter` instead.
+    fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> (bool, Result<(), TuliproxError>) {
+        items.sort_by_key(|item| item.virtual_id.get());
+        items.dedup_by(|next, kept| {
+            if next.virtual_id.get() == kept.virtual_id.get() {
+                std::mem::swap(kept, next);
+                true
+            } else {
+                false
+            }
+        });
+        let (committed, result) = BPlusTree::store_sorted_with_index_published(
+            path,
+            BPlusTreeMetadata::Empty,
+            items.into_iter().map(|item| (item.virtual_id.get(), item)),
+            |item| item.source_ordinal,
+        );
+        (committed, result.map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err)).map(|_| ()))
+    }
 
     fn live_playlist(properties: Option<LiveStreamProperties>) -> Vec<PlaylistGroup> {
         vec![PlaylistGroup {
@@ -1631,7 +1567,7 @@ mod tests {
             item
         };
 
-        let (committed, stored) = super::store_m3u_tree(
+        let (committed, stored) = store_m3u_tree(
             &db_path,
             vec![
                 make_item(20, "first-20", 3),
@@ -1703,7 +1639,7 @@ mod tests {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).expect("storage dir should be created");
         }
-        let (committed, stored) = super::store_m3u_tree(&db_path, vec![item.clone()]);
+        let (committed, stored) = store_m3u_tree(&db_path, vec![item.clone()]);
         assert!(committed, "the tree rename landed");
         stored.expect("store should succeed");
 

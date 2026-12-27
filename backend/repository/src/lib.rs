@@ -18,6 +18,7 @@ mod failover_repository;
 mod geoip;
 mod guide_visibility;
 mod imdb;
+mod item_stream;
 mod library_repository;
 mod lineup_guide_index;
 mod list_delta;

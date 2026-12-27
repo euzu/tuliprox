@@ -613,6 +613,9 @@ async fn account_info_without_a_route_keeps_pending_alias_writes() {
     let config =
         Config { backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()), ..Config::default() };
     let app_state = crate::api::model::create_test_app_state(config);
+    let mut paths = (**app_state.app_config.paths.load()).clone();
+    paths.config_path = dir.path().to_string_lossy().into_owned();
+    app_state.app_config.paths.store(Arc::new(paths));
     // The routing snapshot is built from sources the alias is not part of, as right after a reload.
     let mut routed_input = (*input).clone();
     routed_input.aliases = None;
