@@ -104,6 +104,16 @@ pub(super) fn prepare_target_playlist_for_persistence(
     materialize_media_server_series_info_episodes(playlist, &media_server_series);
     rewrite_series_info_episode_virtual_id(playlist, &local_library_series, &provider_series);
     normalize_target_playlist_epg_ids(playlist, target.options.as_ref());
+
+    // Release spare vector capacity before the writers stream the playlist.
+    for group in playlist.iter_mut() {
+        group.channels.shrink_to_fit();
+        for channel in &mut group.channels {
+            if let Some(props) = &mut channel.header.additional_properties {
+                props.shrink_vecs();
+            }
+        }
+    }
 }
 
 pub(super) fn assign_local_series_info_episode_key(

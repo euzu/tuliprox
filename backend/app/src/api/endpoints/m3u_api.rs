@@ -12,13 +12,14 @@ use crate::{
             resource_redirect_or_proxy, separate_number_and_remainder, should_allow_exhausted_shared_reconnect,
             stream_response_with_provider_handle, try_option_bad_request, try_result_bad_request, try_result_not_found,
             try_unwrap_body, tv_channel_id_for, tv_entry_head_response, tv_stream_response_guarded, PlaybackSource,
-            RedirectParams, RedirectSigningItem, StreamPlaybackOutcome,
+            ProviderStreamRequest, RedirectParams, RedirectSigningItem, StreamPlaybackOutcome,
         },
         endpoints::{
             hls_api::{
                 build_virtual_hls_entry_path, handle_hls_stream_request, hls_admission_failure_manifest_response,
                 hls_custom_video_manifest_response, m3u_archive_epg_reference_ts, user_allows_entry_filter,
                 user_allows_entry_output, HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
+                HlsStreamRequest,
             },
             list_etag::{self, ListRequest},
             xtream_api::{ApiStreamContext, ApiStreamRequest},
@@ -856,25 +857,25 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         };
         let original_hls_entry_path = build_virtual_hls_entry_path(&target, &input, &user, pli.virtual_id.get());
         return StreamPlaybackOutcome::success(
-            handle_hls_stream_request(
+            handle_hls_stream_request(HlsStreamRequest {
                 fingerprint,
                 app_state,
-                &user,
-                &target,
-                user_session.as_ref(),
-                Some(session_key.as_str()),
-                &pli.url,
+                user: &user,
+                target: &target,
+                user_session: user_session.as_ref(),
+                session_token_hint: Some(session_key.as_str()),
+                hls_url: &pli.url,
                 archive_reference,
                 stream_context,
-                &input,
+                input: &input,
                 req_headers,
                 connection_permission,
-                Some(connection_kind),
-                &original_hls_entry_path,
-                HlsRequestStage::Entry,
-                Some(&identity),
+                connection_kind: Some(connection_kind),
+                original_hls_entry_path: &original_hls_entry_path,
+                stage: HlsRequestStage::Entry,
+                entry_identity: Some(&identity),
                 is_head,
-            )
+            })
             .await
             .into_response(),
         );
@@ -916,27 +917,27 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         }
     }
 
-    stream_response_with_provider_handle(
+    stream_response_with_provider_handle(ProviderStreamRequest {
         fingerprint,
         app_state,
-        &session_key,
-        Some(request_class),
-        stream_channel().with_epg_reference_ts(archive_reference),
+        session_token: &session_key,
+        request_class: Some(request_class),
+        stream_channel: stream_channel().with_epg_reference_ts(archive_reference),
         source,
         pinned_provider,
         req_headers,
-        &target,
-        &user,
+        target: &target,
+        user: &user,
         connection_permission,
         connection_kind,
         allow_exhausted_shared_reconnect,
         grace_mode,
         preacquired_provider_handle,
         join_shared,
-        may_free_join,
+        is_free_join: may_free_join,
         dedicated,
         is_head,
-    )
+    })
     .await
 }
 

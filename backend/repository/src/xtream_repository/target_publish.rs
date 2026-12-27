@@ -14,10 +14,11 @@ use super::{
 use crate::storage::existing_file_identity;
 use crate::{
     bplustree::{
-        get_file_path_for_db_index, BPlusTree, BPlusTreeMetadata, BPlusTreeStagingArtifacts, BPlusTreeUpdate,
-        IndexSnapshot,
+        get_file_path_for_db_index, BPlusTree, BPlusTreeBulkWriter, BPlusTreeMetadata, BPlusTreeStagingArtifacts,
+        BPlusTreeUpdate, IndexSnapshot,
     },
     error_macros::cant_write_result,
+    item_stream::{item_batches, item_stream_channel, run_item_stream, ItemStreamReceiver, StreamAborted},
     playlist_backend::PlaylistKey,
     playlist_repository::OrdinaryPublication,
     playlist_scratch::PlaylistScratch,
@@ -68,7 +69,7 @@ pub(super) async fn write_playlists_to_file<K, F>(
     storage_path: &Path,
     with_index: bool,
     key_of: F,
-    collections: Vec<(XtreamCluster, Vec<XtreamPlaylistItem>)>,
+    collections: Vec<(XtreamCluster, Vec<&PlaylistItem>)>,
     replace_empty_clusters: ClusterFlags,
     publication: Option<&OrdinaryPublication>,
 ) -> (bool, Result<(), TuliproxError>)
@@ -93,40 +94,45 @@ where
             continue;
         }
 
-        // Move all B+Tree building and I/O to spawn_blocking
-        // We take ownership of `playlist` here (no cloning needed)
+        // Stream converted batches into the bulk writer; the lock stays
+        // with the writer until it finishes or cleans up its spool.
+        let (tx, rx) = item_stream_channel::<XtreamPlaylistItem>();
         let path_clone = xtream_path.clone();
-        let outcome = tokio::task::spawn_blocking(move || -> (bool, std::io::Result<()>) {
+        let consumer = tokio::task::spawn_blocking(move || -> (bool, std::io::Result<()>) {
             let _guard = file_lock;
-            let mut playlist = playlist;
-            playlist.sort_by_key(key_of);
-            playlist.dedup_by(|next, kept| {
-                if key_of(next) == key_of(kept) {
-                    std::mem::swap(kept, next);
-                    true
-                } else {
-                    false
+            let mut rx = rx;
+            let mut writer = match BPlusTreeBulkWriter::<K, XtreamPlaylistItem>::try_new(&path_clone) {
+                Ok(writer) => writer,
+                Err(err) => return (false, Err(err)),
+            };
+            loop {
+                match rx.next_batch() {
+                    Ok(Some(batch)) => {
+                        for item in &batch {
+                            if let Err(err) = writer.push(key_of(item), item) {
+                                return (false, Err(err));
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(StreamAborted) => {
+                        return (
+                            false,
+                            Err(io::Error::new(io::ErrorKind::InvalidInput, "stream closed before completion")),
+                        )
+                    }
                 }
-            });
-            let entries = playlist.into_iter().map(|item| (key_of(&item), item));
+            }
             if with_index {
-                let (committed, result) = BPlusTree::<K, XtreamPlaylistItem>::store_sorted_with_index_published(
-                    &path_clone,
-                    BPlusTreeMetadata::Empty,
-                    entries,
-                    |pli| pli.source_ordinal,
-                );
+                let (committed, result) = writer.finish_with_index(BPlusTreeMetadata::Empty, |pli| pli.source_ordinal);
                 (committed, result.map(|_| ()))
             } else {
-                let (committed, result) = BPlusTree::<K, XtreamPlaylistItem>::store_sorted_published(
-                    &path_clone,
-                    BPlusTreeMetadata::Empty,
-                    entries,
-                );
+                let (committed, result) = writer.finish_published(BPlusTreeMetadata::Empty);
                 (committed, result.map(|_| ()))
             }
-        })
-        .await;
+        });
+        let items = playlist.into_iter().map(XtreamPlaylistItem::from);
+        let outcome = run_item_stream(tx, item_batches(items), Box::pin(consumer)).await;
         match outcome {
             Ok((committed, result)) => {
                 committed_any |= committed;
@@ -956,6 +962,59 @@ fn cluster_replacements(paths: &TargetEmptyClusterPaths, token: uuid::fmt::Simpl
     ]
 }
 
+enum StagedXtreamDatabase {
+    Tree(BPlusTree<u32, XtreamPlaylistItem>),
+    Stored,
+}
+
+/// Streams converted batches into the staged database. The memory
+/// cache keeps the tree anyway, so that path builds it once and stores it.
+fn run_xtream_stage_consumer(
+    mut rx: ItemStreamReceiver<XtreamPlaylistItem>,
+    staging_database: &Path,
+    use_memory_cache: bool,
+    cluster: XtreamCluster,
+) -> Result<StagedXtreamDatabase, TuliproxError> {
+    let stage_error = |error: &dyn std::fmt::Display| {
+        TuliproxError::RepositoryXtream(format!("Failed to stage {cluster} streams: {error}"))
+    };
+    if use_memory_cache {
+        let mut tree = BPlusTree::new();
+        loop {
+            match rx.next_batch() {
+                Ok(Some(batch)) => {
+                    for item in batch {
+                        tree.insert(item.virtual_id.get(), item);
+                    }
+                }
+                Ok(None) => break,
+                Err(StreamAborted) => return Err(stage_error(&"stream closed before completion")),
+            }
+        }
+        tree.store_with_index(staging_database, |item| item.source_ordinal).map_err(|error| stage_error(&error))?;
+        Ok(StagedXtreamDatabase::Tree(tree))
+    } else {
+        let mut writer = BPlusTreeBulkWriter::<u32, XtreamPlaylistItem>::try_new(staging_database)
+            .map_err(|error| stage_error(&error))?;
+        loop {
+            match rx.next_batch() {
+                Ok(Some(batch)) => {
+                    for item in &batch {
+                        writer.push(item.virtual_id.get(), item).map_err(|error| stage_error(&error))?;
+                    }
+                }
+                Ok(None) => break,
+                Err(StreamAborted) => return Err(stage_error(&"stream closed before completion")),
+            }
+        }
+        writer
+            .finish_with_index(BPlusTreeMetadata::Empty, |item| item.source_ordinal)
+            .1
+            .map_err(|error| stage_error(&error))?;
+        Ok(StagedXtreamDatabase::Stored)
+    }
+}
+
 pub(crate) async fn stage_complete_xtream_playlist(
     storage_path: &Path,
     playlist: &mut [PlaylistGroup],
@@ -979,13 +1038,14 @@ pub(crate) async fn stage_complete_xtream_playlist(
         let data = serde_json::to_vec(&rows.categories.take(cluster)).map_err(|error| {
             TuliproxError::RepositoryXtream(format!("Failed to stage {cluster} categories: {error}"))
         })?;
-        let items = rows.streams.take(cluster).into_iter().map(XtreamPlaylistItem::from).collect::<Vec<_>>();
+        let items = rows.streams.take(cluster);
         #[cfg(any(test, feature = "test-support"))]
         let mut probe = super::publication_fixture::TargetStagingProbe::take(storage_path, cluster);
         // The probe's cleanup signal drops after the file owners.
         #[cfg(any(test, feature = "test-support"))]
         let staged_files = (staged_files, probe.as_mut().and_then(|probe| probe.cleanup.take()));
-        let (staged_files, prepared) = write_target_staging(staged_files, move || {
+        let (tx, rx) = item_stream_channel::<XtreamPlaylistItem>();
+        let consumer = write_target_staging(staged_files, move || {
             std::fs::write(&paths.staging_categories, data).map_err(|error| {
                 TuliproxError::RepositoryXtream(format!("Failed to stage {cluster} categories: {error}"))
             })?;
@@ -996,24 +1056,22 @@ pub(crate) async fn stage_complete_xtream_playlist(
                     probe.before_database(&paths.staging_database, &paths.staging_index, &paths.staging_categories)
                 })
                 .transpose()?;
-            let mut tree = BPlusTree::<u32, XtreamPlaylistItem>::new();
-            for item in items {
-                tree.insert(item.virtual_id.get(), item);
-            }
-            tree.store_with_index(&paths.staging_database, |item| item.source_ordinal).map_err(|error| {
-                TuliproxError::RepositoryXtream(format!("Failed to stage {cluster} streams: {error}"))
-            })?;
+            let staged = run_xtream_stage_consumer(rx, &paths.staging_database, use_memory_cache, cluster)?;
             #[cfg(any(test, feature = "test-support"))]
             if let Some((probe, files)) = probe.zip(files) {
                 probe.after_database(&files)?;
             }
-            let cache = use_memory_cache.then(|| {
-                let order = crate::PlaylistXtreamStorage::build_cluster_order(cluster, &tree);
-                (tree, order)
-            });
-            Ok(cache)
-        })
-        .await?;
+            let prepared = match staged {
+                StagedXtreamDatabase::Tree(tree) => {
+                    let order = crate::PlaylistXtreamStorage::build_cluster_order(cluster, &tree);
+                    Some((tree, order))
+                }
+                StagedXtreamDatabase::Stored => None,
+            };
+            Ok(prepared)
+        });
+        let feeder_items = items.into_iter().map(XtreamPlaylistItem::from);
+        let (staged_files, prepared) = run_item_stream(tx, item_batches(feeder_items), Box::pin(consumer)).await?;
         #[cfg(any(test, feature = "test-support"))]
         let (staged_files, _cleanup) = staged_files;
         replacements.extend(staged_files);
@@ -1378,13 +1436,12 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         if items.is_empty() {
             continue;
         }
-        let data = items.into_iter().map(XtreamPlaylistItem::from).collect();
         let (committed, result) = write_playlists_to_file(
             app_cfg,
             &path,
             true,
             |item| item.virtual_id,
-            vec![(cluster, data)],
+            vec![(cluster, items)],
             replace_empty_clusters,
             publication,
         )

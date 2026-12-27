@@ -21,7 +21,7 @@ use std::{
 };
 use tuliprox_core::{
     model::{AppConfig, ConfigTarget},
-    utils::remove_file_if_exists,
+    utils::{remove_file_if_exists, KeyedLocks},
 };
 
 #[derive(Debug, Clone)]
@@ -618,7 +618,7 @@ pub struct FailoverGroupCache {
     catalogs: tokio::sync::RwLock<HashMap<String, GenerationCatalog>>,
     /// Per target: serializes store reads so concurrent requests after a generation bump load
     /// once, without making other targets wait.
-    load_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    load_locks: KeyedLocks<String>,
     #[cfg(any(test, feature = "test-support"))]
     loads: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -635,7 +635,7 @@ impl FailoverGroupCache {
         Self {
             targets: tokio::sync::RwLock::new(HashMap::new()),
             catalogs: tokio::sync::RwLock::new(HashMap::new()),
-            load_locks: std::sync::Mutex::new(HashMap::new()),
+            load_locks: KeyedLocks::new(),
             #[cfg(any(test, feature = "test-support"))]
             loads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -643,10 +643,7 @@ impl FailoverGroupCache {
         }
     }
 
-    fn load_lock(&self, target_name: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.load_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(locks.entry(target_name.to_string()).or_default())
-    }
+    fn load_lock(&self, target_name: &str) -> Arc<tokio::sync::Mutex<()>> { self.load_locks.lock_for(target_name) }
 
     #[cfg(any(test, feature = "test-support"))]
     pub async fn hold_load_lock_for_test(&self, target_name: &str) -> tokio::sync::OwnedMutexGuard<()> {

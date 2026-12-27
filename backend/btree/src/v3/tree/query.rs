@@ -229,12 +229,54 @@ enum LocateLeaf<K> {
     Leaf,
 }
 
+const SLOTS_PER_BLOCK: usize = 64;
+
+/// One lazily filled slot per page. Slots are allocated in blocks on first use, so opening a large
+/// database for a single lookup pays for the visited pages only.
+struct PageSlots<T> {
+    blocks: Vec<OnceLock<Box<[OnceLock<T>]>>>,
+    len: usize,
+}
+
+impl<T> PageSlots<T> {
+    #[cfg(any(test, feature = "test-support"))]
+    const fn empty() -> Self { Self { blocks: Vec::new(), len: 0 } }
+
+    fn try_new(len: usize) -> io::Result<Self> {
+        let count = len.div_ceil(SLOTS_PER_BLOCK);
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(count).map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+        blocks.resize_with(count, OnceLock::new);
+        Ok(Self { blocks, len })
+    }
+
+    fn block(&self, index: usize) -> io::Result<&OnceLock<Box<[OnceLock<T>]>>> {
+        if index >= self.len {
+            return Err(invalid_data("page id is outside the page cache"));
+        }
+        self.blocks.get(index / SLOTS_PER_BLOCK).ok_or_else(|| invalid_data("page id is outside the page cache"))
+    }
+
+    fn get(&self, index: usize) -> io::Result<Option<&T>> {
+        Ok(self.block(index)?.get().and_then(|slots| slots.get(index % SLOTS_PER_BLOCK)).and_then(OnceLock::get))
+    }
+
+    /// Fills a slot. A value that another reader stored first stays.
+    fn set(&self, index: usize, value: T) -> io::Result<()> {
+        let slots = self.block(index)?.get_or_init(|| (0..SLOTS_PER_BLOCK).map(|_| OnceLock::new()).collect());
+        if let Some(slot) = slots.get(index % SLOTS_PER_BLOCK) {
+            let _ = slot.set(value);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct QuerySnapshot<K> {
     pub(super) file: Option<File>,
     pub(super) mmap: Option<Mmap>,
     pub(super) filepath: PathBuf,
-    pub(super) page_validations: Vec<OnceLock<PageValidation>>,
-    internal_routes: Vec<OnceLock<InternalRoute<K>>>,
+    page_validations: PageSlots<PageValidation>,
+    internal_routes: PageSlots<InternalRoute<K>>,
     pub(super) sidecar_guard: Option<SharedSidecarGuard>,
 }
 
@@ -258,18 +300,8 @@ impl<K, V> BPlusTreeQuery<K, V> {
         let mmap = mmap_with_advice(&file, Advice::Normal, "v3 B+Tree query");
         let page_count =
             usize::try_from(header.next_page_id).map_err(|_| invalid_data("next page id exceeds usize"))?;
-        let mut page_validations = Vec::new();
-        page_validations
-            .try_reserve_exact(page_count)
-            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-        let mut internal_routes = Vec::new();
-        internal_routes
-            .try_reserve_exact(page_count)
-            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-        for _ in 0..page_count {
-            page_validations.push(OnceLock::new());
-            internal_routes.push(OnceLock::new());
-        }
+        let page_validations = PageSlots::try_new(page_count)?;
+        let internal_routes = PageSlots::try_new(page_count)?;
         let file = mmap.is_none().then_some(file);
         let mut page_buffer = Vec::new();
         if mmap.is_none() {
@@ -372,8 +404,8 @@ impl<K, V> BPlusTreeQuery<K, V> {
                 file: None,
                 mmap: None,
                 filepath: PathBuf::new(),
-                page_validations: Vec::new(),
-                internal_routes: Vec::new(),
+                page_validations: PageSlots::empty(),
+                internal_routes: PageSlots::empty(),
                 sidecar_guard: None,
             }),
             header: DatabaseHeader {
@@ -497,13 +529,7 @@ impl<K, V> BPlusTreeQuery<K, V> {
         read: impl FnOnce(&SlottedPage<&[u8]>, &mut Vec<u8>) -> io::Result<R>,
     ) -> io::Result<R> {
         let index = usize::try_from(page_id).map_err(|_| invalid_data("page id exceeds usize"))?;
-        let cached = self
-            .snapshot
-            .page_validations
-            .get(index)
-            .ok_or_else(|| invalid_data("page id is outside cache"))?
-            .get()
-            .copied();
+        let cached = self.snapshot.page_validations.get(index)?.copied();
         let next_page_id = self.header.next_page_id;
         let (result, validation) = self.with_page(page_id, |bytes, scratch| {
             let page = match cached {
@@ -514,9 +540,7 @@ impl<K, V> BPlusTreeQuery<K, V> {
             read(&page, scratch).map(|result| (result, validation))
         })?;
         if let Some(validation) = validation {
-            let slot =
-                self.snapshot.page_validations.get(index).ok_or_else(|| invalid_data("page id is outside cache"))?;
-            let _ = slot.set(validation);
+            self.snapshot.page_validations.set(index, validation)?;
         }
         Ok(result)
     }
@@ -526,21 +550,12 @@ impl<K, V> BPlusTreeQuery<K, V> {
         K: Ord,
     {
         let index = usize::try_from(page_id).map_err(|_| invalid_data("page id exceeds usize"))?;
-        Ok(self
-            .snapshot
-            .internal_routes
-            .get(index)
-            .ok_or_else(|| invalid_data("page id is outside route cache"))?
-            .get()
-            .map(|route| route.child_for(key)))
+        Ok(self.snapshot.internal_routes.get(index)?.map(|route| route.child_for(key)))
     }
 
     fn cache_internal_route(&self, page_id: u64, route: InternalRoute<K>) -> io::Result<()> {
         let index = usize::try_from(page_id).map_err(|_| invalid_data("page id exceeds usize"))?;
-        let slot =
-            self.snapshot.internal_routes.get(index).ok_or_else(|| invalid_data("page id is outside route cache"))?;
-        let _ = slot.set(route);
-        Ok(())
+        self.snapshot.internal_routes.set(index, route)
     }
 
     pub(super) fn locate_leaf(&mut self, key: &K) -> io::Result<u64>

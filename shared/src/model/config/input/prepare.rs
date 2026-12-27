@@ -12,6 +12,123 @@ use crate::{
 use log::warn;
 use std::{collections::HashSet, sync::Arc};
 
+/// Shared facts for the commons check of a media-server input.
+/// The DTO and the domain input each fill the flags from their
+/// own fields and run the same checks.
+pub struct MediaServerCommonsValidation<'a> {
+    pub trimmed_url: &'a str,
+    pub name: &'a str,
+    pub has_aliases: bool,
+    pub has_epg: bool,
+    pub has_panel_api: bool,
+    pub has_provider_definitions: bool,
+}
+
+impl MediaServerCommonsValidation<'_> {
+    pub fn validate(&self) -> Result<(), TuliproxError> {
+        if self.trimmed_url.starts_with(BATCH_SCHEME_PREFIX) || self.trimmed_url.starts_with(PROVIDER_SCHEME_PREFIX) {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media-server input does not support batch:// or provider:// URLs (input: {})",
+                self.name
+            )));
+        }
+        if self.has_aliases {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media-server input does not support aliases (input: {})",
+                self.name
+            )));
+        }
+        if self.has_epg {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media-server input does not support EPG configuration (input: {})",
+                self.name
+            )));
+        }
+        if self.has_panel_api {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media-server input does not support panel_api configuration (input: {})",
+                self.name
+            )));
+        }
+        if self.has_provider_definitions {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media-server input does not support provider failover definitions (input: {})",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Shared facts for the type-specific check of a media-server input.
+/// Auth facts are booleans because the DTO and the domain input
+/// hold the credentials in different types.
+pub struct MediaServerSpecificValidation<'a> {
+    pub input_type: InputType,
+    pub name: &'a str,
+    pub trimmed_url: &'a str,
+    pub has_login: bool,
+    pub has_emby_jellyfin_auth: bool,
+    pub has_plex_account_token: bool,
+    pub has_plex_server_selector: bool,
+    pub has_plex_token: bool,
+}
+
+impl MediaServerSpecificValidation<'_> {
+    pub fn validate(&self) -> Result<(), TuliproxError> {
+        match self.input_type {
+            InputType::Emby | InputType::Jellyfin | InputType::Silo => {
+                if self.trimmed_url.is_empty() {
+                    return Err(TuliproxError::ConfigInput(format!(
+                        "url is mandatory for input type {} (input: {})",
+                        self.input_type, self.name
+                    )));
+                }
+                if !self.has_emby_jellyfin_auth && !self.has_login {
+                    return Err(TuliproxError::ConfigInput(format!(
+                        "media-server input type {} requires media_server token/api_key or username/password bootstrap credentials (input: {})",
+                        self.input_type, self.name
+                    )));
+                }
+            }
+            InputType::Plex => {
+                if self.trimmed_url.is_empty() {
+                    if !self.has_plex_account_token {
+                        return Err(TuliproxError::ConfigInput(format!(
+                            "media-server input type plex without input.url requires media_server.account_token for MyPlex discovery (input: {})",
+                            self.name
+                        )));
+                    }
+                    if !self.has_plex_server_selector {
+                        return Err(TuliproxError::ConfigInput(format!(
+                            "media-server input type plex requires a server selector such as media_server.server_id or media_server.server_name when input.url is omitted (input: {})",
+                            self.name
+                        )));
+                    }
+                } else if !self.has_plex_token {
+                    return Err(TuliproxError::ConfigInput(format!(
+                        "media-server input type plex with input.url requires media_server.token for direct PMS access (input: {})",
+                        self.name
+                    )));
+                }
+            }
+            InputType::M3u
+            | InputType::Xtream
+            | InputType::M3uBatch
+            | InputType::XtreamBatch
+            | InputType::Stalker
+            | InputType::StalkerBatch
+            | InputType::Library
+            | InputType::MusicLibrary
+            | InputType::MusicRadio
+            | InputType::TvChannel
+            | InputType::Staged
+            | InputType::Plugin => {}
+        }
+        Ok(())
+    }
+}
+
 impl ConfigInputDto {
     /// Main URL and credentials left empty while aliases define the accounts: an inline batch. Like a `batch://`
     /// input, its first enabled alias becomes the main account at runtime.
@@ -65,36 +182,15 @@ impl ConfigInputDto {
         }
 
         let trimmed_url = self.url.trim();
-        if trimmed_url.starts_with(BATCH_SCHEME_PREFIX) || trimmed_url.starts_with(PROVIDER_SCHEME_PREFIX) {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support batch:// or provider:// URLs (input: {})",
-                self.name
-            )));
+        MediaServerCommonsValidation {
+            trimmed_url,
+            name: &self.name,
+            has_aliases: self.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()),
+            has_epg: self.epg.is_some(),
+            has_panel_api: self.panel_api.is_some(),
+            has_provider_definitions: self.provider.as_ref().is_some_and(|provider| !provider.is_empty()),
         }
-        if self.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()) {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support aliases (input: {})",
-                self.name
-            )));
-        }
-        if self.epg.is_some() {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support EPG configuration (input: {})",
-                self.name
-            )));
-        }
-        if self.panel_api.is_some() {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support panel_api configuration (input: {})",
-                self.name
-            )));
-        }
-        if self.provider.as_ref().is_some_and(|provider| !provider.is_empty()) {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support provider failover definitions (input: {})",
-                self.name
-            )));
-        }
+        .validate()?;
         let Some(media_server) = self.media_server.as_mut() else {
             return Err(TuliproxError::ConfigInput(format!(
                 "media_server configuration is mandatory for input type {} (input: {})",
@@ -109,59 +205,18 @@ impl ConfigInputDto {
             )));
         }
 
-        match self.input_type {
-            InputType::Emby | InputType::Jellyfin | InputType::Silo => {
-                if trimmed_url.is_empty() {
-                    return Err(TuliproxError::ConfigInput(format!(
-                        "url is mandatory for input type {} (input: {})",
-                        self.input_type, self.name
-                    )));
-                }
-                let has_login = self.username.as_ref().is_some_and(|u| !u.trim().is_empty())
-                    && self.password.as_ref().is_some_and(|p| !p.trim().is_empty());
-                if !media_server.has_any_emby_jellyfin_auth() && !has_login {
-                    return Err(TuliproxError::ConfigInput(format!(
-                        "media-server input type {} requires media_server token/api_key or username/password bootstrap credentials (input: {})",
-                        self.input_type, self.name
-                    )));
-                }
-            }
-            InputType::Plex => {
-                if trimmed_url.is_empty() {
-                    if !is_non_blank_optional_string(&media_server.account_token) {
-                        return Err(TuliproxError::ConfigInput(format!(
-                            "media-server input type plex without input.url requires media_server.account_token for MyPlex discovery (input: {})",
-                            self.name
-                        )));
-                    }
-                    if !media_server.has_plex_server_selector() {
-                        return Err(TuliproxError::ConfigInput(format!(
-                            "media-server input type plex requires a server selector such as media_server.server_id or media_server.server_name when input.url is omitted (input: {})",
-                            self.name
-                        )));
-                    }
-                } else if !is_non_blank_optional_string(&media_server.token) {
-                    return Err(TuliproxError::ConfigInput(format!(
-                        "media-server input type plex with input.url requires media_server.token for direct PMS access (input: {})",
-                        self.name
-                    )));
-                }
-            }
-            InputType::M3u
-            | InputType::Xtream
-            | InputType::M3uBatch
-            | InputType::XtreamBatch
-            | InputType::Stalker
-            | InputType::StalkerBatch
-            | InputType::Library
-            | InputType::MusicLibrary
-            | InputType::MusicRadio
-            | InputType::TvChannel
-            | InputType::Staged
-            | InputType::Plugin => {}
+        MediaServerSpecificValidation {
+            input_type: self.input_type,
+            name: &self.name,
+            trimmed_url,
+            has_login: self.username.as_ref().is_some_and(|u| !u.trim().is_empty())
+                && self.password.as_ref().is_some_and(|p| !p.trim().is_empty()),
+            has_emby_jellyfin_auth: media_server.has_any_emby_jellyfin_auth(),
+            has_plex_account_token: is_non_blank_optional_string(&media_server.account_token),
+            has_plex_server_selector: media_server.has_plex_server_selector(),
+            has_plex_token: is_non_blank_optional_string(&media_server.token),
         }
-
-        Ok(())
+        .validate()
     }
 
     /// `input_type == Plugin <=> plugin.is_some()`, with the id checked against the plugin id

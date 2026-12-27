@@ -120,6 +120,7 @@ pub(crate) struct VerificationReport {
 mod tests;
 
 mod bulk_store;
+mod bulk_writer;
 mod error;
 mod iterators;
 mod memory;
@@ -131,6 +132,7 @@ mod update;
 mod verified_cache;
 mod verify;
 
+pub use self::bulk_writer::BPlusTreeBulkWriter;
 #[cfg(test)]
 use self::mutation::database_page;
 #[allow(unused_imports)]

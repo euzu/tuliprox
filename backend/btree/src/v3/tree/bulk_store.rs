@@ -193,7 +193,7 @@ where
     V: Serialize,
     KB: Borrow<K>,
     VB: Borrow<V>,
-    I: IntoIterator<Item = (KB, VB)>,
+    I: IntoIterator<Item = io::Result<(KB, VB)>>,
     C: LeafIndexCollector<K, V>,
 {
     let mut leaf_id = sink.allocate()?;
@@ -205,7 +205,8 @@ where
     let mut compression_scratch = Vec::new();
     let mut cell = Vec::new();
 
-    for (key, value) in entries {
+    for entry in entries {
+        let (key, value) = entry?;
         let key_ref = key.borrow();
         if let Some(previous) = &previous_key {
             if previous.borrow() >= key_ref {
@@ -337,7 +338,7 @@ fn build_parent_level(level: &[NodeInfo], sink: &mut PageSink) -> io::Result<Vec
     Ok(parents)
 }
 
-/// Streams the whole tree into `sink` and returns the root page id. Page 0 is reserved
+/// Streams the whole tree into `sink` and returns the root page id. The first failed entry ends the build. Page 0 is reserved
 /// for the database header, which the caller writes last once `sink.next_page_id` is final.
 pub(super) fn build_pages<K, V, KB, VB, I, C>(entries: I, sink: &mut PageSink, collector: &mut C) -> io::Result<u64>
 where
@@ -345,7 +346,7 @@ where
     V: Serialize,
     KB: Borrow<K>,
     VB: Borrow<V>,
-    I: IntoIterator<Item = (KB, VB)>,
+    I: IntoIterator<Item = io::Result<(KB, VB)>>,
     C: LeafIndexCollector<K, V>,
 {
     let header_page_id = sink.allocate()?;

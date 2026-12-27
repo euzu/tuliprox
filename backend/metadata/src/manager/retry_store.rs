@@ -3,8 +3,9 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
 };
+use tuliprox_core::utils::KeyedLocks;
 
 /// Serializes one database path for a whole read-merge-write cycle. The
 /// registry lock is held only to clone the per-path lock; the per-path lock
@@ -12,10 +13,8 @@ use std::{
 /// concurrent writer cannot slip a fresh ignore between the read and the
 /// write of a stale snapshot.
 pub(super) fn metadata_retry_path_lock(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    static LOCKS: LazyLock<KeyedLocks<PathBuf, Mutex<()>>> = LazyLock::new(KeyedLocks::new);
+    LOCKS.lock_for(path)
 }
 
 use tuliprox_repository::{

@@ -1,6 +1,7 @@
 use super::*;
 
 mod behavior;
+mod bulk_writer;
 mod configuration;
 mod lifecycle;
 mod persistence;

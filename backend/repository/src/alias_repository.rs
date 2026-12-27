@@ -774,6 +774,11 @@ pub async fn csv_patch_batch_append(
     Ok(())
 }
 
+fn csv_alias_has_credentials(alias: &ConfigInputAliasDto, username: &str, password: &str) -> bool {
+    (alias.username.as_deref() == Some(username) && alias.password.as_deref() == Some(password))
+        || matches!(get_credentials_from_url_str(&alias.url), (Some(u), Some(p)) if u == username && p == password)
+}
+
 pub async fn csv_patch_batch_update_exp_date(
     input_type: InputType,
     csv_path: &Path,
@@ -789,13 +794,7 @@ pub async fn csv_patch_batch_update_exp_date(
         .await?;
     let name_matches = aliases.iter().any(|alias| &alias.name == account_name);
     for alias in &mut aliases {
-        let url_credentials_match =
-            || matches!(get_credentials_from_url_str(&alias.url), (Some(u), Some(p)) if u == username && p == password);
-        if &alias.name == account_name
-            || (!name_matches
-                && ((alias.username.as_deref() == Some(username) && alias.password.as_deref() == Some(password))
-                    || url_credentials_match()))
-        {
+        if &alias.name == account_name || (!name_matches && csv_alias_has_credentials(alias, username, password)) {
             // A panel renewal updates the account; it lifts an automatic exclusion but never a manual one.
             let manually_disabled = alias.is_manually_disabled();
             alias.exp_date = Some(exp_date);
@@ -997,28 +996,31 @@ pub async fn csv_patch_batch_update_credentials(
     let (file_path, mut aliases) = csv_read_inputs_from_path(input_type, csv_path)
         .map_err(|err| TuliproxError::ConfigInput(format!("{err}")))
         .await?;
+    // Exactly one row changes: a parked row further down can still hold the old credentials.
+    // The main account of a batch goes by the name of its input. That name may belong to no row, or to a row of
+    // another account, so a name alone counts least. The main account is an enabled row, so a disabled row
+    // is taken only when nothing else matches.
+    let rank = |alias: &ConfigInputAliasDto| {
+        let named = &alias.name == account_name;
+        let has_new = csv_alias_has_credentials(alias, new_username, new_password);
+        let has_old = csv_alias_has_credentials(alias, old_username, old_password);
+        let class = match (named, has_new, has_old) {
+            (true, true, _) | (true, _, true) => 0,
+            (_, true, _) => 1,
+            (_, _, true) => 2,
+            (true, ..) => 3,
+            _ => return None,
+        };
+        Some((!alias.enabled, class))
+    };
+    let row = aliases
+        .iter()
+        .enumerate()
+        .filter_map(|(index, alias)| rank(alias).map(|rank| (rank, index)))
+        .min()
+        .map(|(_, index)| index);
 
-    for alias in &mut aliases {
-        let mut is_match = &alias.name == account_name;
-        if !is_match {
-            is_match =
-                alias.username.as_deref() == Some(old_username) && alias.password.as_deref() == Some(old_password);
-        }
-        if !is_match {
-            is_match =
-                alias.username.as_deref() == Some(new_username) && alias.password.as_deref() == Some(new_password);
-        }
-
-        if !is_match {
-            if let (Some(u), Some(p)) = get_credentials_from_url_str(&alias.url) {
-                is_match = (u == old_username && p == old_password) || (u == new_username && p == new_password);
-            }
-        }
-
-        if !is_match {
-            continue;
-        }
-
+    if let Some(alias) = row.and_then(|row| aliases.get_mut(row)) {
         alias.username = Some(new_username.to_string());
         alias.password = Some(new_password.to_string());
         if !alias.is_manually_disabled() {
@@ -1796,6 +1798,135 @@ url;other;other;http://third/get.php?username=user&password=pass;0;2;\n";
                 assert_eq!(alias.enabled, renewed);
                 assert_eq!(alias.exp_date, renewed.then_some(2_000_000_000));
                 assert_eq!(alias.max_connections, if renewed { 1 } else { 2 });
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credentials_update_keeps_parked_row_with_old_credentials() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        let raw = "#name;username;password;url;enabled;max_connections;exp_date\n\
+root;old-user;old-pass;http://p.example:8080;1;1;2020-01-01 00:00:00\n\
+root-parked;old-user;old-pass;http://p.example:8080;1;1;2028-01-01 00:00:00\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        let (_, before) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        let parked_exp_date = before
+            .iter()
+            .find(|alias| alias.name.as_ref() == "root-parked")
+            .expect("parked row before update")
+            .exp_date;
+        super::csv_patch_batch_update_credentials(
+            InputType::XtreamBatch,
+            &csv_path,
+            &Arc::from("root"),
+            "old-user",
+            "old-pass",
+            "new-user",
+            "new-pass",
+            Some(2_000_000_000),
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 2);
+        let root = aliases.iter().find(|alias| alias.name.as_ref() == "root").expect("root row");
+        assert_eq!(root.username.as_deref(), Some("new-user"));
+        assert_eq!(root.password.as_deref(), Some("new-pass"));
+        assert_eq!(root.exp_date, Some(2_000_000_000));
+        let parked = aliases.iter().find(|alias| alias.name.as_ref() == "root-parked").expect("parked row");
+        assert_eq!(parked.username.as_deref(), Some("old-user"));
+        assert_eq!(parked.password.as_deref(), Some("old-pass"));
+        assert_eq!(parked.exp_date, parked_exp_date);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credentials_update_falls_back_to_old_credentials_without_name_row(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        let raw = "#name;username;password;url;enabled;max_connections;exp_date\n\
+other-name;old-user;old-pass;http://p.example:8080;1;1;2020-01-01 00:00:00\n\
+another;old-user;old-pass;http://p.example:8080;1;1;2020-01-01 00:00:00\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        super::csv_patch_batch_update_credentials(
+            InputType::XtreamBatch,
+            &csv_path,
+            &Arc::from("missing-name"),
+            "old-user",
+            "old-pass",
+            "new-user",
+            "new-pass",
+            Some(2_000_000_000),
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 2);
+        let updated = aliases.iter().find(|alias| alias.name.as_ref() == "other-name").expect("updated row");
+        assert_eq!(updated.username.as_deref(), Some("new-user"));
+        assert_eq!(updated.password.as_deref(), Some("new-pass"));
+        assert_eq!(updated.exp_date, Some(2_000_000_000));
+        let untouched = aliases.iter().find(|alias| alias.name.as_ref() == "another").expect("untouched row");
+        assert_eq!(untouched.username.as_deref(), Some("old-user"));
+        assert_eq!(untouched.password.as_deref(), Some("old-pass"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credentials_update_picks_the_row_of_the_account_not_of_its_name() -> Result<(), Box<dyn std::error::Error>>
+    {
+        type Row = (&'static str, &'static str, &'static str, &'static str);
+        // Each case: rows as name, enabled, user, password; the index of the one row that changes.
+        let cases: [([Row; 2], usize); 6] = [
+            ([("iptv", "1", "dead", "dead"), ("slot-2", "1", "old-user", "old-pass")], 1),
+            ([("slot-1", "1", "old-user", "old-pass"), ("slot-2", "1", "new-user", "new-pass")], 1),
+            ([("slot-1", "1", "old-user", "old-pass"), ("iptv", "1", "old-user", "old-pass")], 1),
+            ([("slot-1", "1", "other", "other"), ("iptv", "1", "edited", "edited")], 1),
+            ([("slot-1", "0", "old-user", "old-pass"), ("slot-2", "1", "old-user", "old-pass")], 1),
+            ([("slot-1", "1", "other", "other"), ("slot-2", "0", "old-user", "old-pass")], 1),
+        ];
+        for (rows, changed) in cases {
+            let dir = tempfile::tempdir()?;
+            let csv_path = dir.path().join("aliases.csv");
+            let mut raw = String::from("#name;username;password;url;enabled;max_connections;exp_date\n");
+            for (name, enabled, user, password) in rows {
+                raw.extend([
+                    name,
+                    ";",
+                    user,
+                    ";",
+                    password,
+                    ";http://p.example:8080;",
+                    enabled,
+                    ";1;2020-01-01 00:00:00\n",
+                ]);
+            }
+            tokio::fs::write(&csv_path, raw).await?;
+            super::csv_patch_batch_update_credentials(
+                InputType::XtreamBatch,
+                &csv_path,
+                &Arc::from("iptv"),
+                "old-user",
+                "old-pass",
+                "new-user",
+                "new-pass",
+                Some(2_000_000_000),
+                dir.path().join("backups").to_string_lossy().as_ref(),
+            )
+            .await?;
+            let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+            assert_eq!(aliases.len(), rows.len());
+            for (index, (name, _, user, password)) in rows.iter().enumerate() {
+                let alias = aliases.iter().find(|alias| alias.name.as_ref() == *name).expect("row");
+                let (user, password) = if index == changed { ("new-user", "new-pass") } else { (*user, *password) };
+                assert_eq!(alias.username.as_deref(), Some(user), "rows={rows:?} row={name}");
+                assert_eq!(alias.password.as_deref(), Some(password), "rows={rows:?} row={name}");
+                assert_eq!(alias.exp_date == Some(2_000_000_000), index == changed, "rows={rows:?} row={name}");
             }
         }
         Ok(())

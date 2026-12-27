@@ -626,6 +626,20 @@ impl SetupPersistAction<'_> {
     }
 }
 
+/// Opens the setup again when an attempt ends without success, also when the client leaves or the save panics.
+struct SetupAttempt<'a> {
+    completed: &'a AtomicBool,
+    succeeded: bool,
+}
+
+impl Drop for SetupAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.completed.store(false, Ordering::Release);
+        }
+    }
+}
+
 async fn setup_complete(
     State(state): State<Arc<SetupModeState>>,
     axum::extract::Json(req): axum::extract::Json<SetupCompleteRequestDto>,
@@ -635,14 +649,14 @@ async fn setup_complete(
             .into_response();
     }
 
+    let mut attempt = SetupAttempt { completed: &state.completed, succeeded: false };
     let response = setup_complete_inner(state.clone(), req).await;
     if response.status().is_success() {
+        attempt.succeeded = true;
         let mut shutdown_tx = state.shutdown_tx.lock().await;
         if let Some(tx) = shutdown_tx.take() {
             let _ = tx.send(());
         }
-    } else {
-        state.completed.store(false, Ordering::Release);
     }
     response
 }
@@ -896,34 +910,9 @@ fn create_compression_layer() -> tower_http::compression::CompressionLayer<impl 
         .compress_when(predicate)
 }
 
-pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -> Result<(), TuliproxError> {
-    let draft = build_initial_draft(paths).await;
-    let (host, port, web_root) = setup_bind_values(&draft, paths.home_path.as_str());
-    let web_dir = resolve_setup_web_dir(&web_root, paths.home_path.as_str()).ok_or_else(|| {
-        TuliproxError::Server(format!("Setup mode requires a web directory. Tried '{}'", web_root.display()))
-    })?;
-
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let state = Arc::new(SetupModeState {
-        draft: Arc::new(RwLock::new(draft)),
-        home_path: paths.home_path.clone(),
-        output_dir: PathBuf::from(&paths.config_path),
-        config_file_path: PathBuf::from(&paths.config_file_path),
-        source_file_path: PathBuf::from(&paths.sources_file_path),
-        api_proxy_file_path: PathBuf::from(&paths.api_proxy_file_path),
-        user_file_path: PathBuf::from(&paths.config_path).join(USER_FILE),
-        web_dir: web_dir.clone(),
-        missing_files: Arc::new(missing_files.to_vec()),
-        completed: AtomicBool::new(false),
-        shutdown_tx: Mutex::new(Some(shutdown_tx)),
-    });
-
-    info!("Setup mode enabled.");
-    info!("Setup output directory: {}", state.output_dir.display());
-    info!("Setup web root: {}", state.web_dir.display());
-    info!("Setup server running: http://{host}:{port}");
-
-    let router = Router::new()
+fn setup_router(state: Arc<SetupModeState>) -> Router {
+    let web_dir = state.web_dir.clone();
+    Router::new()
         .route("/healthcheck", axum::routing::get(setup_healthcheck))
         .nest(
             "/auth",
@@ -945,6 +934,8 @@ pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -
         .route("/{filename}", axum::routing::get(setup_root_file))
         .nest_service("/assets", ServeDir::new(web_dir.join("assets")))
         .nest_service("/static", ServeDir::new(web_dir.join("static")))
+        // The scripts the web UI module imports; without them the page stays empty.
+        .nest_service("/snippets", ServeDir::new(web_dir.join("snippets")))
         .fallback(axum::routing::get(setup_index))
         .layer(create_cors_layer([
             axum::http::Method::GET,
@@ -954,7 +945,37 @@ pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -
             axum::http::Method::HEAD,
         ]))
         .layer(create_compression_layer())
-        .with_state(state);
+        .with_state(state)
+}
+
+pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -> Result<(), TuliproxError> {
+    let draft = build_initial_draft(paths).await;
+    let (host, port, web_root) = setup_bind_values(&draft, paths.home_path.as_str());
+    let web_dir = resolve_setup_web_dir(&web_root, paths.home_path.as_str()).ok_or_else(|| {
+        TuliproxError::Server(format!("Setup mode requires a web directory. Tried '{}'", web_root.display()))
+    })?;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let state = Arc::new(SetupModeState {
+        draft: Arc::new(RwLock::new(draft)),
+        home_path: paths.home_path.clone(),
+        output_dir: PathBuf::from(&paths.config_path),
+        config_file_path: PathBuf::from(&paths.config_file_path),
+        source_file_path: PathBuf::from(&paths.sources_file_path),
+        api_proxy_file_path: PathBuf::from(&paths.api_proxy_file_path),
+        user_file_path: PathBuf::from(&paths.config_path).join(USER_FILE),
+        web_dir,
+        missing_files: Arc::new(missing_files.to_vec()),
+        completed: AtomicBool::new(false),
+        shutdown_tx: Mutex::new(Some(shutdown_tx)),
+    });
+
+    info!("Setup mode enabled.");
+    info!("Setup output directory: {}", state.output_dir.display());
+    info!("Setup web root: {}", state.web_dir.display());
+    info!("Setup server running: http://{host}:{port}");
+
+    let router = setup_router(state);
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
         .await
@@ -971,19 +992,29 @@ pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -
 
 #[cfg(test)]
 mod tests {
-    use super::api_proxy_or_default;
     #[cfg(unix)]
-    use super::{setup_complete_inner, SetupCompleteRequestDto, SetupModeState, SetupWebUserCredentialDto};
-    #[cfg(unix)]
-    use axum::{body::to_bytes, http::StatusCode};
+    use super::setup_complete_inner;
+    use super::{
+        api_proxy_or_default, setup_complete, setup_router, SetupCompleteRequestDto, SetupModeState,
+        SetupWebUserCredentialDto,
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        extract::State,
+        http::{Request, StatusCode},
+    };
     use shared::model::{ApiProxyConfigDto, AppConfigDto, TargetUserDto};
-    #[cfg(unix)]
     use std::{
         path::PathBuf,
-        sync::{atomic::AtomicBool, Arc},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
     };
     #[cfg(unix)]
-    use tokio::sync::{oneshot, Mutex, RwLock};
+    use tokio::sync::oneshot;
+    use tokio::sync::{Mutex, RwLock};
+    use tower::ServiceExt;
 
     #[test]
     fn setup_api_proxy_or_default_preserves_existing_credentials() {
@@ -1006,6 +1037,38 @@ mod tests {
         let creds = &api_proxy.user[0].credentials[0];
         assert_eq!(creds.password, "alice-password");
         assert_eq!(creds.token.as_deref(), Some("alice-token"));
+    }
+
+    #[tokio::test]
+    async fn setup_server_delivers_every_file_of_the_web_ui() -> Result<(), Box<dyn std::error::Error>> {
+        let web = tempfile::tempdir()?;
+        let files = ["app.js", "assets/fonts.css", "static/docs.txt", "snippets/frontend-1/src/media.js"];
+        std::fs::write(web.path().join("index.html"), "start page")?;
+        for file in files {
+            let path = web.path().join(file);
+            std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+            std::fs::write(path, file)?;
+        }
+        let state = Arc::new(SetupModeState {
+            draft: Arc::new(RwLock::new(AppConfigDto::default())),
+            home_path: String::new(),
+            output_dir: PathBuf::new(),
+            config_file_path: PathBuf::new(),
+            source_file_path: PathBuf::new(),
+            api_proxy_file_path: PathBuf::new(),
+            user_file_path: PathBuf::new(),
+            web_dir: web.path().to_path_buf(),
+            missing_files: Arc::new(Vec::new()),
+            completed: AtomicBool::new(false),
+            shutdown_tx: Mutex::new(None),
+        });
+        let router = setup_router(state);
+        for file in files {
+            let response = router.clone().oneshot(Request::get(format!("/{file}")).body(Body::empty())?).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{file}");
+            assert_eq!(to_bytes(response.into_body(), 1024).await?, file.as_bytes(), "{file}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1078,6 +1141,37 @@ mod tests {
 
         assert_eq!(error_message, "Permission denied while accessing requested resource");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_can_be_repeated_after_the_client_left() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let state = Arc::new(SetupModeState {
+            draft: Arc::new(RwLock::new(AppConfigDto::default())),
+            home_path: temp_dir.path().to_string_lossy().to_string(),
+            output_dir: temp_dir.path().to_path_buf(),
+            config_file_path: temp_dir.path().join("config.yml"),
+            source_file_path: temp_dir.path().join("source.yml"),
+            api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
+            user_file_path: temp_dir.path().join("user.txt"),
+            web_dir: temp_dir.path().to_path_buf(),
+            missing_files: Arc::new(vec![]),
+            completed: AtomicBool::new(false),
+            shutdown_tx: Mutex::new(None),
+        });
+        let req = SetupCompleteRequestDto {
+            app_config: AppConfigDto::default(),
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        };
+        let mut request = Box::pin(setup_complete(State(Arc::clone(&state)), axum::extract::Json(req)));
+        assert!(futures::poll!(request.as_mut()).is_pending(), "the save waits for the disk");
+        assert!(state.completed.load(Ordering::Acquire), "a running save keeps others out");
+        drop(request);
+        assert!(!state.completed.load(Ordering::Acquire), "a save that was given up must not block the next one");
         Ok(())
     }
 

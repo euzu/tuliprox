@@ -37,8 +37,6 @@ macro_rules! cluster_or_item_type {
     };
 }
 
-const BATCH_SIZE: usize = 1000;
-
 /// Result of publishing one fully staged Xtream input cluster.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum XtreamClusterPublishOutcome {

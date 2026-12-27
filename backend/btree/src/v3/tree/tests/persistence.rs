@@ -379,6 +379,35 @@ fn compact_rebuilds_only_live_data_with_a_fresh_identity() -> io::Result<()> {
 }
 
 #[test]
+fn rewrite_changes_values_and_a_failed_rewrite_keeps_the_database() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rewrite.db");
+    let mut tree = BPlusTree::new();
+    for key in 0..400u32 {
+        tree.insert(key, format!("value-{key}"));
+    }
+    tree.store(&path)?;
+
+    let mut updater = BPlusTreeUpdate::<u32, String>::try_new(&path)?;
+    updater.rewrite(|key, value| {
+        if key % 2 == 0 {
+            value.push_str("-even");
+        }
+        Ok(())
+    })?;
+    let rewritten = fs::read(&path)?;
+    let failed = updater.rewrite(|key, _| if *key == 399 { Err(io::Error::other("stop")) } else { Ok(()) });
+
+    assert!(failed.is_err());
+    assert_eq!(fs::read(&path)?, rewritten);
+    assert_eq!(updater.query(&4).map_err(BPlusTreeError::to_io)?.as_deref(), Some("value-4-even"));
+    assert_eq!(updater.query(&5).map_err(BPlusTreeError::to_io)?.as_deref(), Some("value-5"));
+    assert!(fs::read_dir(dir.path())?
+        .all(|entry| { entry.is_ok_and(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")) }));
+    Ok(())
+}
+
+#[test]
 fn compact_read_failure_preserves_database_and_index() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("compact-corrupt.db");

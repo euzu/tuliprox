@@ -435,29 +435,29 @@ pub(super) async fn recreate_hls_session_from_token(
     // The lease, and with it the binding tag, can outlive the user session.
     app_state.hls.playlist_handoff.remove_session(hint);
     let original_hls_entry_path = build_virtual_hls_entry_path(target, input, user, virtual_id);
-    handle_hls_stream_request(
+    handle_hls_stream_request(HlsStreamRequest {
         fingerprint,
         app_state,
         user,
         target,
-        None,
-        Some(hint),
-        &decoded.url,
+        user_session: None,
+        session_token_hint: Some(hint),
+        hls_url: &decoded.url,
         archive_reference,
-        source.stream_context,
+        stream_context: source.stream_context,
         input,
         req_headers,
         connection_permission,
-        Some(connection_kind),
-        &original_hls_entry_path,
-        HlsRequestStage::Variant {
+        connection_kind: Some(connection_kind),
+        original_hls_entry_path: &original_hls_entry_path,
+        stage: HlsRequestStage::Variant {
             source: HlsManifestSource::Entry,
             origin_provider: decoded.origin_provider.as_deref(),
             origin_member_vid: decoded.origin_member_vid,
         },
-        Some(&identity),
+        entry_identity: Some(&identity),
         is_head,
-    )
+    })
     .await
     .into_response()
 }

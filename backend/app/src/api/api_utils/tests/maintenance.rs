@@ -96,7 +96,7 @@ fn gate_runs_before_shared_stream_join() {
         "pub(crate) async fn stream_response_with_provider_handle(",
     );
     let gate = body.find("if blocks_new_playback(").expect("gate present");
-    let join = body.find("try_shared_stream_response_if_any(").expect("shared join present");
+    let join = body.find("join_existing_shared_stream(").expect("shared join present");
     assert!(gate < join, "maintenance gate must run before the shared stream join");
 }
 

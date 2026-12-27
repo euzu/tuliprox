@@ -62,25 +62,6 @@ macro_rules! cant_write_result {
     }};
 }
 
-/// Await an async expression and promote a `JoinError` into the matching
-/// `TuliproxError::Repository<Variant>`. The `$fmt` / `$args` mirror
-/// `format!`; the join error is appended as the trailing format argument so
-/// callers do not need to remember to interpolate it.
-///
-/// Example:
-/// ```ignore
-/// tokio::spawn(work).await.map_err(|err| {
-///     await_playlist_write!(RepositoryM3u, expr, "failed to read m3u playlist: {}", path.display())
-/// })??;
-/// ```
-macro_rules! await_playlist_write {
-    ($variant:ident, $expr:expr, $fmt:literal $(, $args:expr)* $(,)?) => {{
-        $expr.await.map_err(|err| {
-            TuliproxError::$variant(format!($fmt $(, $args)*, err))
-        })?
-    }};
-}
-
 /// Wrap an `io::Error` (or any `Display` value) into the canonical
 /// "failed to read {label} playlist: {path} - {err}" message and produce the
 /// matching `TuliproxError::Repository<Variant>`.
@@ -113,7 +94,6 @@ macro_rules! cant_query_result {
     }};
 }
 
-pub(crate) use await_playlist_write;
 pub(crate) use cant_open_result;
 pub(crate) use cant_query_result;
 pub(crate) use cant_read_result;

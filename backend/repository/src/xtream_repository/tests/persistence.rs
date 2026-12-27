@@ -168,12 +168,12 @@ fn preserve_details_propagates_staging_commit_failure() {
     let error = preserve_details_with_injected_operation_failure(
         &paths.published_database,
         &paths.staging_database,
-        DetailPreservationOperation::Commit,
+        DetailPreservationOperation::Rewrite,
     )
     .expect_err("a staging commit failure must fail the merge");
     let message = error.to_string();
 
-    assert!(message.contains("Failed to commit staging Xtream tree"));
+    assert!(message.contains("Failed to preserve details in staging Xtream tree"));
     assert!(message.contains(&paths.staging_database.display().to_string()));
-    assert!(message.contains("injected Commit failure"));
+    assert!(message.contains("injected Rewrite failure"));
 }

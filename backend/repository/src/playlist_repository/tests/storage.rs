@@ -776,3 +776,358 @@ async fn m3u_writer_reports_skipped_empty_write() {
     authorized_result.expect("authorized empty write");
     assert!(authorized_empty, "an authorized empty database write counts as a publication");
 }
+
+fn writer_item(
+    base: &PlaylistItem,
+    virtual_id: u32,
+    ordinal: u32,
+    name: &str,
+    item_type: PlaylistItemType,
+) -> PlaylistItem {
+    let mut item = base.clone();
+    item.header.virtual_id = VirtualId::new(virtual_id);
+    item.header.source_ordinal = ordinal;
+    item.header.name = name.intern();
+    item.header.title = name.intern();
+    item.header.url = format!("https://example.test/{name}.stream").intern();
+    item.header.item_type = item_type;
+    item
+}
+
+fn m3u_projection(database: &Path) -> Vec<(u32, u32, String)> {
+    BPlusTreeQuery::<u32, M3uPlaylistItem>::try_new(database)
+        .expect("open m3u database")
+        .iter()
+        .map(|entry| {
+            let (key, item) = entry.expect("m3u entry");
+            (key, item.source_ordinal, item.name.to_string())
+        })
+        .collect()
+}
+
+fn xtream_projection(database: &Path) -> Vec<(u32, u32, String)> {
+    BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(database)
+        .expect("open xtream database")
+        .iter()
+        .map(|entry| {
+            let (key, item) = entry.expect("xtream entry");
+            (key, item.source_ordinal, item.name.to_string())
+        })
+        .collect()
+}
+
+fn m3u_index_order(database: &Path) -> Vec<(u32, u32, String)> {
+    let index = crate::get_file_path_for_db_index(database);
+    crate::open_playlist_reader::<u32, M3uPlaylistItem, u32>(database, &index, None)
+        .expect("open m3u index reader")
+        .map(|entry| {
+            let (key, item) = entry.expect("m3u index entry");
+            (key, item.source_ordinal, item.name.to_string())
+        })
+        .collect()
+}
+
+fn xtream_index_order(database: &Path) -> Vec<(u32, u32, String)> {
+    let index = crate::get_file_path_for_db_index(database);
+    crate::open_playlist_reader::<u32, XtreamPlaylistItem, u32>(database, &index, None)
+        .expect("open xtream index reader")
+        .map(|entry| {
+            let (key, item) = entry.expect("xtream index entry");
+            (key, item.source_ordinal, item.name.to_string())
+        })
+        .collect()
+}
+
+type M3uTestPair = (Vec<(u32, u32, String)>, String);
+
+fn dedup_last_wins<T>(items: Vec<T>, key_of: impl Fn(&T) -> u32) -> Vec<T> {
+    let mut deduped: Vec<T> = Vec::new();
+    for item in items {
+        if let Some(existing) = deduped.iter_mut().find(|entry| key_of(entry) == key_of(&item)) {
+            *existing = item;
+        } else {
+            deduped.push(item);
+        }
+    }
+    deduped.sort_by_key(|item| key_of(item));
+    deduped
+}
+
+fn writer_test_playlist() -> Vec<PlaylistGroup> {
+    let live_seed = target_group(XtreamCluster::Live, 1, "seed-live");
+    let video_seed = target_group(XtreamCluster::Video, 2, "seed-video");
+    let dup_first = writer_item(&live_seed.channels[0], 10, 30, "dup-first", PlaylistItemType::Live);
+    let dup_last = writer_item(&live_seed.channels[0], 10, 10, "dup-last", PlaylistItemType::Live);
+    let live_solo = writer_item(&live_seed.channels[0], 20, 20, "live-solo", PlaylistItemType::Live);
+    let mut series_info = writer_item(&live_seed.channels[0], 30, 40, "series-info", PlaylistItemType::SeriesInfo);
+    series_info.header.xtream_cluster = XtreamCluster::Series;
+    let vod_one = writer_item(&video_seed.channels[0], 15, 25, "vod-one", PlaylistItemType::Video);
+    vec![
+        PlaylistGroup {
+            id: 1,
+            title: "Live".intern(),
+            channels: vec![dup_first, live_solo],
+            xtream_cluster: XtreamCluster::Live,
+        },
+        PlaylistGroup {
+            id: 2,
+            title: "Series".intern(),
+            channels: vec![series_info],
+            xtream_cluster: XtreamCluster::Series,
+        },
+        PlaylistGroup {
+            id: 3,
+            title: "Movies".intern(),
+            channels: vec![vod_one, dup_last],
+            xtream_cluster: XtreamCluster::Live,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn streamed_m3u_writer_matches_in_memory_results() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let playlist = writer_test_playlist();
+
+    // Ordinary M3U write against the in-memory sorted store and a fixed text expectation.
+    let output = M3uTargetOutput { filename: Some("catalog.m3u".to_string()), ..M3uTargetOutput::default() };
+    let target = target_with_options("streamed-m3u", vec![TargetOutput::M3u(output.clone())], false);
+    let target_path = directory.path().join("streamed-m3u");
+    tokio::fs::create_dir_all(target_path.join("m3u")).await.expect("m3u dir");
+    let (written, result) = crate::m3u_repository::m3u_write_playlist_tracked(
+        &app_config,
+        &target,
+        &output,
+        &target_path,
+        &playlist,
+        false,
+        None,
+    )
+    .await;
+    result.expect("streamed m3u write");
+    assert!(written, "a committed m3u database reports written");
+
+    let converted: Vec<M3uPlaylistItem> = playlist
+        .iter()
+        .flat_map(|group| &group.channels)
+        .filter(|item| !item.header.item_type.is_series_info())
+        .map(M3uPlaylistItem::from)
+        .collect();
+    let expected_items = dedup_last_wins(converted.clone(), |item| item.virtual_id.get());
+    let reference_path = directory.path().join("reference-m3u.db");
+    let (reference_committed, _) =
+        crate::bplustree::BPlusTree::<u32, M3uPlaylistItem>::store_sorted_with_index_published(
+            &reference_path,
+            crate::bplustree::BPlusTreeMetadata::Empty,
+            expected_items.into_iter().map(|item| (item.virtual_id.get(), item)),
+            |item| item.source_ordinal,
+        );
+    assert!(reference_committed);
+    let database = crate::m3u_get_file_path_for_db(&target_path);
+    assert_eq!(m3u_projection(&database), m3u_projection(&reference_path));
+    assert_eq!(m3u_index_order(&database), m3u_index_order(&reference_path));
+    assert_eq!(
+        m3u_index_order(&database),
+        vec![(10, 10, "dup-last".to_string()), (20, 20, "live-solo".to_string()), (15, 25, "vod-one".to_string())]
+    );
+
+    let mut expected_text = String::from("#EXTM3U\n");
+    for item in &converted {
+        expected_text.push_str(&item.to_m3u(None, false));
+        expected_text.push('\n');
+    }
+    assert_eq!(tokio::fs::read_to_string(directory.path().join("catalog.m3u")).await.expect("m3u text"), expected_text);
+}
+
+#[tokio::test]
+async fn streamed_xtream_writer_matches_in_memory_results() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let playlist = writer_test_playlist();
+
+    // Ordinary Xtream write per cluster against the same in-memory expectation.
+    let xtream_target = xtream_target("streamed-xtream", false);
+    let mut xtream_playlist = playlist.clone();
+    crate::xtream_repository::target_publish::xtream_write_playlist(
+        &app_config,
+        &xtream_target,
+        &mut xtream_playlist,
+        ClusterFlags::empty(),
+    )
+    .await
+    .expect("streamed xtream write");
+    let config = app_config.config.load();
+    let storage_path = crate::xtream_get_storage_path(&config, &xtream_target.name).expect("xtream storage");
+    for cluster in [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series] {
+        let database = crate::xtream_get_file_path(&storage_path, cluster);
+        let expected: Vec<XtreamPlaylistItem> = dedup_last_wins(
+            xtream_playlist
+                .iter()
+                .flat_map(|group| &group.channels)
+                .filter(|item| item.header.xtream_cluster == cluster)
+                .map(XtreamPlaylistItem::from)
+                .collect(),
+            |item| item.virtual_id.get(),
+        );
+        if expected.is_empty() {
+            assert!(!database.exists(), "an empty cluster without replacement writes nothing");
+            continue;
+        }
+        let reference_path = directory.path().join(format!("reference-xtream-{cluster}.db"));
+        let (reference_committed, _) =
+            crate::bplustree::BPlusTree::<u32, XtreamPlaylistItem>::store_sorted_with_index_published(
+                &reference_path,
+                crate::bplustree::BPlusTreeMetadata::Empty,
+                expected.into_iter().map(|item| (item.virtual_id.get(), item)),
+                |item| item.source_ordinal,
+            );
+        assert!(reference_committed);
+        assert_eq!(xtream_projection(&database), xtream_projection(&reference_path));
+        assert_eq!(xtream_index_order(&database), xtream_index_order(&reference_path));
+    }
+}
+
+#[tokio::test]
+async fn m3u_write_failure_keeps_previous_database_and_text() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let output = M3uTargetOutput { filename: Some("catalog.m3u".to_string()), ..M3uTargetOutput::default() };
+    let target = target_with_options("blocked-m3u", vec![TargetOutput::M3u(output.clone())], false);
+    let target_path = directory.path().join("blocked-m3u");
+    tokio::fs::create_dir_all(target_path.join("m3u")).await.expect("m3u dir");
+
+    let seed = target_group(XtreamCluster::Live, 1, "before");
+    let mut first_group = seed.clone();
+    first_group.channels = vec![writer_item(&seed.channels[0], 1, 1, "before", PlaylistItemType::Live)];
+    let first = vec![first_group];
+    let (written, result) = crate::m3u_repository::m3u_write_playlist_tracked(
+        &app_config,
+        &target,
+        &output,
+        &target_path,
+        &first,
+        false,
+        None,
+    )
+    .await;
+    result.expect("first m3u write");
+    assert!(written);
+    let database = crate::m3u_get_file_path_for_db(&target_path);
+    let database_before = tokio::fs::read(&database).await.expect("database before");
+    let text_before = tokio::fs::read(directory.path().join("catalog.m3u")).await.expect("text before");
+
+    // Block the atomic text temporary path with a directory.
+    tokio::fs::create_dir(directory.path().join("catalog.m3u.tmp")).await.expect("block text temp path");
+    let mut second_group = seed.clone();
+    second_group.channels = vec![writer_item(&seed.channels[0], 1, 1, "after", PlaylistItemType::Live)];
+    let second = vec![second_group];
+    let (written, result) = crate::m3u_repository::m3u_write_playlist_tracked(
+        &app_config,
+        &target,
+        &output,
+        &target_path,
+        &second,
+        false,
+        None,
+    )
+    .await;
+    assert!(!written, "a blocked write reports not written");
+    let error = result.expect_err("blocked text write fails");
+    assert!(error.to_string().contains("Can't write m3u plain playlist"), "unexpected error: {error}");
+    assert_eq!(tokio::fs::read(&database).await.expect("database after"), database_before);
+    assert_eq!(tokio::fs::read(directory.path().join("catalog.m3u")).await.expect("text after"), text_before);
+}
+
+#[tokio::test]
+async fn cancelling_m3u_write_leaves_previous_or_complete_new_state() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let output = M3uTargetOutput { filename: Some("catalog.m3u".to_string()), ..M3uTargetOutput::default() };
+    let target = target_with_options("cancel-m3u", vec![TargetOutput::M3u(output.clone())], false);
+    let target_path = directory.path().join("cancel-m3u");
+    tokio::fs::create_dir_all(target_path.join("m3u")).await.expect("m3u dir");
+
+    let seed = target_group(XtreamCluster::Live, 1, "seed").channels[0].clone();
+    let make_playlist = |prefix: &str| -> Vec<PlaylistGroup> {
+        let mut channels = Vec::new();
+        for index in 0..6000u32 {
+            channels.push(writer_item(&seed, index + 1, index, &format!("{prefix}-{index}"), PlaylistItemType::Live));
+        }
+        vec![PlaylistGroup { id: 1, title: "Live".intern(), channels, xtream_cluster: XtreamCluster::Live }]
+    };
+    let expected_pair = |playlist: &[PlaylistGroup]| -> M3uTestPair {
+        let mut entries: Vec<(u32, u32, String)> = playlist
+            .iter()
+            .flat_map(|group| &group.channels)
+            .map(|item| (item.header.virtual_id.get(), item.header.source_ordinal, item.header.name.to_string()))
+            .collect();
+        entries.sort();
+        let mut text = String::from("#EXTM3U\n");
+        for item in playlist.iter().flat_map(|group| &group.channels) {
+            text.push_str(&M3uPlaylistItem::from(item).to_m3u(None, false));
+            text.push('\n');
+        }
+        (entries, text)
+    };
+
+    let first = make_playlist("before");
+    let (written, result) = crate::m3u_repository::m3u_write_playlist_tracked(
+        &app_config,
+        &target,
+        &output,
+        &target_path,
+        &first,
+        false,
+        None,
+    )
+    .await;
+    result.expect("first m3u write");
+    assert!(written);
+    let before_pair = expected_pair(&first);
+    let second = make_playlist("after");
+    let after_pair = expected_pair(&second);
+
+    let (app_clone, target_clone, output_clone, path_clone) =
+        (app_config.clone(), target.clone(), output.clone(), target_path.clone());
+    let handle = tokio::spawn(async move {
+        crate::m3u_repository::m3u_write_playlist_tracked(
+            &app_clone,
+            &target_clone,
+            &output_clone,
+            &path_clone,
+            &second,
+            false,
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    handle.abort();
+
+    let database = crate::m3u_get_file_path_for_db(&target_path);
+    let text_path = directory.path().join("catalog.m3u");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let current = (|| -> Option<M3uTestPair> {
+            let entries = BPlusTreeQuery::<u32, M3uPlaylistItem>::try_new(&database)
+                .ok()?
+                .iter()
+                .map(|entry| {
+                    let (key, item) = entry.ok()?;
+                    Some((key, item.source_ordinal, item.name.to_string()))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let text = std::fs::read_to_string(&text_path).ok()?;
+            Some((entries, text))
+        })();
+        if let Some(pair) = current {
+            if pair == before_pair || pair == after_pair {
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "write never settled to a complete state");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let _ = handle.await;
+}

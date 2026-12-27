@@ -1,9 +1,11 @@
 use super::playlist_mem_cache::PlaylistStorageState;
 use crate::{
     bplustree::{
-        get_file_path_for_db_index, BPlusTree, BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeUpdate, IndexSnapshot,
+        get_file_path_for_db_index, BPlusTree, BPlusTreeBulkWriter, BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeUpdate,
+        IndexSnapshot,
     },
-    error_macros::{await_playlist_write, cant_read_result, cant_write_result},
+    error_macros::{cant_read_result, cant_write_result},
+    item_stream::{item_batches, item_stream_channel, run_item_stream, ItemStreamReceiver, StreamAborted},
     m3u_playlist_iterator::M3uPlaylistM3uTextIterator,
     playlist_backend::{ensure_storage_path, iter_raw_playlist, M3u, PlaylistBackend},
     playlist_repository::get_input_m3u_playlist_file_path,
@@ -32,16 +34,15 @@ use shared::{
     utils::{m3u_flussonic_live_file_index_key, m3u_stream_url_identity, PROVIDER_SCHEME_PREFIX},
 };
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
-    io::{self, Error},
+    io::{self, BufWriter, Error, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::{fs, io::AsyncWriteExt, task};
+use tokio::task;
 use tuliprox_core::{
     model::{AppConfig, Config, ConfigInput, ConfigTarget, M3uTargetOutput, ProxyUserCredentials, SourcesConfig},
-    utils::{async_file_writer, file_exists_async},
+    utils::file_exists_async,
 };
 
 const M3U_TEXT_HEADER: &[u8] = b"#EXTM3U\n";
@@ -282,83 +283,157 @@ fn provider_export_state(
     Ok(if has_provider_url && expected.finalize() == actual { Owned(actual) } else { Unverified })
 }
 
-async fn write_m3u_text_file<F>(
-    m3u_filename: &Path,
-    m3u_playlist: &[M3uPlaylistItem],
-    private_staging: bool,
-    mut build_line: F,
-) -> Result<(), TuliproxError>
-where
-    F: FnMut(&M3uPlaylistItem) -> Result<String, TuliproxError>,
-{
-    let mut options = fs::OpenOptions::new();
-    options.write(true);
-    if private_staging {
-        options.create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-    } else {
-        options.create(true).truncate(true);
-    }
-    let file = await_playlist_write!(
-        RepositoryM3u,
-        options.open(m3u_filename),
-        "Can't write m3u plain playlist {} - {}",
-        m3u_filename.display()
-    );
-    // Larger buffer for sequential writes to reduce syscalls
-    let mut writer = async_file_writer(file);
-    await_playlist_write!(
-        RepositoryM3u,
-        writer.write_all(M3U_TEXT_HEADER),
-        "Failed to write header to {} - {}",
-        m3u_filename.display()
-    );
-
-    for m3u in m3u_playlist {
-        let line = build_line(m3u)?;
-        let bytes = line.as_bytes();
-        await_playlist_write!(
-            RepositoryM3u,
-            writer.write_all(bytes),
-            "Failed to write entry to {} - {}",
-            m3u_filename.display()
-        );
-        await_playlist_write!(
-            RepositoryM3u,
-            writer.write_all(b"\n"),
-            "Failed to write newline to {} - {}",
-            m3u_filename.display()
-        );
-    }
-
-    await_playlist_write!(RepositoryM3u, writer.flush(), "Failed to flush {} - {}", m3u_filename.display());
-
-    Ok(())
-}
-
 fn temp_m3u_filename(path: &Path) -> PathBuf {
     let file_name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     path.with_file_name(format!("{file_name}.tmp"))
 }
 
-async fn write_m3u_text_file_atomic<F>(
-    m3u_filename: &Path,
-    m3u_playlist: &[M3uPlaylistItem],
-    build_line: F,
-) -> Result<(), TuliproxError>
-where
-    F: FnMut(&M3uPlaylistItem) -> Result<String, TuliproxError>,
-{
-    let tmp_path = temp_m3u_filename(m3u_filename);
-    write_m3u_text_file(&tmp_path, m3u_playlist, false, build_line).await?;
-    await_playlist_write!(
-        RepositoryM3u,
-        fs::rename(&tmp_path, m3u_filename),
-        "Failed to replace {} - {}",
-        m3u_filename.display()
-    );
-    Ok(())
+struct M3uTextSink {
+    writer: BufWriter<std::fs::File>,
+    path: PathBuf,
+}
+
+impl M3uTextSink {
+    fn create(path: &Path, private_staging: bool) -> Result<Self, TuliproxError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if private_staging {
+            options.create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+        } else {
+            options.create(true).truncate(true);
+        }
+        let file = options.open(path).map_err(|err| {
+            TuliproxError::RepositoryM3u(format!("Can't write m3u plain playlist {} - {err}", path.display()))
+        })?;
+        // Larger buffer for sequential writes to reduce syscalls.
+        Ok(Self { writer: BufWriter::with_capacity(256 * 1024, file), path: path.to_path_buf() })
+    }
+
+    fn write_header(&mut self) -> Result<(), TuliproxError> {
+        self.writer.write_all(M3U_TEXT_HEADER).map_err(|err| {
+            TuliproxError::RepositoryM3u(format!("Failed to write header to {} - {err}", self.path.display()))
+        })
+    }
+
+    fn write_line(&mut self, line: &str) -> Result<(), TuliproxError> {
+        self.writer.write_all(line.as_bytes()).map_err(|err| {
+            TuliproxError::RepositoryM3u(format!("Failed to write entry to {} - {err}", self.path.display()))
+        })?;
+        self.writer.write_all(b"\n").map_err(|err| {
+            TuliproxError::RepositoryM3u(format!("Failed to write newline to {} - {err}", self.path.display()))
+        })
+    }
+
+    fn finish(mut self) -> Result<(), TuliproxError> {
+        self.writer
+            .flush()
+            .map_err(|err| TuliproxError::RepositoryM3u(format!("Failed to flush {} - {err}", self.path.display())))
+    }
+}
+
+/// Streaming text export state for one playlist write. Dropping an
+/// unfinished writer removes the atomic temporary file; staged files
+/// stay owned by their replacements until those drop.
+struct M3uTextWriter {
+    main: Option<M3uTextSink>,
+    provider: Option<M3uTextSink>,
+    atomic: Option<(PathBuf, PathBuf)>,
+}
+
+impl M3uTextWriter {
+    fn new_atomic(filename: &Path) -> Result<Self, TuliproxError> {
+        let tmp_path = temp_m3u_filename(filename);
+        let main = M3uTextSink::create(&tmp_path, false)?;
+        // The writer owns the temporary file from here on and removes it on every error.
+        let mut writer = Self { main: Some(main), provider: None, atomic: Some((tmp_path, filename.to_path_buf())) };
+        if let Some(main) = &mut writer.main {
+            main.write_header()?;
+        }
+        Ok(writer)
+    }
+
+    fn new_staged(
+        main_path: &Path,
+        main_private: bool,
+        provider: Option<(&Path, bool)>,
+    ) -> Result<Self, TuliproxError> {
+        let mut main = M3uTextSink::create(main_path, main_private)?;
+        main.write_header()?;
+        let provider_sink = match provider {
+            Some((path, private)) => {
+                let mut sink = M3uTextSink::create(path, private)?;
+                sink.write_header()?;
+                Some(sink)
+            }
+            None => None,
+        };
+        Ok(Self { main: Some(main), provider: provider_sink, atomic: None })
+    }
+
+    fn write_item(
+        &mut self,
+        item: &M3uPlaylistItem,
+        target_options: Option<&ConfigTargetOptions>,
+        provider_inputs: &HashMap<Arc<str>, Arc<ConfigInput>>,
+    ) -> Result<(), TuliproxError> {
+        if let Some(provider) = &mut self.provider {
+            provider.write_line(&item.to_m3u(target_options, false))?;
+        }
+        if let Some(main) = &mut self.main {
+            let line = if provider_inputs.is_empty() {
+                item.to_m3u(target_options, false)
+            } else {
+                resolved_m3u_line(item, target_options, provider_inputs)?
+            };
+            main.write_line(&line)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, provider_export: Option<&ProviderExportStaging>) -> Result<(), TuliproxError> {
+        if let Some(main) = self.main.take() {
+            main.finish()?;
+        }
+        if let Some(provider) = self.provider.take() {
+            let staging = provider.path.clone();
+            provider.finish()?;
+            if let Some(export) = provider_export {
+                let published = &export.published;
+                let owner_path = &export.owner_published;
+                let digest = file_digest(&staging)
+                    .map_err(|err| cant_read_result!(RepositoryM3u, "staged provider export", published, err))?;
+                let bytes = serde_json::to_vec(&ProviderExportOwner {
+                    path: published.clone(),
+                    digest: digest.to_hex().to_string(),
+                })
+                .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", owner_path, err))?;
+                std::fs::write(&export.owner_staging, bytes)
+                    .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", owner_path, err))?;
+            }
+        }
+        if let Some((tmp_path, filename)) = &self.atomic {
+            std::fs::rename(tmp_path, filename).map_err(|err| {
+                TuliproxError::RepositoryM3u(format!("Failed to replace {} - {err}", filename.display()))
+            })?;
+            self.atomic = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for M3uTextWriter {
+    fn drop(&mut self) {
+        if let Some((tmp_path, _)) = &self.atomic {
+            // Windows does not delete a file that is still open.
+            self.main = None;
+            let _ = std::fs::remove_file(tmp_path);
+        }
+    }
 }
 
 fn replace_m3u_url_line(line: &mut String, url: &str) {
@@ -427,90 +502,337 @@ fn resolved_m3u_line(
     Ok(line)
 }
 
-fn m3u_items(playlist: &[PlaylistGroup]) -> Vec<M3uPlaylistItem> {
+fn m3u_converted_items(playlist: &[PlaylistGroup]) -> impl Iterator<Item = M3uPlaylistItem> + '_ {
     playlist
         .iter()
         .flat_map(|group| &group.channels)
         .filter(|item| !item.header.item_type.is_series_info())
         .map(M3uPlaylistItem::from)
-        .collect()
 }
 
-/// Stores the tree and reports whether the database was renamed
-/// into place before any error (for example a sorted-index publish
-/// failure after the rename), next to the write result.
-fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> (bool, Result<(), TuliproxError>) {
-    items.sort_by_key(|item| item.virtual_id.get());
-    items.dedup_by(|next, kept| {
-        if next.virtual_id.get() == kept.virtual_id.get() {
-            std::mem::swap(kept, next);
-            true
-        } else {
-            false
+/// Staged provider export files for one target write.
+struct ProviderExportStaging {
+    staging: PathBuf,
+    staging_private: bool,
+    published: PathBuf,
+    owner_published: PathBuf,
+    owner_staging: PathBuf,
+}
+
+enum M3uTextMode {
+    None,
+    Atomic {
+        filename: PathBuf,
+    },
+    Staged {
+        main_staging: PathBuf,
+        main_private: bool,
+        provider: Option<ProviderExportStaging>,
+        files: Vec<TargetFileReplacement>,
+        filename: PathBuf,
+    },
+}
+
+struct M3uTextPlan {
+    mode: M3uTextMode,
+    provider_inputs: HashMap<Arc<str>, Arc<ConfigInput>>,
+    signed_inputs: Arc<HashSet<Arc<str>>>,
+    target_options: Option<ConfigTargetOptions>,
+    warn_signed_skip: bool,
+}
+
+impl M3uTextPlan {
+    fn text_writer(&self) -> Result<Option<M3uTextWriter>, TuliproxError> {
+        match &self.mode {
+            M3uTextMode::None => Ok(None),
+            M3uTextMode::Atomic { filename } => Ok(Some(M3uTextWriter::new_atomic(filename)?)),
+            M3uTextMode::Staged { main_staging, main_private, provider, .. } => Ok(Some(M3uTextWriter::new_staged(
+                main_staging,
+                *main_private,
+                provider.as_ref().map(|provider| (provider.staging.as_path(), provider.staging_private)),
+            )?)),
         }
-    });
-    let (committed, result) = BPlusTree::store_sorted_with_index_published(
-        path,
-        BPlusTreeMetadata::Empty,
-        items.into_iter().map(|item| (item.virtual_id.get(), item)),
-        |item| item.source_ordinal,
-    );
-    (committed, result.map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err)).map(|_| ()))
+    }
 }
 
-async fn persist_m3u_playlist_as_text(
-    app_config: &AppConfig,
+enum ProviderExportDecision {
+    Absent,
+    RemoveOwned(blake3::Hash),
+    Write(Option<blake3::Hash>),
+}
+
+async fn plan_provider_export(
+    path: &Path,
+    database: &Path,
+    target_options: Option<&ConfigTargetOptions>,
+    ownership: ProviderExportOwnership,
+    provider_inputs_empty: bool,
+) -> Result<ProviderExportDecision, TuliproxError> {
+    let (path_clone, database_clone, options) = (path.to_path_buf(), database.to_path_buf(), target_options.cloned());
+    let previous =
+        task::spawn_blocking(move || provider_export_state(&path_clone, &database_clone, options.as_ref(), ownership))
+            .await
+            .map_err(|err| cant_read_result!(RepositoryM3u, "provider export", &path, err))?
+            .map_err(|err| cant_read_result!(RepositoryM3u, "provider export", &path, err))?;
+    Ok(if provider_inputs_empty {
+        match previous {
+            ProviderExportState::Owned(digest) => ProviderExportDecision::RemoveOwned(digest),
+            _ => ProviderExportDecision::Absent,
+        }
+    } else {
+        match previous {
+            ProviderExportState::Missing => ProviderExportDecision::Write(None),
+            ProviderExportState::Owned(digest) => ProviderExportDecision::Write(Some(digest)),
+            ProviderExportState::Unverified => {
+                return Err(TuliproxError::RepositoryM3u(format!(
+                    "Cannot verify ownership of provider M3U: {}",
+                    path.display()
+                )));
+            }
+        }
+    })
+}
+
+/// Builds the staged provider export for one write and adds its file
+/// replacements to `files`. An owned export without provider inputs
+/// adds removal replacements instead and returns `None`. When
+/// `private_when_existing` holds, the staging file stays private while
+/// an owned file is replaced.
+#[allow(clippy::too_many_arguments)]
+async fn plan_provider_export_staging(
+    path: &Path,
+    database: &Path,
+    target_options: Option<&ConfigTargetOptions>,
+    ownership: ProviderExportOwnership,
+    provider_inputs_empty: bool,
+    private_when_existing: bool,
+    token: uuid::fmt::Simple,
+    files: &mut Vec<TargetFileReplacement>,
+) -> Result<Option<ProviderExportStaging>, TuliproxError> {
+    let owner_path = provider_export_owner_path(database);
+    Ok(match plan_provider_export(path, database, target_options, ownership, provider_inputs_empty).await? {
+        ProviderExportDecision::Write(digest) => {
+            let mut provider = TargetFileReplacement::staged_file(path, token);
+            provider.expect_previous_file(digest);
+            let staging_private = private_when_existing && provider.expects_existing_file();
+            let staging = provider.staging_path().to_path_buf();
+            let owner = TargetFileReplacement::staged_file(&owner_path, token);
+            let owner_staging = owner.staging_path().to_path_buf();
+            files.push(provider);
+            files.push(owner);
+            Some(ProviderExportStaging {
+                staging,
+                staging_private,
+                published: path.to_path_buf(),
+                owner_published: owner_path,
+                owner_staging,
+            })
+        }
+        ProviderExportDecision::RemoveOwned(digest) => {
+            let mut removal = TargetFileReplacement::new(path, None, token);
+            removal.expect_previous_file(Some(digest));
+            files.push(removal);
+            files.push(TargetFileReplacement::new(&owner_path, None, token));
+            None
+        }
+        ProviderExportDecision::Absent => None,
+    })
+}
+
+async fn plan_m3u_text_ordinary(
+    app: &AppConfig,
     target: &ConfigTarget,
     target_output: &M3uTargetOutput,
     database: &Path,
-    m3u_playlist: &[M3uPlaylistItem],
-) -> Result<(), TuliproxError> {
-    let cfg = app_config.config.load_full();
-    let Some(m3u_filename) = m3u_text_filename(&cfg, target_output) else {
-        return Ok(());
+) -> Result<M3uTextPlan, TuliproxError> {
+    let cfg = app.config.load_full();
+    let base = M3uTextPlan {
+        mode: M3uTextMode::None,
+        provider_inputs: m3u_provider_inputs(app, target),
+        signed_inputs: app.signed_input_names(),
+        target_options: target.options.clone(),
+        warn_signed_skip: true,
     };
-
-    let target_options = target.options.as_ref();
-    let provider_input_by_name = m3u_provider_inputs(app_config, target);
-    // The static file has no viewer to sign for, so items of a signed input stay out of it:
-    // the file must never carry the raw provider URL of a signed input.
-    let signed_inputs = app_config.signed_input_names();
-    let text_items: Cow<'_, [M3uPlaylistItem]> = if signed_inputs.is_empty() {
-        Cow::Borrowed(m3u_playlist)
-    } else {
-        let visible: Vec<M3uPlaylistItem> =
-            m3u_playlist.iter().filter(|item| !signed_inputs.contains(&item.input_name)).cloned().collect();
-        let skipped = m3u_playlist.len() - visible.len();
-        if skipped > 0 {
-            warn!("Signed redirect input(s): {skipped} item(s) left out of the static M3U file");
-        }
-        Cow::Owned(visible)
+    let Some(filename) = m3u_text_filename(&cfg, target_output) else {
+        return Ok(base);
     };
-    let m3u_playlist = text_items.as_ref();
-
-    if provider_input_by_name.is_empty() {
-        write_m3u_text_file_atomic(&m3u_filename, m3u_playlist, |m3u| Ok(m3u.to_m3u(target_options, false))).await?;
-    } else {
-        let token = uuid::Uuid::new_v4().simple();
-        let paths = checked_m3u_text_paths(app_config, cfg, target, m3u_filename.clone(), true, false, token).await?;
-        let mut files = stage_m3u_text_exports(
-            paths,
-            database,
-            m3u_playlist,
-            target_options,
-            &provider_input_by_name,
-            &signed_inputs,
-            ProviderExportOwnership::AdoptLegacy,
-            token,
-        )
-        .await?;
-        task::spawn_blocking(move || publish_ordinary_m3u_exports(&mut files))
-            .await
-            .map_err(|err| cant_write_result!(RepositoryM3u, "text export", &m3u_filename, err))?
-            .map_err(|err| cant_write_result!(RepositoryM3u, "text export", &m3u_filename, err))?;
+    if base.provider_inputs.is_empty() {
+        return Ok(M3uTextPlan { mode: M3uTextMode::Atomic { filename }, ..base });
     }
+    let token = uuid::Uuid::new_v4().simple();
+    let (text_replacement, provider_path) =
+        checked_m3u_text_paths(app, cfg, target, filename.clone(), true, false, token).await?;
+    let mut files = Vec::new();
+    let provider = match &provider_path {
+        Some(path) => {
+            plan_provider_export_staging(
+                path,
+                database,
+                base.target_options.as_ref(),
+                ProviderExportOwnership::AdoptLegacy,
+                false,
+                false,
+                token,
+                &mut files,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let main_staging = text_replacement.staging_path().to_path_buf();
+    files.push(text_replacement);
+    Ok(M3uTextPlan {
+        mode: M3uTextMode::Staged { main_staging, main_private: false, provider, files, filename },
+        ..base
+    })
+}
 
-    Ok(())
+/// Runs the ordinary M3U write in a blocking task: stream items into
+/// the text export and the database spool, publish the text export,
+/// then finish the database. An abort drops the spool writer and any
+/// staged text without touching the published files.
+fn run_m3u_ordinary_consumer(
+    plan: M3uTextPlan,
+    database: &Path,
+    mut rx: ItemStreamReceiver<M3uPlaylistItem>,
+) -> (bool, Result<(), TuliproxError>) {
+    let mut writer = match BPlusTreeBulkWriter::<u32, M3uPlaylistItem>::try_new(database) {
+        Ok(writer) => writer,
+        Err(err) => return (false, Err(cant_write_result!(RepositoryM3u, "m3u", &database, err))),
+    };
+    let mut text = match plan.text_writer() {
+        Ok(text) => text,
+        Err(err) => return (false, Err(err)),
+    };
+    let mut skipped = 0usize;
+    loop {
+        match rx.next_batch() {
+            Ok(Some(batch)) => {
+                for item in &batch {
+                    // The static file has no viewer to sign for, so items of a signed input stay out of it.
+                    if plan.signed_inputs.contains(&item.input_name) {
+                        skipped += 1;
+                    } else if let Some(text_writer) = &mut text {
+                        if let Err(err) =
+                            text_writer.write_item(item, plan.target_options.as_ref(), &plan.provider_inputs)
+                        {
+                            return (false, Err(err));
+                        }
+                    }
+                    if let Err(err) = writer.push(item.virtual_id.get(), item) {
+                        return (false, Err(cant_write_result!(RepositoryM3u, "m3u", &database, err)));
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(StreamAborted) => {
+                return (
+                    false,
+                    Err(TuliproxError::RepositoryM3u(format!(
+                        "failed to write m3u playlist: {} - stream closed before completion",
+                        database.display()
+                    ))),
+                );
+            }
+        }
+    }
+    if plan.warn_signed_skip && skipped > 0 && text.is_some() {
+        warn!("Signed redirect input(s): {skipped} item(s) left out of the static M3U file");
+    }
+    let M3uTextPlan { mode, .. } = plan;
+    match mode {
+        M3uTextMode::None => {}
+        M3uTextMode::Atomic { .. } => {
+            if let Some(text_writer) = text.take() {
+                if let Err(err) = text_writer.finish(None) {
+                    return (false, Err(err));
+                }
+            }
+        }
+        M3uTextMode::Staged { provider, mut files, filename, .. } => {
+            if let Some(text_writer) = text.take() {
+                if let Err(err) = text_writer.finish(provider.as_ref()) {
+                    return (false, Err(err));
+                }
+            }
+            if let Err(err) = publish_ordinary_m3u_exports(&mut files) {
+                return (false, Err(cant_write_result!(RepositoryM3u, "text export", &filename, err)));
+            }
+        }
+    }
+    let (committed, result) = writer.finish_with_index(BPlusTreeMetadata::Empty, |item| item.source_ordinal);
+    (committed, result.map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &database, err)).map(|_| ()))
+}
+
+enum M3uDbSink {
+    Bulk(BPlusTreeBulkWriter<u32, M3uPlaylistItem>),
+    Tree(BPlusTree<u32, M3uPlaylistItem>),
+}
+
+/// Runs the staged M3U write: stream items into the staged text exports
+/// and either the staged database spool or the memory-cache tree.
+fn run_m3u_stage_consumer(
+    plan: M3uTextPlan,
+    staging: &Path,
+    use_memory_cache: bool,
+    mut rx: ItemStreamReceiver<M3uPlaylistItem>,
+) -> Result<Option<BPlusTree<u32, M3uPlaylistItem>>, TuliproxError> {
+    let mut text = plan.text_writer()?;
+    let mut sink = if use_memory_cache {
+        M3uDbSink::Tree(BPlusTree::new())
+    } else {
+        M3uDbSink::Bulk(
+            BPlusTreeBulkWriter::try_new(staging)
+                .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?,
+        )
+    };
+    loop {
+        match rx.next_batch() {
+            Ok(Some(batch)) => {
+                for item in batch {
+                    if !plan.signed_inputs.contains(&item.input_name) {
+                        if let Some(text_writer) = &mut text {
+                            text_writer.write_item(&item, plan.target_options.as_ref(), &plan.provider_inputs)?;
+                        }
+                    }
+                    match &mut sink {
+                        M3uDbSink::Bulk(writer) => writer
+                            .push(item.virtual_id.get(), &item)
+                            .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?,
+                        M3uDbSink::Tree(tree) => {
+                            tree.insert(item.virtual_id.get(), item);
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(StreamAborted) => {
+                return Err(TuliproxError::RepositoryM3u("M3U staging stream closed before completion".to_string()));
+            }
+        }
+    }
+    let M3uTextPlan { mode, .. } = plan;
+    if let Some(text_writer) = text.take() {
+        let provider = match &mode {
+            M3uTextMode::Staged { provider, .. } => provider.as_ref(),
+            _ => None,
+        };
+        text_writer.finish(provider)?;
+    }
+    match sink {
+        M3uDbSink::Tree(mut tree) => {
+            tree.store_with_index(staging, |item| item.source_ordinal)
+                .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?;
+            Ok(Some(tree))
+        }
+        M3uDbSink::Bulk(writer) => {
+            writer
+                .finish_with_index(BPlusTreeMetadata::Empty, |item| item.source_ordinal)
+                .1
+                .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?;
+            Ok(None)
+        }
+    }
 }
 
 pub async fn m3u_write_playlist(
@@ -551,37 +873,25 @@ pub(crate) async fn m3u_write_playlist_tracked(
     }
 
     let m3u_path = m3u_get_file_path_for_db(target_path);
-    let m3u_playlist = m3u_items(new_playlist);
 
     let ownership = if target_output.filename.is_some() { Some(lock_regular_target_exports(cfg).await) } else { None };
     let file_lock = cfg.file_locks.write_lock(&m3u_path).await;
     if let Err(err) = crate::playlist_repository::OrdinaryPublication::begin(publication) {
         return (false, Err(err));
     }
-    let (cfg, target, target_output) = (cfg.clone(), target.clone(), target_output.clone());
+    let plan = match plan_m3u_text_ordinary(cfg, target, target_output, &m3u_path).await {
+        Ok(plan) => plan,
+        Err(err) => return (false, Err(err)),
+    };
+    let (tx, rx) = item_stream_channel();
     let m3u_path_clone = m3u_path.clone();
 
     // Keep both locks with the writer across text export and database publication.
-    let outcome = tokio::spawn(async move {
-        let guards = (ownership, file_lock);
-        if let Err(err) =
-            persist_m3u_playlist_as_text(&cfg, &target, &target_output, &m3u_path_clone, &m3u_playlist).await
-        {
-            return (false, Err(err));
-        }
-        match task::spawn_blocking(move || {
-            let _guards = guards;
-            store_m3u_tree(&m3u_path_clone, m3u_playlist)
-        })
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                (false, Err(TuliproxError::RepositoryM3u(format!("Failed to join M3U database writer: {err}"))))
-            }
-        }
-    })
-    .await;
+    let consumer = task::spawn_blocking(move || {
+        let _guards = (ownership, file_lock);
+        run_m3u_ordinary_consumer(plan, &m3u_path_clone, rx)
+    });
+    let outcome = run_item_stream(tx, item_batches(m3u_converted_items(new_playlist)), Box::pin(consumer)).await;
     match outcome {
         Ok(outcome) => outcome,
         Err(err) => (
@@ -589,85 +899,6 @@ pub(crate) async fn m3u_write_playlist_tracked(
             Err(TuliproxError::RepositoryM3u(format!("failed to write m3u playlist: {} - {err}", m3u_path.display()))),
         ),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stage_m3u_text_exports(
-    (text, provider_filename): (TargetFileReplacement, Option<PathBuf>),
-    database: &Path,
-    items: &[M3uPlaylistItem],
-    target_options: Option<&ConfigTargetOptions>,
-    provider_inputs: &HashMap<Arc<str>, Arc<ConfigInput>>,
-    signed_inputs: &HashSet<Arc<str>>,
-    ownership: ProviderExportOwnership,
-    token: uuid::fmt::Simple,
-) -> Result<Vec<TargetFileReplacement>, TuliproxError> {
-    // Signed items stay out of the static exports, as in `persist_m3u_playlist_as_text`.
-    let text_items_owned: Vec<M3uPlaylistItem>;
-    let items: &[M3uPlaylistItem] = if signed_inputs.is_empty() {
-        items
-    } else {
-        text_items_owned = items.iter().filter(|item| !signed_inputs.contains(&item.input_name)).cloned().collect();
-        &text_items_owned
-    };
-    let mut files = Vec::new();
-    if let Some(path) = provider_filename {
-        let previous = {
-            let (path, database, options) = (path.clone(), database.to_path_buf(), target_options.cloned());
-            task::spawn_blocking(move || provider_export_state(&path, &database, options.as_ref(), ownership)).await
-        }
-        .map_err(|err| cant_read_result!(RepositoryM3u, "provider export", &path, err))?
-        .map_err(|err| cant_read_result!(RepositoryM3u, "provider export", &path, err))?;
-        let owner_path = provider_export_owner_path(database);
-        if provider_inputs.is_empty() {
-            if let ProviderExportState::Owned(digest) = previous {
-                let mut removal = TargetFileReplacement::new(&path, None, token);
-                removal.expect_previous_file(Some(digest));
-                files.push(removal);
-                files.push(TargetFileReplacement::new(&owner_path, None, token));
-            }
-        } else {
-            let digest = match previous {
-                ProviderExportState::Missing => None,
-                ProviderExportState::Owned(digest) => Some(digest),
-                ProviderExportState::Unverified => {
-                    return Err(TuliproxError::RepositoryM3u(format!(
-                        "Cannot verify ownership of provider M3U: {}",
-                        path.display()
-                    )));
-                }
-            };
-            let mut provider = TargetFileReplacement::staged_file(&path, token);
-            provider.expect_previous_file(digest);
-            let private = ownership == ProviderExportOwnership::Verify && provider.expects_existing_file();
-            write_m3u_text_file(provider.staging_path(), items, private, |item| Ok(item.to_m3u(target_options, false)))
-                .await?;
-            let staged_path = provider.staging_path().to_path_buf();
-            let digest = task::spawn_blocking(move || file_digest(&staged_path))
-                .await
-                .map_err(|err| cant_read_result!(RepositoryM3u, "staged provider export", &path, err))?
-                .map_err(|err| cant_read_result!(RepositoryM3u, "staged provider export", &path, err))?;
-            let owner = TargetFileReplacement::staged_file(&owner_path, token);
-            let bytes = serde_json::to_vec(&ProviderExportOwner { path, digest: digest.to_hex().to_string() })
-                .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", &owner_path, err))?;
-            fs::write(owner.staging_path(), bytes)
-                .await
-                .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", &owner_path, err))?;
-            files.extend([provider, owner]);
-        }
-    }
-
-    let private = ownership == ProviderExportOwnership::Verify && text.expects_existing_file();
-    write_m3u_text_file(text.staging_path(), items, private, |item| {
-        if provider_inputs.is_empty() {
-            Ok(item.to_m3u(target_options, false))
-        } else {
-            resolved_m3u_line(item, target_options, provider_inputs)
-        }
-    })
-    .await?;
-    files.push(text);
-    Ok(files)
 }
 
 pub(crate) async fn stage_m3u_playlist(
@@ -692,51 +923,56 @@ pub(crate) async fn stage_m3u_playlist(
         ),
     ];
     let provider_inputs = m3u_provider_inputs(app, target);
-    let text_paths = if let Some(filename) = m3u_text_filename(&config, output) {
-        Some(checked_m3u_text_paths(app, config, target, filename, !provider_inputs.is_empty(), true, token).await?)
-    } else {
-        None
-    };
-    let target_options = target.options.clone();
-    let use_memory_cache = target.use_memory_cache;
     let signed_inputs = app.signed_input_names();
-    let items = m3u_items(playlist);
-    // Let an in-flight text or database write finish before its file owners can drop.
-    tokio::spawn(async move {
-        if let Some(paths) = text_paths {
-            files.extend(
-                stage_m3u_text_exports(
-                    paths,
+    let use_memory_cache = target.use_memory_cache;
+    let mut plan = M3uTextPlan {
+        mode: M3uTextMode::None,
+        provider_inputs,
+        signed_inputs,
+        target_options: target.options.clone(),
+        warn_signed_skip: false,
+    };
+    if let Some(filename) = m3u_text_filename(&config, output) {
+        let (text_replacement, provider_filename) = checked_m3u_text_paths(
+            app,
+            config,
+            target,
+            filename.clone(),
+            !plan.provider_inputs.is_empty(),
+            true,
+            token,
+        )
+        .await?;
+        let main_private = text_replacement.expects_existing_file();
+        let main_staging = text_replacement.staging_path().to_path_buf();
+        let provider = match &provider_filename {
+            Some(path) => {
+                plan_provider_export_staging(
+                    path,
                     &database,
-                    &items,
-                    target_options.as_ref(),
-                    &provider_inputs,
-                    &signed_inputs,
+                    plan.target_options.as_ref(),
                     ProviderExportOwnership::Verify,
+                    plan.provider_inputs.is_empty(),
+                    true,
                     token,
+                    &mut files,
                 )
-                .await?,
-            );
-        }
-        crate::xtream_repository::target_publish::write_target_staging(files, move || {
-            if use_memory_cache {
-                // The memory cache keeps the tree anyway, so build it once and store it.
-                let mut tree = BPlusTree::new();
-                for item in items {
-                    tree.insert(item.virtual_id.get(), item);
-                }
-                tree.store_with_index(&staging, |item| item.source_ordinal)
-                    .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?;
-                Ok(Some(tree))
-            } else {
-                store_m3u_tree(&staging, items).1.map(|()| None)
+                .await?
             }
-        })
-        .await
-        .map(|(files, tree)| (tree, files))
-    })
-    .await
-    .map_err(|error| TuliproxError::RepositoryM3u(format!("Failed to join M3U staging: {error}")))?
+            None => None,
+        };
+        plan.mode = M3uTextMode::Staged { main_staging, main_private, provider, files: Vec::new(), filename };
+        files.push(text_replacement);
+    }
+    let (tx, rx) = item_stream_channel();
+    let staging_clone = staging.clone();
+    // Let an in-flight text or database write finish before its file owners can drop.
+    // The memory cache keeps the tree anyway, so that path builds it once and stores it.
+    let consumer = crate::xtream_repository::target_publish::write_target_staging(files, move || {
+        run_m3u_stage_consumer(plan, &staging_clone, use_memory_cache, rx)
+    });
+    let (files, tree) = run_item_stream(tx, item_batches(m3u_converted_items(playlist)), Box::pin(consumer)).await?;
+    Ok((tree, files))
 }
 
 pub async fn m3u_load_rewrite_playlist(
@@ -866,63 +1102,96 @@ pub async fn persist_input_m3u_playlist(
     let m3u_path_clone = m3u_path.to_path_buf();
     let stream_url_index_path = get_m3u_stream_url_index_file_path(m3u_path);
 
-    let mut playlist_items: Vec<M3uPlaylistItem> =
-        playlist.iter().flat_map(|pg| &pg.channels).map(M3uPlaylistItem::from).collect();
-
-    task::spawn_blocking(move || -> Result<(), TuliproxError> {
+    let (tx, rx) = item_stream_channel();
+    let consumer = task::spawn_blocking(move || -> Result<(), TuliproxError> {
         let _guard = file_lock;
-        if let Err(err) = merge_preserved_m3u_live_metadata(&m3u_path_clone, &mut playlist_items) {
-            warn!(
-                "Failed to preserve learned Live metadata during M3U playlist rewrite for {}: {err}",
-                m3u_path_clone.display()
-            );
+        run_input_m3u_consumer(&m3u_path_clone, &stream_url_index_path, rx)
+    });
+    let items = playlist.iter().flat_map(|pg| &pg.channels).map(M3uPlaylistItem::from);
+    match run_item_stream(tx, item_batches(items), Box::pin(consumer)).await {
+        Ok(result) => result,
+        Err(err) => {
+            Err(TuliproxError::RepositoryM3u(format!("failed to write m3u playlist: {} - {err}", m3u_path.display())))
         }
-        let mut tree = BPlusTree::new();
-        for m3u in &playlist_items {
-            tree.insert(m3u.provider_id.clone(), m3u.clone());
-        }
-        tree.store(&m3u_path_clone).map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path_clone, err))?;
+    }
+}
 
-        let mut indexed_urls: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::new();
-        let mut index_url = |url: &Arc<str>| {
-            for key in [m3u_stream_url_identity(url), m3u_flussonic_live_file_index_key(url)].into_iter().flatten() {
-                if let Some(indexed_url) = indexed_urls.get_mut(key.as_str()) {
-                    if indexed_url.as_ref().is_some_and(|indexed| indexed.as_ref() != url.as_ref()) {
-                        *indexed_url = None;
+fn run_input_m3u_consumer(
+    m3u_path: &Path,
+    stream_url_index_path: &Path,
+    mut rx: ItemStreamReceiver<M3uPlaylistItem>,
+) -> Result<(), TuliproxError> {
+    let mut stored = open_preserved_m3u_query(m3u_path);
+    let mut writer = BPlusTreeBulkWriter::<Arc<str>, M3uPlaylistItem>::try_new(m3u_path)
+        .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path, err))?;
+    let mut indexed_urls: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::new();
+    let mut merge_failed = false;
+    loop {
+        match rx.next_batch() {
+            Ok(Some(batch)) => {
+                for mut item in batch {
+                    if !merge_failed {
+                        merge_failed = !merge_preserved_m3u_item(stored.as_mut(), &mut item, m3u_path);
                     }
-                } else {
-                    indexed_urls.insert(key.into(), Some(Arc::clone(url)));
+                    writer
+                        .push(Arc::clone(&item.provider_id), &item)
+                        .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path, err))?;
+                    index_m3u_url(&mut indexed_urls, &item.url);
+                    if let Some(StreamProperties::Series(series)) = &item.additional_properties {
+                        if let Some(episodes) = series.details.as_ref().and_then(|details| details.episodes.as_ref()) {
+                            for episode in episodes {
+                                index_m3u_url(&mut indexed_urls, &episode.direct_source);
+                            }
+                        }
+                    }
                 }
             }
-        };
-        for item in &playlist_items {
-            index_url(&item.url);
-            if let Some(StreamProperties::Series(series)) = &item.additional_properties {
-                if let Some(episodes) = series.details.as_ref().and_then(|details| details.episodes.as_ref()) {
-                    for episode in episodes {
-                        index_url(&episode.direct_source);
-                    }
-                }
+            Ok(None) => break,
+            Err(StreamAborted) => {
+                return Err(TuliproxError::RepositoryM3u(format!(
+                    "failed to write m3u playlist: {} - stream closed before completion",
+                    m3u_path.display()
+                )));
             }
         }
-
-        let mut stream_url_index = BPlusTree::new();
-        for (identity, url) in indexed_urls {
-            if let Some(url) = url {
-                stream_url_index.insert(identity, url);
-            }
-        }
-        stream_url_index
-            .store(&stream_url_index_path)
-            .map_err(|err| cant_write_result!(RepositoryM3u, "m3u stream URL index", &stream_url_index_path, err))?;
-        Ok(())
-    })
-    .await
-    .map_err(|err| {
-        TuliproxError::RepositoryM3u(format!("failed to write m3u playlist: {} - {err}", m3u_path.display()))
-    })??;
-
+    }
+    // The open query holds a shared lock on the database the finish republishes.
+    drop(stored);
+    writer.finish(BPlusTreeMetadata::Empty).map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path, err))?;
+    let mut stream_urls: Vec<(Arc<str>, Arc<str>)> =
+        indexed_urls.into_iter().filter_map(|(identity, url)| url.map(|url| (identity, url))).collect();
+    stream_urls.sort_unstable();
+    BPlusTree::store_sorted(stream_url_index_path, BPlusTreeMetadata::Empty, stream_urls)
+        .map_err(|err| cant_write_result!(RepositoryM3u, "m3u stream URL index", &stream_url_index_path, err))?;
     Ok(())
+}
+
+fn index_m3u_url(indexed_urls: &mut HashMap<Arc<str>, Option<Arc<str>>>, url: &Arc<str>) {
+    for key in [m3u_stream_url_identity(url), m3u_flussonic_live_file_index_key(url)].into_iter().flatten() {
+        if let Some(indexed_url) = indexed_urls.get_mut(key.as_str()) {
+            if indexed_url.as_ref().is_some_and(|indexed| indexed.as_ref() != url.as_ref()) {
+                *indexed_url = None;
+            }
+        } else {
+            indexed_urls.insert(key.into(), Some(Arc::clone(url)));
+        }
+    }
+}
+
+fn open_preserved_m3u_query(m3u_path: &Path) -> Option<BPlusTreeQuery<Arc<str>, M3uPlaylistItem>> {
+    if !m3u_path.exists() {
+        return None;
+    }
+    match BPlusTreeQuery::<Arc<str>, M3uPlaylistItem>::try_new(m3u_path) {
+        Ok(stored) => Some(stored),
+        Err(err) => {
+            warn!(
+                "Failed to preserve learned Live metadata during M3U playlist rewrite for {}: failed to open existing input playlist: {err}",
+                m3u_path.display()
+            );
+            None
+        }
+    }
 }
 
 pub fn get_m3u_stream_url_index_file_path(m3u_path: &Path) -> PathBuf {
@@ -986,40 +1255,45 @@ pub async fn load_first_input_m3u_stream_url_by_keys(
     .map_err(|err| TuliproxError::RepositoryM3u(format!("failed to join M3U stream URL lookup task: {err}")))?
 }
 
-fn merge_preserved_m3u_live_metadata(m3u_path: &Path, playlist_items: &mut [M3uPlaylistItem]) -> Result<(), String> {
-    if !m3u_path.exists() {
-        return Ok(());
+/// Merges preserved live metadata into one item. Returns false after
+/// a read failure (already warned); later items stay unmerged.
+fn merge_preserved_m3u_item(
+    stored: Option<&mut BPlusTreeQuery<Arc<str>, M3uPlaylistItem>>,
+    item: &mut M3uPlaylistItem,
+    m3u_path: &Path,
+) -> bool {
+    let Some(stored) = stored else {
+        return true;
+    };
+    if item.provider_id.is_empty() {
+        return true;
     }
-
-    let mut stored = BPlusTreeQuery::<Arc<str>, M3uPlaylistItem>::try_new(m3u_path)
-        .map_err(|err| format!("failed to open existing input playlist: {err}"))?;
-
-    for item in playlist_items {
-        if item.provider_id.is_empty() {
-            continue;
+    let previous = match stored.query(&item.provider_id) {
+        Ok(previous) => previous,
+        Err(err) => {
+            warn!(
+                "Failed to preserve learned Live metadata during M3U playlist rewrite for {}: failed to read existing input playlist item: {err}",
+                m3u_path.display()
+            );
+            return false;
         }
-        let previous = stored
-            .query(&item.provider_id)
-            .map_err(|err| format!("failed to read existing input playlist item: {err}"))?;
-        let Some(StreamProperties::Live(previous)) = previous.and_then(|item| item.additional_properties) else {
-            continue;
-        };
-
-        match item.additional_properties.as_mut() {
-            Some(StreamProperties::Live(current)) => {
-                current.merge_learned_metadata_from(&previous);
-            }
-            None if item.item_type.is_live() => {
-                let mut current = LiveStreamProperties::default();
-                if current.merge_learned_metadata_from(&previous) {
-                    item.additional_properties = Some(StreamProperties::Live(Box::new(current)));
-                }
-            }
-            Some(StreamProperties::Video(_) | StreamProperties::Series(_) | StreamProperties::Episode(_)) | None => {}
+    };
+    let Some(StreamProperties::Live(previous)) = previous.and_then(|item| item.additional_properties) else {
+        return true;
+    };
+    match item.additional_properties.as_mut() {
+        Some(StreamProperties::Live(current)) => {
+            current.merge_learned_metadata_from(&previous);
         }
+        None if item.item_type.is_live() => {
+            let mut current = LiveStreamProperties::default();
+            if current.merge_learned_metadata_from(&previous) {
+                item.additional_properties = Some(StreamProperties::Live(Box::new(current)));
+            }
+        }
+        Some(StreamProperties::Video(_) | StreamProperties::Series(_) | StreamProperties::Episode(_)) | None => {}
     }
-
-    Ok(())
+    true
 }
 
 pub async fn load_input_m3u_playlist(
@@ -1070,19 +1344,44 @@ pub async fn load_input_m3u_playlist(
 mod tests {
     use super::{load_input_m3u_stream_url, persist_input_m3u_playlist, replace_m3u_url_line};
     use crate::{
+        bplustree::{BPlusTree, BPlusTreeMetadata},
+        error_macros::cant_write_result,
         get_input_m3u_playlist_file_path, get_input_storage_path,
         test_config::{app_config, app_config_in},
         BPlusTreeQuery,
     };
     use shared::{
+        error::TuliproxError,
         model::{
-            LiveStreamProperties, PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType,
+            LiveStreamProperties, M3uPlaylistItem, PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType,
             SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties, SeriesStreamProperties,
             StreamProperties, XtreamCluster,
         },
         utils::Internable,
     };
-    use std::sync::Arc;
+    use std::{path::Path, sync::Arc};
+
+    /// Stores a converted item list in virtual-id order. Test reference
+    /// for the streaming writers; production writes stream through
+    /// `BPlusTreeBulkWriter` instead.
+    fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> (bool, Result<(), TuliproxError>) {
+        items.sort_by_key(|item| item.virtual_id.get());
+        items.dedup_by(|next, kept| {
+            if next.virtual_id.get() == kept.virtual_id.get() {
+                std::mem::swap(kept, next);
+                true
+            } else {
+                false
+            }
+        });
+        let (committed, result) = BPlusTree::store_sorted_with_index_published(
+            path,
+            BPlusTreeMetadata::Empty,
+            items.into_iter().map(|item| (item.virtual_id.get(), item)),
+            |item| item.source_ordinal,
+        );
+        (committed, result.map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err)).map(|_| ()))
+    }
 
     fn live_playlist(properties: Option<LiveStreamProperties>) -> Vec<PlaylistGroup> {
         vec![PlaylistGroup {
@@ -1275,7 +1574,7 @@ mod tests {
             item
         };
 
-        let (committed, stored) = super::store_m3u_tree(
+        let (committed, stored) = store_m3u_tree(
             &db_path,
             vec![
                 make_item(20, "first-20", 3),
@@ -1347,7 +1646,7 @@ mod tests {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).expect("storage dir should be created");
         }
-        let (committed, stored) = super::store_m3u_tree(&db_path, vec![item.clone()]);
+        let (committed, stored) = store_m3u_tree(&db_path, vec![item.clone()]);
         assert!(committed, "the tree rename landed");
         stored.expect("store should succeed");
 

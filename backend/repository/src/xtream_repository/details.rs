@@ -1,5 +1,5 @@
-use super::{xtream_get_file_path, BATCH_SIZE};
-use crate::bplustree::{ensure_distinct_sidecar_lock_domains, BPlusTreeError, BPlusTreeQuery, BPlusTreeUpdate};
+use super::xtream_get_file_path;
+use crate::bplustree::{ensure_distinct_sidecar_lock_domains, BPlusTreeQuery, BPlusTreeUpdate};
 use log::error;
 use shared::{
     error::TuliproxError,
@@ -20,34 +20,8 @@ pub(super) enum PreserveDetailsOutcome {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) enum DetailPreservationOperation {
     Query,
-    BatchWrite,
-    Commit,
-}
-
-fn write_preserved_detail_batch<F>(
-    staging_tree: &mut BPlusTreeUpdate<u32, XtreamPlaylistItem>,
-    staging_path: &Path,
-    updates: &mut Vec<(u32, XtreamPlaylistItem)>,
-    before_operation: &mut F,
-) -> Result<usize, TuliproxError>
-where
-    F: FnMut(DetailPreservationOperation) -> io::Result<()>,
-{
-    if updates.is_empty() {
-        return Ok(0);
-    }
-    let batch_len = updates.len();
-    let refs: Vec<(&u32, &XtreamPlaylistItem)> = updates.iter().map(|(id, item)| (id, item)).collect();
-    before_operation(DetailPreservationOperation::BatchWrite)
-        .and_then(|()| staging_tree.update_batch(&refs).map(|_| ()).map_err(BPlusTreeError::to_io))
-        .map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to update staging Xtream tree {} during detail preservation: {error}",
-                staging_path.display()
-            ))
-        })?;
-    updates.clear();
-    Ok(batch_len)
+    Update,
+    Rewrite,
 }
 
 pub(super) fn preserve_details_input_xtream_playlist_cluster_to_disk(
@@ -81,6 +55,12 @@ where
         }
     };
 
+    let staging_error = |error: io::Error| {
+        TuliproxError::RepositoryXtream(format!(
+            "Failed to preserve details in staging Xtream tree {}: {error}",
+            staging_path.display()
+        ))
+    };
     let mut staging_tree =
         BPlusTreeUpdate::<u32, XtreamPlaylistItem>::try_new_with_backoff(staging_path).map_err(|error| {
             TuliproxError::RepositoryXtream(format!(
@@ -88,73 +68,47 @@ where
                 staging_path.display()
             ))
         })?;
+    before_operation(DetailPreservationOperation::Rewrite).map_err(staging_error)?;
 
-    let mut pending_updates: Vec<(u32, XtreamPlaylistItem)> = Vec::with_capacity(BATCH_SIZE);
-    // Stays open between two batches, because opening the file for every item is slow.
-    let mut staging_reader: Option<BPlusTreeQuery<u32, XtreamPlaylistItem>> = None;
-    let mut scanned_count = 0usize;
-    let mut updated_count = 0usize;
-    for entry in published_tree.iter() {
-        let (_, old_item) = entry.map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to read published Xtream tree {} during detail preservation: {error}",
-                published_path.display()
-            ))
-        })?;
-        scanned_count = scanned_count.saturating_add(1);
-        if let Some(old_props) = old_item.additional_properties.as_ref() {
-            // The TMDB facts of a series are stored beside its details and are kept without them too.
-            if old_props.has_details() || matches!(old_props, StreamProperties::Series(_)) {
-                let staging_item = before_operation(DetailPreservationOperation::Query)
-                    .and_then(|()| {
-                        let reader = match &mut staging_reader {
-                            Some(reader) => reader,
-                            None => staging_reader.insert(BPlusTreeQuery::try_new(staging_path)?),
-                        };
-                        reader.query(&old_item.provider_id).map_err(BPlusTreeError::to_io)
-                    })
-                    .map_err(|error| {
-                        TuliproxError::RepositoryXtream(format!(
-                            "Failed to query staging Xtream tree {} for provider {}: {error}",
-                            staging_path.display(),
-                            old_item.provider_id
-                        ))
-                    })?;
-                if let Some(mut new_item) = staging_item {
-                    if let Some(new_props) = new_item.additional_properties.as_mut() {
-                        if merge_preserved_stream_properties(new_props, old_props) {
-                            pending_updates.push((new_item.provider_id, new_item));
-                            if pending_updates.len() >= BATCH_SIZE {
-                                staging_reader = None;
-                                updated_count = updated_count.saturating_add(write_preserved_detail_batch(
-                                    &mut staging_tree,
-                                    staging_path,
-                                    &mut pending_updates,
-                                    &mut before_operation,
-                                )?);
-                            }
-                        }
-                    }
-                }
+    // Both trees are sorted by provider id, so one pass over each finds every pair.
+    let mut published = published_tree.iter().peekable();
+    let mut scanned = 0usize;
+    let mut updated = 0usize;
+    staging_tree
+        .rewrite(|provider_id, new_item| {
+            while published.next_if(|entry| entry.as_ref().is_ok_and(|(old_id, _)| old_id < provider_id)).is_some() {
+                scanned = scanned.saturating_add(1);
             }
-        }
-    }
+            let Some(entry) =
+                published.next_if(|entry| entry.as_ref().map_or(true, |(old_id, _)| old_id == provider_id))
+            else {
+                return Ok(());
+            };
+            before_operation(DetailPreservationOperation::Query)?;
+            let (_, old_item) = entry.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot read published Xtream tree {}: {error}", published_path.display()),
+                )
+            })?;
+            scanned = scanned.saturating_add(1);
+            let (Some(old_props), Some(new_props)) =
+                (old_item.additional_properties.as_ref(), new_item.additional_properties.as_mut())
+            else {
+                return Ok(());
+            };
+            // The TMDB facts of a series are stored beside its details and are kept without them too.
+            if (old_props.has_details() || matches!(old_props, StreamProperties::Series(_)))
+                && merge_preserved_stream_properties(new_props, old_props)
+            {
+                before_operation(DetailPreservationOperation::Update)?;
+                updated = updated.saturating_add(1);
+            }
+            Ok(())
+        })
+        .map_err(staging_error)?;
 
-    drop(staging_reader);
-    updated_count = updated_count.saturating_add(write_preserved_detail_batch(
-        &mut staging_tree,
-        staging_path,
-        &mut pending_updates,
-        &mut before_operation,
-    )?);
-    before_operation(DetailPreservationOperation::Commit).and_then(|()| staging_tree.commit()).map_err(|error| {
-        TuliproxError::RepositoryXtream(format!(
-            "Failed to commit staging Xtream tree {} after detail preservation: {error}",
-            staging_path.display()
-        ))
-    })?;
-
-    Ok(PreserveDetailsOutcome::Merged { scanned: scanned_count, updated: updated_count })
+    Ok(PreserveDetailsOutcome::Merged { scanned, updated })
 }
 
 #[cfg(test)]

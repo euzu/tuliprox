@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tuliprox_core::utils::KeyedLocks;
 use tuliprox_library::library::music_index::{
     view_album_search_texts, view_track_search_texts, AlbumListQuery, FolderLetterGroup, FolderTopLevel, LetterGroup,
     MusicAlbum, MusicArtist, MusicDir, MusicFolder, MusicGenre, MusicIndex, MusicTrack, PositionSet, SearchQuery,
@@ -917,7 +918,7 @@ impl CachedView {
 #[derive(Default)]
 pub struct MusicViewCache {
     entries: Mutex<HashMap<String, CachedView>>,
-    build_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    build_locks: KeyedLocks<String>,
     empty_set: Arc<TargetMusicSet>,
     last_revision: std::sync::atomic::AtomicI64,
 }
@@ -951,28 +952,12 @@ impl MusicViewCache {
         drop(idle);
     }
 
-    /// Drops one target's cached view and its build-lock entry.
-    /// Unknown targets are ignored. A build lock a running builder
-    /// still holds stays registered: dropping it would let a later
-    /// builder for the same target run on a second lock beside the
-    /// holder; the holder prunes it when its build ends.
+    /// Drops one target's cached view. Unknown targets are
+    /// ignored. A running builder keeps its build lock through its
+    /// own `Arc`, so removal cannot put a later builder on a second
+    /// lock beside the holder.
     pub fn remove(&self, target: &str) {
         self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(target);
-        let mut locks = self.build_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if locks.get(target).is_some_and(|lock| Arc::strong_count(lock) == 1) {
-            locks.remove(target);
-        }
-    }
-
-    /// Prunes one build-lock entry a finished build no longer
-    /// needs. The entry goes only while this build is its sole
-    /// remaining holder besides the map and no later build has
-    /// registered a different lock for the target.
-    fn prune_build_lock(&self, target: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
-        let mut locks = self.build_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if locks.get(target).is_some_and(|registered| Arc::ptr_eq(registered, lock)) && Arc::strong_count(lock) == 2 {
-            locks.remove(target);
-        }
     }
 
     fn cached(&self, target: &str, index: &Arc<MusicIndex>, set: &Arc<TargetMusicSet>) -> Option<Arc<MusicView>> {
@@ -1078,10 +1063,7 @@ impl MusicViewCache {
         if let Some(view) = self.cached(target, &index, &set) {
             return view;
         }
-        let build_lock = {
-            let mut locks = self.build_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(locks.entry(target.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
-        };
+        let build_lock = self.build_locks.lock_for(target);
         let view = {
             let _guard = build_lock.lock().await;
             if let Some(view) = self.cached(target, &index, &set) {
@@ -1106,10 +1088,6 @@ impl MusicViewCache {
                 self.insert_view(target, built)
             }
         };
-        // The guard is released; prune the lock entry when no
-        // queued builder still shares it, so build locks do not
-        // accumulate one entry per target for the process lifetime.
-        self.prune_build_lock(target, &build_lock);
         view
     }
 
@@ -1570,22 +1548,28 @@ mod tests {
         let set_one = Arc::new(TargetMusicSet::new([track_id(&index, "One")]));
         let _view = cache.get_or_build_async("target1", Arc::clone(&index), Arc::clone(&set_one)).await;
         assert_eq!(cache.cached_views(), 1);
-        assert_eq!(cache.build_locks.lock().unwrap().len(), 0, "a finished build leaves no build lock entry");
 
-        // A builder holding the build lock keeps its entry: removing
-        // it would let a later builder for the same target run on a
-        // second lock beside the holder.
-        let held_lock = Arc::new(tokio::sync::Mutex::new(()));
-        cache.build_locks.lock().unwrap().insert("target1".to_string(), Arc::clone(&held_lock));
-        let held_guard = held_lock.lock().await;
+        // A finished build holds no build lock: the next caller gets
+        // a fresh lock that only it holds.
+        let held_lock = cache.build_locks.lock_for("target1");
+        assert_eq!(Arc::strong_count(&held_lock), 1, "a finished build leaves no build lock entry");
+
+        // A builder holding the build lock keeps it across removal:
+        // a later builder for the same target gets the same lock, so
+        // it cannot run on a second lock beside the holder.
+        let held_guard = held_lock.clone().lock_owned().await;
         cache.remove("target1");
         assert_eq!(cache.cached_views(), 0, "remove drops the cached view");
-        assert_eq!(cache.build_locks.lock().unwrap().len(), 1, "the build lock of a running builder survives removal");
+        assert!(
+            Arc::ptr_eq(&cache.build_locks.lock_for("target1"), &held_lock),
+            "the build lock of a running builder survives removal"
+        );
         drop(held_guard);
         drop(held_lock);
 
         cache.remove("target1");
-        assert_eq!(cache.build_locks.lock().unwrap().len(), 0, "remove prunes the idle build lock entry");
+        let replacement = cache.build_locks.lock_for("target1");
+        assert_eq!(Arc::strong_count(&replacement), 1, "an idle build lock entry is gone");
     }
 
     #[tokio::test]

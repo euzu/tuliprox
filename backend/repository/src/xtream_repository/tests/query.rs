@@ -140,7 +140,7 @@ fn preserve_details_propagates_staging_query_failure() {
     .expect_err("a staging query failure must fail the merge");
     let message = error.to_string();
 
-    assert!(message.contains("Failed to query staging Xtream tree"));
+    assert!(message.contains("Failed to preserve details in staging Xtream tree"));
     assert!(message.contains(&paths.staging_database.display().to_string()));
     assert!(message.contains("injected Query failure"));
 }

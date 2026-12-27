@@ -13,7 +13,7 @@ use crate::{
     api::{
         api_utils::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
-            failover_group::{fixed_member_index_for, record_member_failure},
+            failover_group::{fixed_member_index_for, record_member_failure, ResolvedGroupPlayback},
             get_hls_playback_ttl_secs, group_playback_settings, is_running_playback, record_connect_failed_attempt,
             resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt,
             GroupSelectionRequest,
@@ -21,7 +21,7 @@ use crate::{
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
     auth::Fingerprint,
-    model::{ConfigInput, ConfigTarget, InputSource, ProxyUserCredentials},
+    model::{ApiProxyServerInfo, ConfigInput, ConfigTarget, InputSource, ProxyUserCredentials},
     processing::parser::hls::{
         classify_hls_playlist, media_playlist_discontinuity_sequence, media_playlist_media_sequence,
         media_playlist_segment_count, rewrite_hls, HlsManifestSource, HlsMediaSequenceRebase, HlsPlaylistKind,
@@ -38,8 +38,8 @@ use log::{error, warn};
 use shared::{
     defaults::HLS_EXT,
     model::{
-        ConnectFailureReason, FailureStage, PlaylistItemType, StreamChannel, TargetType, UserConnectionPermission,
-        VirtualId, XtreamCluster,
+        ConnectFailureReason, FailureStage, PlaylistItemType, StalkerStreamKind, StreamChannel, TargetType,
+        UserConnectionPermission, VirtualId, XtreamCluster,
     },
     utils::sanitize_sensitive_info,
 };
@@ -47,18 +47,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tuliprox_core::model::PlaybackKind;
+use tuliprox_core::model::{PlaybackKind, PlaybackRequestId, ProviderBindingTag, ProviderConfig};
 use tuliprox_hls::api::{
     build_hls_origin_session_owner, build_proxy_session_id, extract_hls_provider_session_headers,
     HlsMemberUnhealthyReason, HlsOriginSource, HlsSessionKey,
 };
 use tuliprox_repository::{
     target_stream_item::{classify_virtual_id, ResolvedStreamTarget},
-    FailoverGroupRecord,
+    FailoverGroupRecord, GroupMember,
 };
 use tuliprox_session::{
     failover_group::{BudgetDecision, FailoverBudget, FailureClass, HalfOpenGuard, SelectionMode},
-    ConnectionManager, LegacyHlsRebase, ManagedProviderHandle, MemberBinding, ResolvedIdentity,
+    ConnectionManager, LegacyHlsRebase, ManagedProviderHandle, MemberBinding, ResolvedIdentity, SessionIdentity,
 };
 
 pub(in crate::api::endpoints::hls_api) struct HlsCacheManifestOrigin<'a> {
@@ -87,34 +87,2169 @@ pub(in crate::api) fn build_virtual_hls_entry_path(
     }
 }
 
+/// Borrowed arguments of one HLS stream request.
+pub(in crate::api) struct HlsStreamRequest<'a> {
+    pub(in crate::api) fingerprint: &'a Fingerprint,
+    pub(in crate::api) app_state: &'a Arc<AppState>,
+    pub(in crate::api) user: &'a ProxyUserCredentials,
+    pub(in crate::api) target: &'a ConfigTarget,
+    pub(in crate::api) user_session: Option<&'a UserSession>,
+    pub(in crate::api) session_token_hint: Option<&'a str>,
+    pub(in crate::api) hls_url: &'a str,
+    pub(in crate::api) archive_reference: Option<i64>,
+    pub(in crate::api) stream_context: HlsEntryStreamContext,
+    pub(in crate::api) input: &'a ConfigInput,
+    pub(in crate::api) req_headers: &'a HeaderMap,
+    pub(in crate::api) connection_permission: UserConnectionPermission,
+    pub(in crate::api) connection_kind: Option<crate::api::model::ConnectionKind>,
+    pub(in crate::api) original_hls_entry_path: &'a str,
+    pub(in crate::api) stage: HlsRequestStage<'a>,
+    pub(in crate::api) entry_identity: Option<&'a ResolvedIdentity>,
+    pub(in crate::api) is_head: bool,
+}
+
+/// Values derived once at the start of an HLS stream request.
+struct HlsEntryDerived<'a> {
+    url: String,
+    entry_url: String,
+    archive_reference: Option<i64>,
+    is_live_hls: bool,
+    playback_id: Option<&'a str>,
+    entry_group: Option<Arc<FailoverGroupRecord>>,
+    prefer_member: Option<usize>,
+    stream_ref: String,
+    fallback_connection_kind: crate::api::model::ConnectionKind,
+    hls_cache_origin: Option<HlsCacheOriginResolution>,
+    hls_origin_source: Option<HlsOriginSource>,
+}
+
+/// Member a legacy group session is bound to, with the half-open guard of its admission.
+struct BoundMemberInfo {
+    member_vid: u32,
+    input: Arc<ConfigInput>,
+    stream_ref: String,
+    half_open_guard: Option<HalfOpenGuard>,
+}
+
+/// Result of binding one HLS stream request to a provider account and session.
+struct HlsEntryBinding {
+    request_url: String,
+    session_token: Option<String>,
+    provider_handle: Option<ManagedProviderHandle>,
+    selected_provider_config: Option<Arc<ProviderConfig>>,
+    provider_binding_tag: Option<ProviderBindingTag>,
+    pinned_stalker_stream: Option<(u32, StalkerStreamKind)>,
+    probed_manifest: Option<super::group_start::ProbedManifest>,
+    precomputed_user_agent_stream_index: Option<u64>,
+    established_identity: Option<SessionIdentity>,
+    bound_member_info: Option<BoundMemberInfo>,
+    expected_binding: Option<MemberBinding>,
+    replaced_cookie: Option<axum::http::HeaderValue>,
+    cookie_replaced: bool,
+    session_cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
+    is_stale_child_legacy_group: bool,
+    sealed_entry_url: Option<String>,
+}
+
+/// Response of an HLS stream request helper that stops the request early.
+type HlsEarlyResponse<T> = Result<T, Box<axum::response::Response>>;
+
 /// Serves an HLS manifest request for the selected provider account; a Stalker manifest URL is accepted, resolved or
 /// rejected per [`stalker_manifest_url`].
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(in crate::api) async fn handle_hls_stream_request(
-    fingerprint: &Fingerprint,
-    app_state: &Arc<AppState>,
-    user: &ProxyUserCredentials,
-    target: &ConfigTarget,
-    user_session: Option<&UserSession>,
-    session_token_hint: Option<&str>,
-    hls_url: &str,
-    archive_reference: Option<i64>,
-    stream_context: HlsEntryStreamContext,
-    input: &ConfigInput,
-    req_headers: &HeaderMap,
-    connection_permission: UserConnectionPermission,
-    connection_kind: Option<crate::api::model::ConnectionKind>,
-    original_hls_entry_path: &str,
-    stage: HlsRequestStage<'_>,
-    entry_identity: Option<&ResolvedIdentity>,
-    is_head: bool,
-) -> impl IntoResponse + Send {
+pub(in crate::api) async fn handle_hls_stream_request(request: HlsStreamRequest<'_>) -> impl IntoResponse + Send {
+    if let Err(response) = check_hls_user_not_blocked(&request).await {
+        return *response;
+    }
+    let mut derived = derive_hls_entry_request(&request).await;
+    if let Err(response) = check_hls_maintenance_admission(&request, &derived).await {
+        return *response;
+    }
+    derived.hls_cache_origin = build_hls_origin_resolution(request.input, &derived.url);
+    derived.hls_origin_source = derived.hls_cache_origin.as_ref().map(|_| {
+        build_hls_origin_source_for_playback(
+            request.input,
+            derived.stream_ref.clone(),
+            derived.archive_reference,
+            Some(derived.url.as_str()),
+        )
+    });
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let input = request.input;
+    let req_headers = request.req_headers;
+    let stream_context = &request.stream_context;
+    let server_info = app_state.app_config.get_user_server_info(user);
+    let Some(server_info) = server_info else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+
+    let disabled_headers = app_state.get_disabled_headers();
+    let default_user_agent = app_state.app_config.config.load().default_user_agent.clone();
+    let mut headers = build_hls_manifest_request_headers(
+        &input.headers,
+        req_headers,
+        disabled_headers.as_ref(),
+        default_user_agent.as_deref(),
+        stream_context.identity().upstream_user_agent(),
+    );
+
+    let hls_cache_enabled = hls_cache_enabled_for_user(app_state, target, input, user);
+    if let Some(response) = hls_cache_entry_response(&request, &derived, &server_info, hls_cache_enabled).await {
+        return response;
+    }
+    let mut binding = match bind_hls_entry(&request, &derived, &server_info, &mut headers, hls_cache_enabled).await {
+        Ok(binding) => binding,
+        Err(response) => return *response,
+    };
+    if let Some(sealed_entry_url) = binding.sealed_entry_url.take() {
+        derived.entry_url = sealed_entry_url;
+    }
+    let prepared_binding = match prepare_hls_binding(&request, binding, &server_info).await {
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
+    };
+    let mut prepared = finish_hls_fetch_preparation(&request, &derived, headers, prepared_binding).await;
+    let fetch_result = match fetch_hls_manifest(&mut prepared.fetch).await {
+        Ok(result) => result,
+        Err(response) => return *response,
+    };
+    let legacy_group_session = prepared.fetch.bound_input.is_some();
+    let response_ctx = HlsManifestResponseContext {
+        request: &request,
+        entry_url: &derived.entry_url,
+        effective_virtual_id: prepared.fetch.effective_virtual_id,
+        bound_input: prepared.fetch.bound_input,
+        effective_stream_ref: prepared.fetch.effective_stream_ref,
+        session_token: prepared.fetch.session_token,
+        session_identity: prepared.fetch.session_identity,
+        expected_binding: prepared.expected_binding,
+        legacy_group_session,
+        is_live_hls: derived.is_live_hls,
+        fallback_connection_kind: derived.fallback_connection_kind,
+        selected_provider_name: prepared.selected_provider_name,
+        provider_binding_tag: prepared.provider_binding_tag,
+        provider_request_id: prepared.provider_request_id,
+        half_open_guard: prepared.half_open_guard,
+        base_url: prepared.fetch.base_url,
+    };
+    match fetch_result {
+        HlsManifestFetchResult::Downloaded(download) => hls_manifest_success_response(response_ctx, download).await,
+        HlsManifestFetchResult::Failed(err) => hls_manifest_failure_response(response_ctx, err).await,
+    }
+}
+
+struct HlsGroupCacheSelection {
+    member: GroupMember,
+    input: Arc<ConfigInput>,
+    probed: Option<super::group_start::ProbedManifest>,
+    allocated: Arc<str>,
+    existing_group_session: Option<(HlsOriginSource, String)>,
+    selected_matches_bound: bool,
+    plays_alone: bool,
+    half_open_guard: Option<HalfOpenGuard>,
+}
+
+async fn select_hls_group_cache_member(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    group: &Arc<FailoverGroupRecord>,
+) -> Result<HlsGroupCacheSelection, Box<axum::response::Response>> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let session_token_hint = request.session_token_hint;
+    let input = request.input;
+    let req_headers = request.req_headers;
+    let fingerprint = request.fingerprint;
+    let connection_kind = request.connection_kind;
+    let original_hls_entry_path = request.original_hls_entry_path;
+    let virtual_id = request.stream_context.virtual_id();
+    let archive_reference = derived.archive_reference;
+    let prefer_member = derived.prefer_member;
+    // The shared origin belongs to the selected member, so viewers of the same member share
+    // it. The cache path reserves its own provider account; the selection only picks.
+    let playback = group_playback_settings(app_state, target);
+    let kind = connection_kind.unwrap_or(crate::api::model::ConnectionKind::Normal);
+    let now_ts = chrono::Utc::now().timestamp();
+    let mode = archive_reference.map_or(SelectionMode::Live, |start_ts| SelectionMode::Archive { start_ts, now_ts });
+    let fixed_member = fixed_member_index_for(
+        app_state,
+        group,
+        Some(fingerprint),
+        session_token_hint.or_else(|| user_session.map(|session| session.token.as_str())),
+    );
+    let req = GroupSelectionRequest {
+        mode,
+        prefer: prefer_member,
+        only: fixed_member,
+        allow_provider_grace: playback.allow_provider_grace,
+        bypass_maintenance: user.is_recording_proxy_user(),
+        allow_preempt: false,
+        ..GroupSelectionRequest::new(
+            target.name.as_str(),
+            group,
+            playback.start,
+            &fingerprint.addr,
+            &user.username,
+            connection_priority_for_kind(user, kind),
+            kind,
+        )
+    };
+    let Ok((resolved, probed)) = super::group_start::resolve_checked_hls_group_entry(
+        app_state,
+        target,
+        Arc::clone(group),
+        req,
+        req_headers,
+        false,
+        None,
+        true,
+        fingerprint,
+    )
+    .await
+    else {
+        return Err(Box::new(
+            hls_panel_provisioning_or_status_response(
+                app_state,
+                user,
+                input,
+                virtual_id,
+                original_hls_entry_path,
+                server_info.path.as_deref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await,
+        ));
+    };
+    // In shared cache mode, the cache reserves its own provider account during stream startup.
+    // Accepted limitation: one extra manifest probe request per fresh entry, and a potential
+    // provider account change between probe and cache worker start.
+    let mut selection_handle = resolved.acquired.handle;
+    let allocated = selection_handle
+        .handle()
+        .and_then(|handle| handle.allocation.get_provider_name())
+        .unwrap_or_else(|| Arc::clone(&resolved.member.input_name));
+    app_state.connection_manager.release_provider_handle(selection_handle.take());
+
+    // A live group session is keyed by the logical group. Once it exists, every viewer joins
+    // it and reuses its bound member (`origin_source`), so `prefer` only affects the first
+    // creation. Archive group playback keeps the per-member key below.
+    let existing_group_session = if archive_reference.is_none() {
+        super::group_start::shared_cache_group_session_origin(app_state, target, group, group.group_vid.get()).await
+    } else {
+        None
+    };
+
+    let selected_matches_bound = existing_group_session.as_ref().is_some_and(|(bound_source, _)| {
+        bound_source.input_name.as_ref() == resolved.member.input_name.as_ref()
+            && bound_source.stream_ref.as_str() == resolved.member.input_stream_id.as_ref()
+    });
+
+    // A web player fixed to another member than the bound one gets a session of its own and leaves the
+    // one of the group alone.
+    let plays_alone = fixed_member.is_some() && existing_group_session.is_some() && !selected_matches_bound;
+
+    Ok(HlsGroupCacheSelection {
+        member: resolved.member,
+        input: resolved.input,
+        probed,
+        allocated,
+        existing_group_session,
+        selected_matches_bound,
+        plays_alone,
+        half_open_guard: resolved.acquired.half_open,
+    })
+}
+
+async fn resolve_hls_group_cache_member_source(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    group: &Arc<FailoverGroupRecord>,
+    selection: HlsGroupCacheSelection,
+) -> Result<(HlsOriginSource, String, Arc<ConfigInput>), Box<axum::response::Response>> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let input = request.input;
+    let original_hls_entry_path = request.original_hls_entry_path;
+    let virtual_id = request.stream_context.virtual_id();
+    let archive_reference = derived.archive_reference;
+    let HlsGroupCacheSelection {
+        member,
+        input: resolved_input,
+        probed,
+        allocated,
+        existing_group_session,
+        selected_matches_bound,
+        plays_alone,
+        half_open_guard: _,
+    } = selection;
+    let (member_source, member_url, member_input) = if let Some((bound_source, bound_url)) = existing_group_session {
+        if selected_matches_bound {
+            let Some(bound_input) = app_state.app_config.get_input_by_name(&bound_source.input_name) else {
+                return Err(hls_group_cache_panel_response(
+                    app_state,
+                    user,
+                    input,
+                    virtual_id,
+                    original_hls_entry_path,
+                    server_info,
+                )
+                .await);
+            };
+            (bound_source, bound_url, bound_input)
+        } else {
+            // R2: a fresh selection disagreed with the bound member of a non-reusable group
+            // session. Trigger the member handoff (single-flight, coalesced with R3 triggers)
+            // and serve the freshly selected member for this entry response.
+            if probed.is_some() && !plays_alone {
+                let session_key = HlsSessionKey::for_group(target.id, group.group_vid.get());
+                if let Some(group_session) = app_state.hls.proxy.sessions().get_by_key(&session_key).await {
+                    let runtime = group_session.read().await.origin_account_runtime.clone();
+                    if let Some(runtime) = runtime {
+                        runtime.notify_member_unhealthy(&group_session, HlsMemberUnhealthyReason::ManifestFailure);
+                    }
+                }
+            }
+            let Some(member_url) = group_member_request_url(
+                app_state,
+                target,
+                &resolved_input,
+                &member,
+                &allocated,
+                None,
+                probed.as_ref(),
+            )
+            .await
+            else {
+                return Err(hls_group_cache_panel_response(
+                    app_state,
+                    user,
+                    input,
+                    virtual_id,
+                    original_hls_entry_path,
+                    server_info,
+                )
+                .await);
+            };
+            let member_source = build_hls_origin_source_for_playback(
+                &resolved_input,
+                member.input_stream_id.to_string(),
+                archive_reference,
+                Some(member_url.as_str()),
+            );
+            (member_source, member_url, Arc::clone(&resolved_input))
+        }
+    } else {
+        let Some(member_url) =
+            group_member_request_url(app_state, target, &resolved_input, &member, &allocated, None, probed.as_ref())
+                .await
+        else {
+            return Err(hls_group_cache_panel_response(
+                app_state,
+                user,
+                input,
+                virtual_id,
+                original_hls_entry_path,
+                server_info,
+            )
+            .await);
+        };
+        let member_source = build_hls_origin_source_for_playback(
+            &resolved_input,
+            member.input_stream_id.to_string(),
+            archive_reference,
+            Some(member_url.as_str()),
+        );
+        (member_source, member_url, Arc::clone(&resolved_input))
+    };
+
+    Ok((member_source, member_url, member_input))
+}
+
+async fn hls_cache_single_entry_response(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    cache_identity: &ResolvedIdentity,
+) -> axum::response::Response {
+    let app_state = request.app_state;
+    let user = request.user;
+    let user_session = request.user_session;
+    let session_token_hint = request.session_token_hint;
+    let input = request.input;
+    let fingerprint = request.fingerprint;
+    let connection_permission = request.connection_permission;
+    let connection_kind = request.connection_kind;
+    let virtual_id = request.stream_context.virtual_id();
+    let stream_context = &request.stream_context;
+    let archive_reference = derived.archive_reference;
+    let playback_id = derived.playback_id;
+    let url = &derived.url;
+    let hls_cache_origin = &derived.hls_cache_origin;
+    let hls_origin_source = &derived.hls_origin_source;
+    let Some(origin_source) = hls_origin_source.clone() else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    create_hls_cache_entry_master_playlist_response_with_playback_id(
+        app_state,
+        fingerprint,
+        user,
+        cache_identity,
+        origin_source,
+        virtual_id,
+        user_session,
+        stream_context.known_bitrate_bps(),
+        session_token_hint,
+        if archive_reference.is_some() {
+            url.as_str()
+        } else {
+            hls_cache_origin.as_ref().map_or(url.as_str(), |origin| origin.session_entry_url.as_str())
+        },
+        input,
+        connection_permission,
+        connection_kind,
+        server_info.path.as_deref(),
+        playback_id,
+    )
+    .await
+}
+
+async fn hls_cache_entry_response(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    hls_cache_enabled: bool,
+) -> Option<axum::response::Response> {
+    if !hls_cache_enabled {
+        return None;
+    }
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let session_token_hint = request.session_token_hint;
+    let fingerprint = request.fingerprint;
+    let connection_permission = request.connection_permission;
+    let connection_kind = request.connection_kind;
+    let entry_identity = request.entry_identity;
+    let stream_context = &request.stream_context;
     let virtual_id = stream_context.virtual_id();
-    if app_state.active_users.is_user_blocked_for_stream(&user.username, VirtualId::new(virtual_id)).await {
-        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    let archive_reference = derived.archive_reference;
+    let playback_id = derived.playback_id;
+
+    // The cache entry session uses the identity resolved at route entry;
+    // only direct HLS routes without one resolve here, before any admission.
+    let cache_identity =
+        crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
+    if let Some(group) = &derived.entry_group {
+        let mut selection = match select_hls_group_cache_member(request, derived, server_info, group).await {
+            Ok(selection) => selection,
+            Err(response) => return Some(*response),
+        };
+        let plays_alone = selection.plays_alone;
+        // Keeps the trial of the member taken until the entry response is built.
+        let _half_open_guard = selection.half_open_guard.take();
+        let (member_source, member_url, member_input) =
+            match resolve_hls_group_cache_member_source(request, derived, server_info, group, selection).await {
+                Ok(source) => source,
+                Err(response) => return Some(*response),
+            };
+        if archive_reference.is_some() || plays_alone {
+            return Some(
+                create_hls_cache_entry_master_playlist_response_with_playback_id(
+                    app_state,
+                    fingerprint,
+                    user,
+                    &cache_identity,
+                    member_source,
+                    virtual_id,
+                    user_session,
+                    stream_context.known_bitrate_bps(),
+                    session_token_hint,
+                    member_url.as_str(),
+                    &member_input,
+                    connection_permission,
+                    connection_kind,
+                    server_info.path.as_deref(),
+                    playback_id,
+                )
+                .await,
+            );
+        }
+
+        let member_origin = build_hls_origin_resolution(&member_input, &member_url);
+        return Some(
+            create_hls_cache_entry_master_playlist_response_with_key_and_playback_id(
+                app_state,
+                fingerprint,
+                user,
+                &cache_identity,
+                member_source,
+                HlsSessionKey::for_group(target.id, group.group_vid.get()),
+                group.group_vid.get(),
+                user_session,
+                stream_context.known_bitrate_bps(),
+                session_token_hint,
+                member_origin.as_ref().map_or(member_url.as_str(), |origin| origin.session_entry_url.as_str()),
+                &member_input,
+                connection_permission,
+                connection_kind,
+                server_info.path.as_deref(),
+                playback_id,
+            )
+            .await,
+        );
+    }
+    Some(hls_cache_single_entry_response(request, derived, server_info, &cache_identity).await)
+}
+
+struct PinnedResolution<'a> {
+    session: &'a UserSession,
+    bound_member_info: Option<BoundMemberInfo>,
+    selected_provider_config: Arc<ProviderConfig>,
+    pinned_provider: Arc<str>,
+    pinned_kind: PlaybackKind,
+    stream_url: String,
+    pinned_stalker_stream: Option<(u32, StalkerStreamKind)>,
+    is_stale_child_legacy_group: bool,
+}
+
+struct PinnedProviderConfig<'a> {
+    session: &'a UserSession,
+    bound_member_info: Option<BoundMemberInfo>,
+    bound_input: Option<Arc<ConfigInput>>,
+    pinned_provider: Arc<str>,
+    pinned_kind: PlaybackKind,
+    selected_provider_config: Arc<ProviderConfig>,
+}
+
+async fn resolve_pinned_provider<'a>(
+    request: &HlsStreamRequest<'a>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+) -> HlsEarlyResponse<PinnedProviderConfig<'a>> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let input = request.input;
+    let fingerprint = request.fingerprint;
+    let original_hls_entry_path = request.original_hls_entry_path;
+    let virtual_id = request.stream_context.virtual_id();
+    let url = &derived.url;
+    let archive_reference = derived.archive_reference;
+    let mut bound_member_info: Option<BoundMemberInfo> = None;
+    let Some(session) = request.user_session else {
+        return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
+    };
+    let bound_inp_opt = session.member_binding.as_ref().and_then(|binding| {
+        app_state.app_config.get_input_by_name(&binding.input_name).map(|inp| (binding.member_vid, inp))
+    });
+    if let Some((member_vid, ref bound_inp)) = bound_inp_opt {
+        // The group entry's stream ref belongs to its representative channel; a bound member
+        // resolves its own portal stream and account on every Stalker refresh.
+        let member_stream_ref = if bound_inp.input_type.is_stalker() {
+            bound_member_portal_stream_id(app_state, target, member_vid)
+                .await
+                .map(|provider_id| provider_id.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        bound_member_info = Some(BoundMemberInfo {
+            member_vid,
+            input: Arc::clone(bound_inp),
+            stream_ref: member_stream_ref,
+            half_open_guard: None,
+        });
+    }
+    let effective_lookup_input = bound_inp_opt.as_ref().map_or(input, |(_, inp)| inp.as_ref());
+    let pinned_provider =
+        if session.provider.is_empty() { effective_lookup_input.name.clone() } else { Arc::clone(&session.provider) };
+    let pinned_kind = hls_playback_kind(archive_reference, url, Some(session.token.as_str()));
+    // A playlist is text, not media: a refresh of a running playback resolves its pinned account
+    // without allocating, waiting for or failing on provider capacity. Only segments hold slots.
+    let Some(selected_provider_config) = app_state.active_provider.find_provider_config(&pinned_provider) else {
+        debug_if_enabled!(
+            "HLS pinned provider {} is no longer configured for {}; aborting to prevent mid-session migration",
+            sanitize_sensitive_info(&pinned_provider),
+            sanitize_sensitive_info(&fingerprint.addr.to_string())
+        );
+        // An ended or rebound session must not trigger panel provisioning for the stale pinned account.
+        if app_state.active_users.session_identity(&user.username, &session.token).await != Some(session.identity()) {
+            return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
+        }
+        return Err(Box::new(
+            hls_panel_provisioning_or_status_response(
+                app_state,
+                user,
+                effective_lookup_input,
+                virtual_id,
+                original_hls_entry_path,
+                server_info.path.as_deref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await,
+        ));
+    };
+    if selected_provider_config.is_account_blocked() {
+        return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
+    }
+    Ok(PinnedProviderConfig {
+        session,
+        bound_member_info,
+        bound_input: bound_inp_opt.map(|(_, inp)| inp),
+        pinned_provider,
+        pinned_kind,
+        selected_provider_config,
+    })
+}
+
+async fn resolve_pinned_stream_url<'a>(
+    request: &HlsStreamRequest<'a>,
+    derived: &HlsEntryDerived<'_>,
+    provider: PinnedProviderConfig<'a>,
+) -> HlsEarlyResponse<PinnedResolution<'a>> {
+    let PinnedProviderConfig {
+        session,
+        bound_member_info,
+        bound_input,
+        pinned_provider,
+        pinned_kind,
+        selected_provider_config,
+    } = provider;
+    let effective_lookup_input = bound_input.as_deref().unwrap_or(request.input);
+    let (selected_stream, pinned_stalker_stream, is_stale_child_legacy_group) = select_pinned_stream_url(
+        request,
+        derived,
+        bound_member_info.as_ref(),
+        &selected_provider_config,
+        effective_lookup_input,
+    )
+    .await?;
+    let Some((_provider_name, stream_url)) = selected_stream else {
+        return Err(Box::new(axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()));
+    };
+    Ok(PinnedResolution {
+        session,
+        bound_member_info,
+        selected_provider_config,
+        pinned_provider,
+        pinned_kind,
+        stream_url,
+        pinned_stalker_stream,
+        is_stale_child_legacy_group,
+    })
+}
+
+async fn resolve_pinned_hls_session<'a>(
+    request: &HlsStreamRequest<'a>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+) -> HlsEarlyResponse<PinnedResolution<'a>> {
+    let provider = resolve_pinned_provider(request, derived, server_info).await?;
+    resolve_pinned_stream_url(request, derived, provider).await
+}
+
+async fn refresh_pinned_hls_session(
+    request: &HlsStreamRequest<'_>,
+    resolution: PinnedResolution<'_>,
+    headers: &mut HeaderMap,
+) -> HlsEarlyResponse<HlsEntryBinding> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let fingerprint = request.fingerprint;
+    let connection_permission = request.connection_permission;
+    let connection_kind = request.connection_kind;
+    let virtual_id = request.stream_context.virtual_id();
+    let PinnedResolution {
+        session,
+        bound_member_info,
+        selected_provider_config,
+        pinned_provider,
+        pinned_kind,
+        stream_url,
+        pinned_stalker_stream,
+        is_stale_child_legacy_group,
+    } = resolution;
+    // Set when the session cookie for the pinned URL's host replaced the request cookie; holds the prior value.
+    let mut replaced_cookie: Option<axum::http::HeaderValue> = None;
+    let mut cookie_replaced = false;
+    let mut session_cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>> = None;
+    // A session that ended or switched accounts meanwhile must not be rebound.
+    let (session_headers, pinned_session_cookies) = app_state
+        .active_users
+        .provider_headers_and_cookie_store_for_session_identity(
+            &user.username,
+            &session.token,
+            session.identity(),
+            &stream_url,
+        )
+        .await;
+    if session_headers == tuliprox_session::SessionProviderHeaders::NoSession {
+        debug_if_enabled!(
+            "HLS session {} changed while resolving pinned provider {}",
+            tuliprox_core::model::session_token_for_log(&session.token),
+            sanitize_sensitive_info(&pinned_provider)
+        );
+        return Err(Box::new(axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()));
+    }
+    if session.provider.as_ref() == selected_provider_config.name.as_ref() {
+        session_cookie_store = pinned_session_cookies;
+        if let tuliprox_session::SessionProviderHeaders::Headers(session_headers) = session_headers {
+            cookie_replaced = true;
+            replaced_cookie = headers.get(axum::http::header::COOKIE).cloned();
+            append_user_session_provider_headers(&mut *headers, &session_headers);
+        }
+    }
+    // The refresh may only land on the session this request resolved provider and URL for: a
+    // switch that published another provider or member while the request ran must not be
+    // overwritten by this request's older view. The fence is checked in the session write lock.
+    let session_refresh = app_state
+        .active_users
+        .create_user_session_checked(
+            crate::api::model::CreateUserSessionParams {
+                user,
+                session_token: &session.token,
+                virtual_id,
+                provider: &selected_provider_config.name,
+                stream_url: &stream_url,
+                addr: &fingerprint.addr,
+                client_ip: &fingerprint.client_ip,
+                connection_permission,
+                connection_kind: session.connection_kind.or(connection_kind),
+                socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
+            },
+            Some((session.identity(), session.member_binding.as_ref())),
+        )
+        .await;
+    let Some((session_token, post_refresh_identity)) = session_refresh else {
+        debug_if_enabled!(
+            "HLS session {} changed while resolving pinned provider {}; retrying",
+            tuliprox_core::model::session_token_for_log(&session.token),
+            sanitize_sensitive_info(&pinned_provider)
+        );
+        return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
+    };
+    let session_ttl_secs = get_hls_playback_ttl_secs(app_state, pinned_kind);
+    app_state.active_provider.refresh_adaptive_playback_lease(
+        &selected_provider_config.name,
+        &session_token,
+        pinned_kind,
+        session_ttl_secs,
+    );
+    let provider_binding_tag = app_state.active_provider.binding_tag_for_owner(&session_token);
+    Ok(HlsEntryBinding {
+        request_url: stream_url.clone(),
+        session_token: Some(session_token),
+        provider_handle: None,
+        selected_provider_config: Some(selected_provider_config),
+        provider_binding_tag,
+        pinned_stalker_stream,
+        probed_manifest: None,
+        precomputed_user_agent_stream_index: None,
+        established_identity: Some(post_refresh_identity),
+        bound_member_info,
+        expected_binding: session.member_binding.clone(),
+        replaced_cookie,
+        cookie_replaced,
+        session_cookie_store,
+        is_stale_child_legacy_group,
+        sealed_entry_url: None,
+    })
+}
+
+async fn bind_pinned_hls_session(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    headers: &mut HeaderMap,
+) -> HlsEarlyResponse<HlsEntryBinding> {
+    let resolution = resolve_pinned_hls_session(request, derived, server_info).await?;
+    refresh_pinned_hls_session(request, resolution, headers).await
+}
+
+struct HlsGroupEntrySelection {
+    resolved: ResolvedGroupPlayback,
+    probed_manifest: Option<super::group_start::ProbedManifest>,
+    precomputed_user_agent_stream_index: Option<u64>,
+    selected_provider_config: Option<Arc<ProviderConfig>>,
+    member_url: String,
+    user_session_token: String,
+    playback_kind: PlaybackKind,
+    hls_session_ttl_secs: u64,
+    group_vid: u32,
+}
+
+async fn group_member_request_url(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    input: &Arc<ConfigInput>,
+    member: &GroupMember,
+    allocated: &Arc<str>,
+    provider_config: Option<&Arc<ProviderConfig>>,
+    probed: Option<&super::group_start::ProbedManifest>,
+) -> Option<String> {
+    if let Some(probed) = probed {
+        return Some(probed.request_url.clone());
+    }
+    super::group_start::build_hls_group_member_origin_url(app_state, target, input, member, allocated, provider_config)
+        .await
+}
+
+struct HlsGroupResolvedEntry {
+    resolved: ResolvedGroupPlayback,
+    probed_manifest: Option<super::group_start::ProbedManifest>,
+    user_session_token: String,
+    playback_kind: PlaybackKind,
+    hls_session_ttl_secs: u64,
+}
+
+async fn resolve_hls_group_entry(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    group: &Arc<FailoverGroupRecord>,
+) -> HlsEarlyResponse<HlsGroupResolvedEntry> {
+    let group = Arc::clone(group);
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let input = request.input;
+    let fingerprint = request.fingerprint;
+    let req_headers = request.req_headers;
+    let session_token_hint = request.session_token_hint;
+    let entry_identity = request.entry_identity;
+    let original_hls_entry_path = request.original_hls_entry_path;
+    let virtual_id = request.stream_context.virtual_id();
+    let url = &derived.url;
+    let archive_reference = derived.archive_reference;
+    let prefer_member = derived.prefer_member;
+    let fallback_connection_kind = derived.fallback_connection_kind;
+    let identity =
+        crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
+    let user_session_token = hls_entry_user_session_token(
+        &identity,
+        fingerprint,
+        &user.username,
+        virtual_id,
+        session_token_hint,
+        archive_reference,
+    );
+    let playback_kind = hls_playback_kind(archive_reference, url, Some(user_session_token.as_str()));
+    let hls_session_ttl_secs = get_hls_playback_ttl_secs(app_state, playback_kind);
+
+    let playback = group_playback_settings(app_state, target);
+    let now_ts = chrono::Utc::now().timestamp();
+    let mode = archive_reference.map_or(SelectionMode::Live, |start_ts| SelectionMode::Archive { start_ts, now_ts });
+    let req = GroupSelectionRequest {
+        mode,
+        prefer: prefer_member,
+        only: fixed_member_index_for(app_state, &group, Some(fingerprint), Some(user_session_token.as_str())),
+        lease: Some(PlaybackLeaseRef::new(user_session_token.as_str(), playback_kind)),
+        allow_provider_grace: playback.allow_provider_grace,
+        bypass_maintenance: user.is_recording_proxy_user(),
+        ..GroupSelectionRequest::new(
+            target.name.as_str(),
+            &group,
+            playback.start,
+            &fingerprint.addr,
+            &user.username,
+            connection_priority_for_kind(user, fallback_connection_kind),
+            fallback_connection_kind,
+        )
+    };
+
+    let Ok((resolved, probed_manifest)) = super::group_start::resolve_checked_hls_group_entry(
+        app_state,
+        target,
+        Arc::clone(&group),
+        req,
+        req_headers,
+        true,
+        Some((&user.username, user_session_token.as_str())),
+        false,
+        fingerprint,
+    )
+    .await
+    else {
+        return Err(Box::new(
+            hls_panel_provisioning_or_status_response(
+                app_state,
+                user,
+                input,
+                virtual_id,
+                original_hls_entry_path,
+                server_info.path.as_deref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await,
+        ));
+    };
+
+    Ok(HlsGroupResolvedEntry { resolved, probed_manifest, user_session_token, playback_kind, hls_session_ttl_secs })
+}
+
+async fn finish_hls_group_selection(
+    request: &HlsStreamRequest<'_>,
+    server_info: &ApiProxyServerInfo,
+    group: &Arc<FailoverGroupRecord>,
+    resolved_entry: HlsGroupResolvedEntry,
+) -> HlsEarlyResponse<HlsGroupEntrySelection> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let input = request.input;
+    let original_hls_entry_path = request.original_hls_entry_path;
+    let virtual_id = request.stream_context.virtual_id();
+    let HlsGroupResolvedEntry { resolved, probed_manifest, user_session_token, playback_kind, hls_session_ttl_secs } =
+        resolved_entry;
+    let precomputed_user_agent_stream_index = probed_manifest.as_ref().and_then(|p| p.user_agent_stream_index);
+
+    let selected_provider_config =
+        resolved.acquired.handle.handle().and_then(|handle| handle.allocation.get_provider_config());
+    let allocated = selected_provider_config
+        .as_ref()
+        .map_or_else(|| Arc::clone(&resolved.member.input_name), |cfg| Arc::clone(&cfg.name));
+
+    let Some(member_url) = group_member_request_url(
+        app_state,
+        target,
+        &resolved.input,
+        &resolved.member,
+        &allocated,
+        selected_provider_config.as_ref(),
+        probed_manifest.as_ref(),
+    )
+    .await
+    else {
+        return Err(Box::new(
+            hls_panel_provisioning_or_status_response(
+                app_state,
+                user,
+                input,
+                virtual_id,
+                original_hls_entry_path,
+                server_info.path.as_deref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await,
+        ));
+    };
+
+    Ok(HlsGroupEntrySelection {
+        resolved,
+        probed_manifest,
+        precomputed_user_agent_stream_index,
+        selected_provider_config,
+        member_url,
+        user_session_token,
+        playback_kind,
+        hls_session_ttl_secs,
+        group_vid: group.group_vid.get(),
+    })
+}
+
+async fn select_hls_group_entry(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    group: &Arc<FailoverGroupRecord>,
+) -> HlsEarlyResponse<HlsGroupEntrySelection> {
+    let resolved_entry = resolve_hls_group_entry(request, derived, server_info, group).await?;
+    finish_hls_group_selection(request, server_info, group, resolved_entry).await
+}
+
+async fn finish_hls_group_entry(
+    request: &HlsStreamRequest<'_>,
+    selection: HlsGroupEntrySelection,
+    playback_id: Option<&str>,
+) -> HlsEarlyResponse<HlsEntryBinding> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let fingerprint = request.fingerprint;
+    let connection_permission = request.connection_permission;
+    let virtual_id = request.stream_context.virtual_id();
+    let fallback_connection_kind = request.connection_kind.unwrap_or(crate::api::model::ConnectionKind::Normal);
+    let HlsGroupEntrySelection {
+        resolved,
+        probed_manifest,
+        precomputed_user_agent_stream_index,
+        selected_provider_config,
+        member_url,
+        user_session_token,
+        playback_kind,
+        hls_session_ttl_secs,
+        group_vid,
+    } = selection;
+    let provider_handle = resolved.acquired.handle;
+
+    let provider_name =
+        selected_provider_config.as_ref().map_or_else(|| Arc::clone(&resolved.input.name), |cfg| Arc::clone(&cfg.name));
+
+    let session_token = app_state
+        .active_users
+        .create_user_session_with_playback_id(
+            crate::api::model::CreateUserSessionParams {
+                user,
+                session_token: &user_session_token,
+                virtual_id,
+                provider: &provider_name,
+                stream_url: &member_url,
+                addr: &fingerprint.addr,
+                client_ip: &fingerprint.client_ip,
+                connection_permission,
+                connection_kind: Some(fallback_connection_kind),
+                socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
+            },
+            playback_id,
+        )
+        .await;
+
+    let new_binding = MemberBinding {
+        group_vid,
+        member_vid: resolved.member.member_vid.get(),
+        member_index: resolved.acquired.index,
+        input_name: Arc::clone(&resolved.member.input_name),
+        member_title: Arc::clone(&resolved.member.title),
+        provider: Arc::clone(&provider_name),
+    };
+    app_state.active_users.bind_member(&user.username, &session_token, new_binding.clone()).await;
+    let expected_binding = Some(new_binding);
+
+    app_state.active_provider.refresh_adaptive_playback_lease(
+        &provider_name,
+        &session_token,
+        playback_kind,
+        hls_session_ttl_secs,
+    );
+
+    let bound_member_info = Some(BoundMemberInfo {
+        member_vid: resolved.member.member_vid.get(),
+        input: Arc::clone(&resolved.input),
+        stream_ref: resolved.member.input_stream_id.to_string(),
+        half_open_guard: resolved.acquired.half_open,
+    });
+
+    debug_if_enabled!(
+            "API endpoint [HLS] create_session_fingerprint user={} virtual_id={virtual_id} (group) member_vid={} provider={} stream_url={}",
+            sanitize_sensitive_info(&user.username),
+            resolved.member.member_vid.get(),
+            selected_provider_config.as_ref().map_or("<unknown>", |provider| provider.name.as_ref()),
+            sanitize_sensitive_info(&member_url)
+        );
+
+    let sealed_entry_url = member_url.clone();
+
+    let provider_binding_tag = provider_handle.handle().and_then(|handle| handle.binding_tag);
+    let pinned_stalker_stream = if resolved.input.input_type.is_stalker() {
+        Some((resolved.member.provider_id, stalker_stream_kind(resolved.member.cluster, resolved.member.item_type)))
+    } else {
+        None
+    };
+    Ok(HlsEntryBinding {
+        request_url: member_url,
+        session_token: Some(session_token),
+        provider_handle: Some(provider_handle),
+        selected_provider_config,
+        provider_binding_tag,
+        pinned_stalker_stream,
+        probed_manifest,
+        precomputed_user_agent_stream_index,
+        established_identity: None,
+        bound_member_info,
+        expected_binding,
+        replaced_cookie: None,
+        cookie_replaced: false,
+        session_cookie_store: None,
+        is_stale_child_legacy_group: false,
+        sealed_entry_url: Some(sealed_entry_url),
+    })
+}
+
+async fn bind_hls_group_entry(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    group: &Arc<FailoverGroupRecord>,
+) -> HlsEarlyResponse<HlsEntryBinding> {
+    let selection = select_hls_group_entry(request, derived, server_info, group).await?;
+    finish_hls_group_entry(request, selection, derived.playback_id).await
+}
+
+async fn bind_hls_plain_entry(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    hls_cache_enabled: bool,
+) -> HlsEarlyResponse<HlsEntryBinding> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let input = request.input;
+    let fingerprint = request.fingerprint;
+    let session_token_hint = request.session_token_hint;
+    let entry_identity = request.entry_identity;
+    let connection_permission = request.connection_permission;
+    let original_hls_entry_path = request.original_hls_entry_path;
+    let virtual_id = request.stream_context.virtual_id();
+    let stream_context = &request.stream_context;
+    let url = &derived.url;
+    let archive_reference = derived.archive_reference;
+    let playback_id = derived.playback_id;
+    let fallback_connection_kind = derived.fallback_connection_kind;
+    // Append/shift catchup must keep an m3u-catchup session token even when shared HLS
+    // cache is off; otherwise rewritten segments register as LiveHls in the panel.
+    let identity =
+        crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
+    let user_session_token = hls_entry_user_session_token(
+        &identity,
+        fingerprint,
+        &user.username,
+        virtual_id,
+        session_token_hint,
+        archive_reference,
+    );
+    let hls_session_owner = if hls_cache_enabled {
+        let session_key = HlsSessionKey::new(input.id, stream_context.stream_ref());
+        let proxy_session_id = build_proxy_session_id(&session_key, &app_state.get_encrypt_secret());
+        Some(build_hls_origin_session_owner(&proxy_session_id))
+    } else {
+        None
+    };
+    let session_owner = hls_session_owner.as_deref().unwrap_or(user_session_token.as_str());
+    // Archive playback keeps its own reconnect window semantics, so the lease must
+    // be classified as catchup rather than plain live HLS.
+    let playback_kind = hls_playback_kind(archive_reference, url, Some(user_session_token.as_str()));
+    let hls_session_ttl_secs = get_hls_playback_ttl_secs(app_state, playback_kind);
+    let Some(reservation) = try_reserve_hls_entry_origin_account_for_redirect(
+        app_state,
+        fingerprint,
+        user,
+        input,
+        virtual_id,
+        url,
+        &user_session_token,
+        session_owner,
+        playback_kind,
+        hls_session_ttl_secs,
+        connection_permission,
+        fallback_connection_kind,
+        true,
+        playback_id,
+        stalker_hls_stream(stream_context.stream_ref(), archive_reference.is_some()),
+    )
+    .await
+    else {
+        return Err(Box::new(
+            hls_panel_provisioning_or_status_response(
+                app_state,
+                user,
+                input,
+                virtual_id,
+                original_hls_entry_path,
+                server_info.path.as_deref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await,
+        ));
+    };
+    debug_if_enabled!(
+        "API endpoint [HLS] create_session_fingerprint user={} virtual_id={virtual_id} provider={} stream_url={}",
+        sanitize_sensitive_info(&user.username),
+        reservation.selected_provider_config.as_ref().map_or("<unknown>", |provider| provider.name.as_ref()),
+        sanitize_sensitive_info(&reservation.request_url)
+    );
+    let provider_binding_tag = reservation
+        .provider_handle
+        .as_ref()
+        .and_then(ManagedProviderHandle::handle)
+        .and_then(|handle| handle.binding_tag);
+    Ok(HlsEntryBinding {
+        request_url: reservation.request_url,
+        session_token: Some(reservation.session_token),
+        provider_handle: reservation.provider_handle,
+        selected_provider_config: reservation.selected_provider_config,
+        provider_binding_tag,
+        pinned_stalker_stream: None,
+        probed_manifest: None,
+        precomputed_user_agent_stream_index: None,
+        established_identity: None,
+        bound_member_info: None,
+        expected_binding: None,
+        replaced_cookie: None,
+        cookie_replaced: false,
+        session_cookie_store: None,
+        is_stale_child_legacy_group: false,
+        sealed_entry_url: None,
+    })
+}
+
+async fn bind_hls_entry(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    server_info: &ApiProxyServerInfo,
+    headers: &mut HeaderMap,
+    hls_cache_enabled: bool,
+) -> HlsEarlyResponse<HlsEntryBinding> {
+    if request.user_session.is_some() {
+        bind_pinned_hls_session(request, derived, server_info, headers).await
+    } else if let Some(group) = &derived.entry_group {
+        bind_hls_group_entry(request, derived, server_info, group).await
+    } else {
+        bind_hls_plain_entry(request, derived, server_info, hls_cache_enabled).await
+    }
+}
+
+/// Downloaded manifest of one HLS stream request, before the response phase.
+struct HlsManifestDownload {
+    content: String,
+    response_url: String,
+    response_headers: HeaderMap,
+    playlist_kind: HlsPlaylistKind,
+}
+
+/// Outcome of the manifest fetch: a downloaded playlist or its download error.
+enum HlsManifestFetchResult {
+    Downloaded(HlsManifestDownload),
+    Failed(std::io::Error),
+}
+
+/// Mutable fetch state of one HLS stream request.
+struct HlsManifestFetch<'a> {
+    request: &'a HlsStreamRequest<'a>,
+    base_url: String,
+    bound_input: Option<Arc<ConfigInput>>,
+    effective_virtual_id: u32,
+    effective_stream_ref: String,
+    selected_provider_name: Option<Arc<str>>,
+    session_token: Option<String>,
+    session_identity: Option<SessionIdentity>,
+    request_url: String,
+    headers: HeaderMap,
+    session_cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
+    replaced_cookie: Option<axum::http::HeaderValue>,
+    cookie_replaced: bool,
+    pinned_stalker_stream: Option<(u32, StalkerStreamKind)>,
+    probed_manifest: Option<super::group_start::ProbedManifest>,
+    is_stale_child_legacy_group: bool,
+    is_live_hls: bool,
+    fallback_connection_kind: crate::api::model::ConnectionKind,
+}
+
+/// Response phase state of one HLS stream request.
+struct HlsManifestResponseContext<'a, 'b> {
+    request: &'a HlsStreamRequest<'a>,
+    entry_url: &'b str,
+    effective_virtual_id: u32,
+    bound_input: Option<Arc<ConfigInput>>,
+    effective_stream_ref: String,
+    session_token: Option<String>,
+    session_identity: Option<SessionIdentity>,
+    expected_binding: Option<MemberBinding>,
+    legacy_group_session: bool,
+    is_live_hls: bool,
+    fallback_connection_kind: crate::api::model::ConnectionKind,
+    selected_provider_name: Option<Arc<str>>,
+    provider_binding_tag: Option<ProviderBindingTag>,
+    provider_request_id: Option<PlaybackRequestId>,
+    half_open_guard: Option<HalfOpenGuard>,
+    base_url: String,
+}
+
+async fn member_failed_switch_response(fetch: &HlsManifestFetch<'_>) -> Option<axum::response::Response> {
+    let request = fetch.request;
+    let app_state = request.app_state;
+    let fingerprint = request.fingerprint;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let req_headers = request.req_headers;
+    let base_url = &fetch.base_url;
+    let session_token = fetch.session_token.as_deref();
+    let legacy_group_session = fetch.bound_input.is_some();
+    let is_live_hls = fetch.is_live_hls;
+    let fallback_connection_kind = fetch.fallback_connection_kind;
+    // A segment failure of the bound member marked it failed; the next manifest poll switches
+    // without retrying the failed member. If another actor owns the timeline now (the switch
+    // published a new binding or is in flight elsewhere), this request's snapshot still resolves
+    // the failed member, so it answers with a retry instead of downloading that member's URL.
+    if is_live_hls && legacy_group_session && user_session.is_some_and(|session| session.member_failed_on_segment) {
+        if let (Some(session), Some(session_token)) = (user_session, session_token) {
+            match try_switch_legacy_hls_member(
+                app_state,
+                fingerprint,
+                user,
+                target,
+                base_url,
+                req_headers,
+                session,
+                session_token,
+                FailureClass::Stream,
+                false,
+                fallback_connection_kind,
+            )
+            .await
+            {
+                LegacySwitchOutcome::Switched(response) => return Some(response),
+                // The switch already published the new member binding (lost fence, stale plan, ended
+                // session) or another request holds the single-flight guard: this request's snapshot
+                // still resolves the OLD, failed member, so answer instead of downloading it.
+                LegacySwitchOutcome::SwitchInFlight => {
+                    release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
+                        .await;
+                    return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                }
+                LegacySwitchOutcome::RetrySame
+                | LegacySwitchOutcome::GiveUp
+                | LegacySwitchOutcome::Disabled
+                | LegacySwitchOutcome::Committed
+                | LegacySwitchOutcome::Cooldown { .. }
+                | LegacySwitchOutcome::MemberNotFound => {}
+            }
+        }
     }
 
-    let stream_ref = stream_context.stream_ref().to_string();
+    None
+}
+
+async fn fetch_hls_manifest(ctx: &mut HlsManifestFetch<'_>) -> HlsEarlyResponse<HlsManifestFetchResult> {
+    let request = ctx.request;
+    let app_state = request.app_state;
+    let selected_provider_name = &ctx.selected_provider_name;
+    let session_token = ctx.session_token.as_deref();
+    let session_identity = ctx.session_identity;
+    let request_url = std::mem::take(&mut ctx.request_url);
+    let headers = std::mem::take(&mut ctx.headers);
+    let session_cookie_store = ctx.session_cookie_store.take();
+    let replaced_cookie = ctx.replaced_cookie.take();
+    let cookie_replaced = ctx.cookie_replaced;
+    let probed_manifest = ctx.probed_manifest.take();
+    let is_stale_child_legacy_group = ctx.is_stale_child_legacy_group;
+    let effective_input: &ConfigInput = match &ctx.bound_input {
+        Some(bound) => bound.as_ref(),
+        None => ctx.request.input,
+    };
+
+    if let Some(response) = member_failed_switch_response(ctx).await {
+        return Err(Box::new(response));
+    }
+    let mut master_route: Option<Arc<crate::model::ProxyRoute>> = None;
+    let download_result = if let Some(probed) = probed_manifest {
+        master_route = Some(Arc::clone(&probed.route));
+        Ok((probed.content, probed.response_url, probed.response_headers, probed.playlist_kind))
+    } else {
+        match download_classified_hls_manifest(
+            app_state,
+            effective_input,
+            selected_provider_name.as_deref(),
+            &request_url,
+            &headers,
+            session_cookie_store.clone(),
+        )
+        .await
+        {
+            Ok((manifest, route)) => {
+                master_route = route;
+                Ok(manifest)
+            }
+            Err(err) => Err(err),
+        }
+    };
+    let mut attempt = HlsDownloadAttempt {
+        result: download_result,
+        master_route,
+        request_url,
+        headers,
+        session_cookie_store,
+        replaced_cookie,
+        cookie_replaced,
+        session_identity,
+    };
+    retry_stalker_manifest_download(ctx, &mut attempt).await;
+    ctx.session_identity = attempt.session_identity;
+    finish_hls_manifest_download(request, effective_input, session_token, is_stale_child_legacy_group, attempt).await
+}
+
+async fn hls_manifest_success_response(
+    mut ctx: HlsManifestResponseContext<'_, '_>,
+    download: HlsManifestDownload,
+) -> axum::response::Response {
+    let request = ctx.request;
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let stage = request.stage;
+    let fingerprint = request.fingerprint;
+    let stream_context = &request.stream_context;
+    let half_open_guard = ctx.half_open_guard.take();
+    if let Some(guard) = half_open_guard {
+        app_state.member_health.record_success_with(guard);
+    }
+    let encrypt_secret = app_state.get_encrypt_secret();
+    let HlsManifestDownload { content, response_url, response_headers, playlist_kind } = download;
+    let rebase_props = match commit_legacy_media_rebase(&ctx, &content, playlist_kind).await {
+        Ok(props) => props,
+        Err(response) => return *response,
+    };
+    let entry_url = ctx.entry_url;
+    let effective_virtual_id = ctx.effective_virtual_id;
+    let effective_input = ctx.bound_input.as_deref().unwrap_or(request.input);
+    let effective_stream_ref = ctx.effective_stream_ref.as_str();
+    let session_token = &ctx.session_token;
+    let session_identity = ctx.session_identity;
+    let legacy_group_session = ctx.legacy_group_session;
+    let selected_provider_name = &ctx.selected_provider_name;
+    let provider_binding_tag = ctx.provider_binding_tag;
+    let base_url = &ctx.base_url;
+    let rewrite_hls_props = RewriteHlsProps {
+        secret: &encrypt_secret,
+        base_url,
+        content: &content,
+        hls_url: response_url,
+        target_id: target.id,
+        virtual_id: effective_virtual_id,
+        input_id: effective_input.id,
+        user_token: session_token.as_deref(),
+        origin_provider: selected_provider_name.as_deref(),
+        origin_member_vid: legacy_group_session.then_some(effective_virtual_id),
+        playlist_kind: Some(playlist_kind),
+        rebase: rebase_props,
+    };
+    let hls_content = rewrite_hls(user, &rewrite_hls_props);
+    if let Some(session_token) = session_token.as_deref() {
+        let session_headers = extract_hls_provider_session_headers(&response_headers);
+        if let (false, Some(identity)) = (session_headers.is_empty(), session_identity) {
+            app_state
+                .active_users
+                .update_current_session_provider_response_headers_from(
+                    &user.username,
+                    session_token,
+                    identity,
+                    &session_headers,
+                    &rewrite_hls_props.hls_url,
+                )
+                .await;
+        }
+        release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr).await;
+    }
+    if let (HlsRequestStage::Entry, HlsPlaylistKind::Media, Some(session_token), Some(provider)) =
+        (stage, playlist_kind, session_token.as_deref(), selected_provider_name.as_ref())
+    {
+        if hls_media_playlist_wrap_enabled(app_state, target, effective_input, user) {
+            let master = wrap_media_playlist(
+                HlsMediaPlaylistWrap {
+                    app_state,
+                    user,
+                    base_url,
+                    target_id: target.id,
+                    input: effective_input,
+                    virtual_id: effective_virtual_id,
+                    session_token,
+                    sealed_url: entry_url,
+                    provider,
+                    binding_tag: provider_binding_tag,
+                    known_bitrate_bps: stream_context.known_bitrate_bps(),
+                    stream_ref: Some(effective_stream_ref),
+                },
+                hls_content,
+            )
+            .await;
+            return hls_response(master).into_response();
+        }
+    }
+    hls_response(hls_content).into_response()
+}
+
+async fn hls_manifest_failure_response(
+    ctx: HlsManifestResponseContext<'_, '_>,
+    err: std::io::Error,
+) -> axum::response::Response {
+    let request = ctx.request;
+    let app_state = request.app_state;
+    let fingerprint = request.fingerprint;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let req_headers = request.req_headers;
+    let session_token = &ctx.session_token;
+    let is_live_hls = ctx.is_live_hls;
+    let legacy_group_session = ctx.legacy_group_session;
+    let fallback_connection_kind = ctx.fallback_connection_kind;
+    let selected_provider_name = &ctx.selected_provider_name;
+    let provider_binding_tag = ctx.provider_binding_tag;
+    let provider_request_id = ctx.provider_request_id;
+    let half_open_guard = ctx.half_open_guard;
+    let base_url = &ctx.base_url;
+    // A hard failure of the bound member switches a running legacy group playback to the
+    // next member and answers this poll with the rebased manifest.
+    if is_live_hls && legacy_group_session {
+        let class = super::group_start::classify_hls_download_error(&err);
+        if is_legacy_manifest_failover_class(class) {
+            if let (Some(session), Some(session_token)) = (user_session, session_token.as_deref()) {
+                match try_switch_legacy_hls_member(
+                    app_state,
+                    fingerprint,
+                    user,
+                    target,
+                    base_url,
+                    req_headers,
+                    session,
+                    session_token,
+                    class,
+                    true,
+                    fallback_connection_kind,
+                )
+                .await
+                {
+                    LegacySwitchOutcome::Switched(response) => return response,
+                    // Another actor owns the timeline now, or the budget refuses to reuse the
+                    // same member: this request's snapshot resolves a member it may not
+                    // download, so answer with a retry instead.
+                    LegacySwitchOutcome::RetrySame | LegacySwitchOutcome::SwitchInFlight => {
+                        release_prepared_hls_manifest_session(
+                            app_state,
+                            &user.username,
+                            session_token,
+                            &fingerprint.addr,
+                        )
+                        .await;
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    LegacySwitchOutcome::GiveUp
+                    | LegacySwitchOutcome::Disabled
+                    | LegacySwitchOutcome::Committed
+                    | LegacySwitchOutcome::Cooldown { .. }
+                    | LegacySwitchOutcome::MemberNotFound => {}
+                }
+            }
+        }
+    }
+    if let Some(guard) = half_open_guard {
+        app_state.member_health.record_classified_failure_with(guard, FailureClass::Stream, std::time::Instant::now());
+    }
+    error!("Failed to download m3u8: {}", request::text_response_error_log_label(&err));
+    if let Some(session_token) = session_token.as_deref() {
+        terminate_failed_hls_manifest_session(
+            app_state,
+            &user.username,
+            session_token,
+            selected_provider_name.as_ref(),
+            provider_binding_tag,
+            provider_request_id,
+        )
+        .await;
+    }
+
+    hls_custom_video_manifest_response(
+        app_state,
+        user,
+        CustomVideoStreamType::ChannelUnavailable,
+        StatusCode::NOT_FOUND,
+    )
+    .await
+}
+
+/// Binding after session-identity and hand-off preparation.
+struct HlsPreparedBinding {
+    binding: HlsEntryBinding,
+    session_identity: Option<SessionIdentity>,
+    provider_request_id: Option<PlaybackRequestId>,
+    selected_provider_name: Option<Arc<str>>,
+    base_url: String,
+}
+
+/// Fetch context and the remaining response-phase values of one HLS stream request.
+struct HlsPreparedFetch<'a> {
+    fetch: HlsManifestFetch<'a>,
+    expected_binding: Option<MemberBinding>,
+    selected_provider_name: Option<Arc<str>>,
+    provider_binding_tag: Option<ProviderBindingTag>,
+    provider_request_id: Option<PlaybackRequestId>,
+    half_open_guard: Option<HalfOpenGuard>,
+}
+
+impl HlsManifestFetch<'_> {
+    fn effective_input(&self) -> &ConfigInput { self.bound_input.as_deref().unwrap_or(self.request.input) }
+}
+
+async fn prepare_hls_binding(
+    request: &HlsStreamRequest<'_>,
+    mut binding: HlsEntryBinding,
+    server_info: &ApiProxyServerInfo,
+) -> HlsEarlyResponse<HlsPreparedBinding> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let fingerprint = request.fingerprint;
+    let stage = request.stage;
+    let hls_url = request.hls_url;
+    // The session as created or reserved above; manifest response cookies may only enter this
+    // binding, not one an account switch installed while the playlist downloaded.
+    let session_identity = match binding.established_identity {
+        Some(identity) => Some(identity),
+        None => match binding.session_token.as_deref() {
+            Some(token) => app_state.active_users.session_identity(&user.username, token).await,
+            None => None,
+        },
+    };
+    let provider_request_id = binding
+        .provider_handle
+        .as_ref()
+        .and_then(ManagedProviderHandle::handle)
+        .and_then(|handle| handle.playback_request_id);
+    let selected_provider_name = binding.selected_provider_config.as_ref().map(|cfg| Arc::clone(&cfg.name));
+    // A legacy failover-group session holds a member binding; the timeline rebase and the runtime
+    // switch apply only to its live media playlist polls.
+    let base_url = server_info.get_base_url();
+
+    // The entry request already downloaded this playlist; serve it once to the immediate variant
+    // request when it is still bound to the same provider binding.
+    if matches!(stage, HlsRequestStage::Variant { source: HlsManifestSource::Entry, .. }) {
+        if let (Some(session_token), Some(provider)) =
+            (binding.session_token.as_deref(), selected_provider_name.as_deref())
+        {
+            if let Some(entry) = app_state
+                .hls
+                .playlist_handoff
+                .take(session_token, hls_url)
+                .filter(|entry| entry.matches(provider, binding.provider_binding_tag))
+            {
+                app_state.connection_manager.release_managed_provider_handle(binding.provider_handle.take());
+                release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
+                    .await;
+                return Err(Box::new(hls_response(entry.content).into_response()));
+            }
+        }
+    }
+
+    Ok(HlsPreparedBinding { binding, session_identity, provider_request_id, selected_provider_name, base_url })
+}
+
+async fn finish_hls_fetch_preparation<'a>(
+    request: &'a HlsStreamRequest<'a>,
+    derived: &HlsEntryDerived<'_>,
+    mut headers: HeaderMap,
+    prepared: HlsPreparedBinding,
+) -> HlsPreparedFetch<'a> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let input = request.input;
+    let virtual_id = request.stream_context.virtual_id();
+    let HlsPreparedBinding { binding, session_identity, provider_request_id, selected_provider_name, base_url } =
+        prepared;
+    let HlsEntryBinding {
+        request_url,
+        session_token,
+        provider_handle,
+        selected_provider_config,
+        provider_binding_tag,
+        pinned_stalker_stream,
+        probed_manifest,
+        precomputed_user_agent_stream_index,
+        established_identity: _,
+        bound_member_info,
+        expected_binding,
+        replaced_cookie,
+        cookie_replaced,
+        session_cookie_store,
+        is_stale_child_legacy_group,
+        sealed_entry_url: _,
+    } = binding;
+    let (effective_virtual_id, bound_input, effective_stream_ref, half_open_guard) =
+        if let Some(bound) = bound_member_info {
+            let stream_ref = if bound.stream_ref.is_empty() { derived.stream_ref.clone() } else { bound.stream_ref };
+            (bound.member_vid, Some(bound.input), stream_ref, bound.half_open_guard)
+        } else {
+            (virtual_id, None, derived.stream_ref.clone(), None)
+        };
+    let effective_input = bound_input.as_deref().unwrap_or(input);
+    apply_hls_user_agent_stream_index(
+        app_state,
+        &mut headers,
+        effective_input,
+        selected_provider_config.is_some(),
+        user,
+        session_token.as_deref(),
+        precomputed_user_agent_stream_index,
+    )
+    .await;
+    // Playlist requests only need the chosen provider account to derive the URL and pin the session.
+    // Holding the provider slot until the first segment request causes stale active connections and
+    // breaks forced same-account reuse on the next HLS/Catchup stream request.
+    app_state.connection_manager.release_managed_provider_handle(provider_handle);
+
+    HlsPreparedFetch {
+        fetch: HlsManifestFetch {
+            request,
+            base_url,
+            bound_input,
+            effective_virtual_id,
+            effective_stream_ref,
+            selected_provider_name: selected_provider_name.clone(),
+            session_token,
+            session_identity,
+            request_url,
+            headers,
+            session_cookie_store,
+            replaced_cookie,
+            cookie_replaced,
+            pinned_stalker_stream,
+            probed_manifest,
+            is_stale_child_legacy_group,
+            is_live_hls: derived.is_live_hls,
+            fallback_connection_kind: derived.fallback_connection_kind,
+        },
+        expected_binding,
+        selected_provider_name,
+        provider_binding_tag,
+        provider_request_id,
+        half_open_guard,
+    }
+}
+
+async fn apply_hls_user_agent_stream_index(
+    app_state: &Arc<AppState>,
+    headers: &mut HeaderMap,
+    effective_input: &ConfigInput,
+    has_provider_config: bool,
+    user: &ProxyUserCredentials,
+    session_token: Option<&str>,
+    precomputed_user_agent_stream_index: Option<u64>,
+) {
+    let user_agent_stream_index = if let Some(stream_index) = precomputed_user_agent_stream_index {
+        Some(stream_index)
+    } else {
+        crate::api::api_utils::resolve_stream_user_agent_index(
+            app_state,
+            effective_input,
+            has_provider_config,
+            &user.username,
+            session_token,
+        )
+        .await
+    };
+    if let Some(stream_index) = user_agent_stream_index {
+        request::append_user_agent_stream_index(headers, stream_index);
+        if let Some(session_token) = session_token {
+            app_state
+                .active_users
+                .set_user_agent_stream_index_if_absent(&user.username, session_token, stream_index)
+                .await;
+        }
+    }
+}
+
+struct HlsDownloadAttempt {
+    result: Result<(String, String, HeaderMap, HlsPlaylistKind), std::io::Error>,
+    master_route: Option<Arc<crate::model::ProxyRoute>>,
+    request_url: String,
+    headers: HeaderMap,
+    session_cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
+    replaced_cookie: Option<axum::http::HeaderValue>,
+    cookie_replaced: bool,
+    session_identity: Option<SessionIdentity>,
+}
+
+async fn retry_stalker_manifest_download(ctx: &HlsManifestFetch<'_>, attempt: &mut HlsDownloadAttempt) {
+    let request = ctx.request;
+    let app_state = request.app_state;
+    let user = request.user;
+    let effective_input = ctx.effective_input();
+    let selected_provider_name = &ctx.selected_provider_name;
+    let session_token = ctx.session_token.as_deref();
+    let pinned_stalker_stream = ctx.pinned_stalker_stream;
+    let download_result = &mut attempt.result;
+    let master_route = &mut attempt.master_route;
+    let request_url = &mut attempt.request_url;
+    let headers = &mut attempt.headers;
+    let session_cookie_store = &mut attempt.session_cookie_store;
+    let replaced_cookie = &mut attempt.replaced_cookie;
+    let cookie_replaced = attempt.cookie_replaced;
+    let session_identity = &mut attempt.session_identity;
+    // A cached Stalker link the portal no longer honors: resolve a fresh one for the pinned account, retry once.
+    if let (true, Some((provider_id, kind)), Some(provider)) =
+        (is_rejected_hls_manifest_download(download_result), pinned_stalker_stream, selected_provider_name.as_ref())
+    {
+        if let Some((_, fresh_url)) =
+            resolve_stalker_stream_for_account(app_state, effective_input, provider, provider_id, kind, true).await
+        {
+            if fresh_url != *request_url {
+                debug_if_enabled!(
+                    "HLS Stalker playlist rejected for pinned provider {}; retrying with a fresh link",
+                    sanitize_sensitive_info(provider)
+                );
+                *request_url = fresh_url;
+                if let (Some(token), Some(identity)) = (session_token, *session_identity) {
+                    if !app_state
+                        .active_users
+                        .update_current_session_stream_url(&user.username, token, identity, request_url)
+                        .await
+                    {
+                        *session_identity = None;
+                    }
+                }
+                // Headers and cookie store come from one read, so both belong to the same session.
+                let (fresh_headers, fresh_cookies) = match (session_token, *session_identity) {
+                    (Some(token), Some(identity)) => {
+                        app_state
+                            .active_users
+                            .provider_headers_and_cookie_store_for_session_identity(
+                                &user.username,
+                                token,
+                                identity,
+                                request_url,
+                            )
+                            .await
+                    }
+                    _ => (tuliprox_session::SessionProviderHeaders::NoSession, None),
+                };
+                // Only a request that already carries the session's cookies seeds its redirect jar with them.
+                if session_cookie_store.is_some() || cookie_replaced {
+                    *session_cookie_store = fresh_cookies;
+                }
+                // The session cookie was chosen for the old URL's host; re-read it for the fresh URL.
+                if cookie_replaced {
+                    let prior_cookie = replaced_cookie.take();
+                    let fresh_headers = match &fresh_headers {
+                        tuliprox_session::SessionProviderHeaders::Headers(headers) => Some(headers),
+                        _ => None,
+                    };
+                    rebind_session_cookie(headers, prior_cookie, fresh_headers);
+                }
+                *download_result = match download_classified_hls_manifest(
+                    app_state,
+                    effective_input,
+                    selected_provider_name.as_deref(),
+                    request_url,
+                    headers,
+                    session_cookie_store.clone(),
+                )
+                .await
+                {
+                    Ok((manifest, route)) => {
+                        *master_route = route;
+                        Ok(manifest)
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+        }
+    }
+}
+
+async fn finish_hls_manifest_download(
+    request: &HlsStreamRequest<'_>,
+    effective_input: &ConfigInput,
+    session_token: Option<&str>,
+    is_stale_child_legacy_group: bool,
+    attempt: HlsDownloadAttempt,
+) -> HlsEarlyResponse<HlsManifestFetchResult> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let fingerprint = request.fingerprint;
+    let stage = request.stage;
+    let virtual_id = request.stream_context.virtual_id();
+    let stream_context = &request.stream_context;
+    let HlsDownloadAttempt { result: download_result, master_route, headers, session_cookie_store, .. } = attempt;
+    let mut download_result = match download_result {
+        Ok((content, response_url, response_headers, playlist_kind)) => match playlist_kind {
+            // A refresh keeps its session on a malformed body; the player retries the playlist.
+            HlsPlaylistKind::Invalid if stage != HlsRequestStage::Entry => {
+                warn!("Upstream HLS refresh returned no playlist for virtual_id={virtual_id}; keeping session");
+                if let Some(session_token) = session_token {
+                    release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
+                        .await;
+                }
+                return Err(Box::new(StatusCode::BAD_GATEWAY.into_response()));
+            }
+            HlsPlaylistKind::Invalid => {
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "upstream response is not an HLS playlist"))
+            }
+            playlist_kind => Ok((content, response_url, response_headers, playlist_kind)),
+        },
+        Err(err) => Err(err),
+    };
+    if is_stale_child_legacy_group {
+        if let Ok((content, response_url, response_headers, HlsPlaylistKind::Master)) = &download_result {
+            let target_bandwidth = stream_context.known_bitrate_bps().map(u64::from);
+            // The served child replaces the master, but the master's cookies still belong to the
+            // provider session; both sets are persisted below.
+            let master_response_headers = response_headers.clone();
+            let master_route = master_route.clone();
+            download_result = super::legacy::resolve_stale_child_master_variant(
+                app_state,
+                effective_input,
+                master_route.as_deref(),
+                content,
+                response_url,
+                response_headers,
+                &headers,
+                session_cookie_store.as_deref(),
+                target_bandwidth,
+            )
+            .await
+            .map(|variant| super::legacy::merge_master_response_cookies(variant, &master_response_headers));
+        }
+    }
+    match download_result {
+        Ok((content, response_url, response_headers, playlist_kind)) => {
+            Ok(HlsManifestFetchResult::Downloaded(HlsManifestDownload {
+                content,
+                response_url,
+                response_headers,
+                playlist_kind,
+            }))
+        }
+        Err(err) => Ok(HlsManifestFetchResult::Failed(err)),
+    }
+}
+
+async fn commit_legacy_media_rebase(
+    ctx: &HlsManifestResponseContext<'_, '_>,
+    content: &str,
+    playlist_kind: HlsPlaylistKind,
+) -> HlsEarlyResponse<Option<HlsMediaSequenceRebase>> {
+    let request = ctx.request;
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let fingerprint = request.fingerprint;
+    let legacy_group_session = ctx.legacy_group_session;
+    let is_live_hls = ctx.is_live_hls;
+    let session_token = &ctx.session_token;
+    let session_identity = ctx.session_identity;
+    let expected_binding = &ctx.expected_binding;
+    // A live legacy group media playlist continues the client timeline and feeds the
+    // switch budget with every successful serve.
+    if !(legacy_group_session && is_live_hls && playlist_kind == HlsPlaylistKind::Media) {
+        return Ok(None);
+    }
+    let Some(session_token) = session_token.as_deref() else {
+        return Ok(None);
+    };
+    let mut rebase_props = None;
+    {
+        // Plan and commit the timeline under the session write lock, so a response built
+        // from this request's snapshot cannot overwrite a commit made in between. The
+        // snapshot's offset travels with its generation: a restart commit rewrites the
+        // offset, so a window rank only makes sense against the offset it was fetched for.
+        let observed_rebase = user_session.and_then(|session| session.legacy_rebase.as_ref());
+        let observed_failure_generation = user_session.map_or(0, |session| session.member_failure_generation);
+        let mut committed = false;
+        // A legacy group session is always bound to a member; the update is fenced on
+        // that binding and on the identity read for this request.
+        if let (Some(identity), Some(expected_binding)) = (session_identity, expected_binding.as_ref()) {
+            // The window facts are parsed before the session write lock: the scan must
+            // not run while the global `ActiveUserManager` lock is held.
+            let window = LegacyMediaWindow::parse(content, playlist_kind);
+            let playback = group_playback_settings(app_state, target);
+            let has_segments = window.segment_count > 0;
+            let update = app_state
+                .active_users
+                .commit_legacy_media_serve_if_bound(
+                    &user.username,
+                    session_token,
+                    identity,
+                    expected_binding,
+                    observed_failure_generation,
+                    |state, budget_slot| {
+                        let plan = plan_legacy_rebase(state, window, playlist_kind, observed_rebase);
+                        if playback.failover.enabled {
+                            // Only a window that is served and contains segments counts
+                            // as playback for the failover budget; an empty one is not data.
+                            if matches!(plan, LegacyRebasePlan::Serve(_)) && has_segments {
+                                budget_slot
+                                    .get_or_insert_with(|| FailoverBudget::new(&playback.failover))
+                                    .on_data(std::time::Instant::now());
+                            }
+                        } else {
+                            *budget_slot = None;
+                        }
+                        plan
+                    },
+                    |plan| matches!(plan, LegacyRebasePlan::Serve(_)) && has_segments,
+                )
+                .await;
+            if let Some(LegacyRebasePlan::Serve(props)) = update {
+                rebase_props = props;
+                committed = true;
+            }
+        }
+        // Commit only onto the binding this manifest was fetched for. A concurrent
+        // switch or rebind owns the timeline now; the player retries the playlist.
+        if !committed {
+            release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr).await;
+            return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
+        }
+    }
+    Ok(rebase_props)
+}
+
+async fn hls_group_cache_panel_response(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    input: &ConfigInput,
+    virtual_id: u32,
+    original_hls_entry_path: &str,
+    server_info: &ApiProxyServerInfo,
+) -> Box<axum::response::Response> {
+    Box::new(
+        hls_panel_provisioning_or_status_response(
+            app_state,
+            user,
+            input,
+            virtual_id,
+            original_hls_entry_path,
+            server_info.path.as_deref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await,
+    )
+}
+
+async fn select_pinned_stream_url(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+    bound_member_info: Option<&BoundMemberInfo>,
+    selected_provider_config: &Arc<ProviderConfig>,
+    effective_lookup_input: &ConfigInput,
+) -> HlsEarlyResponse<(Option<(Arc<str>, String)>, Option<(u32, StalkerStreamKind)>, bool)> {
+    let app_state = request.app_state;
+    let target = request.target;
+    let stage = request.stage;
+    let stream_ref = &derived.stream_ref;
+    let url = &derived.url;
+    let archive_reference = derived.archive_reference;
+    let is_live_hls = derived.is_live_hls;
+
+    // URL acceptance follows the provider that produced the sealed URL, not the session:
+    // entry URLs are re-resolved to the selected account on every fetch, child URLs
+    // (often CDN URLs) are fetched as sealed and only from their origin provider.
+    // A Stalker URL is account-bound: refreshes resolve a fresh link, sealed variants stay with their account.
+    // A group member session follows the same account-bound rules as any other Stalker session.
+    let is_live_legacy_group = is_live_hls && bound_member_info.is_some();
+    let selected_member_vid = bound_member_info.as_ref().map(|bound| bound.member_vid);
+    let child_decision = super::legacy::evaluate_child_manifest_source(
+        stage,
+        selected_provider_config.name.as_ref(),
+        selected_member_vid,
+        is_live_legacy_group,
+    );
+    let is_stale_child_legacy_group: bool = child_decision == super::legacy::StaleChildDecision::ReResolveBoundMember;
+    let stalker_url = effective_lookup_input.input_type.is_stalker().then(|| {
+        if is_stale_child_legacy_group {
+            StalkerManifestUrl::Resolve
+        } else {
+            stalker_manifest_url(stage, selected_provider_config.name.as_ref())
+        }
+    });
+    if stalker_url == Some(StalkerManifestUrl::Reject) {
+        debug_if_enabled!(
+            "HLS Stalker manifest token without matching origin rejected for selected provider {}",
+            sanitize_sensitive_info(&selected_provider_config.name)
+        );
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+    }
+    let accept_requested_stream_url = stalker_url == Some(StalkerManifestUrl::Accept)
+        || match child_decision {
+            super::legacy::StaleChildDecision::Accept => match stage {
+                HlsRequestStage::Variant { source: HlsManifestSource::Child, .. } => true,
+                HlsRequestStage::Entry | HlsRequestStage::LegacyVariant | HlsRequestStage::Variant { .. } => false,
+            },
+            super::legacy::StaleChildDecision::ReResolveBoundMember => false,
+            super::legacy::StaleChildDecision::RejectNotFound => {
+                let origin_provider = match stage {
+                    HlsRequestStage::Variant { origin_provider, .. } => origin_provider,
+                    _ => None,
+                };
+                debug_if_enabled!(
+                    "HLS child manifest from provider {} rejected for selected provider {}",
+                    sanitize_sensitive_info(origin_provider.unwrap_or("<unknown>")),
+                    sanitize_sensitive_info(&selected_provider_config.name)
+                );
+                return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+            }
+        };
+    let pinned_stalker_stream = (stalker_url == Some(StalkerManifestUrl::Resolve))
+        .then(|| {
+            let stream_ref = bound_member_info.as_ref().map_or(stream_ref.as_str(), |bound| {
+                if bound.stream_ref.is_empty() {
+                    stream_ref.as_str()
+                } else {
+                    bound.stream_ref.as_str()
+                }
+            });
+            stalker_hls_stream(stream_ref, archive_reference.is_some())
+        })
+        .flatten();
+    let selected_stream = if stalker_url == Some(StalkerManifestUrl::Resolve) {
+        match pinned_stalker_stream {
+            Some((provider_id, kind)) => {
+                resolve_stalker_stream_for_account(
+                    app_state,
+                    effective_lookup_input,
+                    &selected_provider_config.name,
+                    provider_id,
+                    kind,
+                    false,
+                )
+                .await
+            }
+            None => None,
+        }
+    } else if accept_requested_stream_url {
+        Some((Arc::clone(&selected_provider_config.name), url.clone()))
+    } else if let Some(bound) = bound_member_info.as_ref() {
+        // A bound group member resolves its own playlist URL from the group record on every
+        // refresh. The sealed entry URL belongs to the member at entry time and cannot be
+        // mapped across inputs after a runtime member switch.
+        resolve_bound_group_member_stream(app_state, target, bound.member_vid, &bound.input, selected_provider_config)
+            .await
+            .map(|stream_url| (Arc::clone(&selected_provider_config.name), stream_url))
+    } else {
+        select_provider_stream_url(
+            url,
+            effective_lookup_input,
+            selected_provider_config,
+            accept_requested_stream_url,
+            &app_state.app_config,
+        )
+        .await
+    };
+    Ok((selected_stream, pinned_stalker_stream, is_stale_child_legacy_group))
+}
+
+async fn check_hls_user_not_blocked(request: &HlsStreamRequest<'_>) -> HlsEarlyResponse<()> {
+    let virtual_id = request.stream_context.virtual_id();
+    if request
+        .app_state
+        .active_users
+        .is_user_blocked_for_stream(&request.user.username, VirtualId::new(virtual_id))
+        .await
+    {
+        return Err(Box::new(axum::http::StatusCode::BAD_REQUEST.into_response()));
+    }
+    Ok(())
+}
+
+async fn derive_hls_entry_request<'a>(request: &HlsStreamRequest<'a>) -> HlsEntryDerived<'a> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let session_token_hint = request.session_token_hint;
+    let hls_url = request.hls_url;
+    let archive_reference = request.archive_reference;
+    let input = request.input;
+    let req_headers = request.req_headers;
+    let stage = request.stage;
+    let virtual_id = request.stream_context.virtual_id();
+
+    let stream_ref = request.stream_context.stream_ref().to_string();
     // Variant URLs were normalized before sealing or come from an upstream master; use them as is.
     let url = if stage.normalizes_url() {
         let normalized_hls_url = normalize_xtream_live_hls_url(hls_url, input);
@@ -131,7 +2266,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
     };
     // The wrapper seals the normalized entry URL, not the provider-resolved one, so every
     // refresh can resolve it to whichever account is selected then.
-    let mut entry_url = url.clone();
+    let entry_url = url.clone();
     // Recover archive context when callers (esp. Xtream timeshift) pass None but the
     // resolved provider URL / catchup session still carries Flussonic archive markers.
     let archive_reference = archive_reference.or_else(|| m3u_archive_epg_reference_ts(&url)).or_else(|| {
@@ -160,16 +2295,46 @@ pub(in crate::api) async fn handle_hls_stream_request(
     };
     let (entry_group, prefer_member) = FailoverGroupRecord::classify_entry_target(&classified, is_live_hls);
 
+    HlsEntryDerived {
+        url,
+        entry_url,
+        archive_reference,
+        is_live_hls,
+        playback_id,
+        entry_group,
+        prefer_member,
+        stream_ref,
+        fallback_connection_kind: request.connection_kind.unwrap_or(crate::api::model::ConnectionKind::Normal),
+        hls_cache_origin: None,
+        hls_origin_source: None,
+    }
+}
+
+async fn check_hls_maintenance_admission(
+    request: &HlsStreamRequest<'_>,
+    derived: &HlsEntryDerived<'_>,
+) -> HlsEarlyResponse<()> {
+    let app_state = request.app_state;
+    let user = request.user;
+    let target = request.target;
+    let user_session = request.user_session;
+    let input = request.input;
+    let fingerprint = request.fingerprint;
+    let req_headers = request.req_headers;
+    let stage = request.stage;
+    let virtual_id = request.stream_context.virtual_id();
+    let archive_reference = derived.archive_reference;
+
     // Only a fresh entry is gated. Variant refreshes, segments and entry re-polls of a running
     // session (unwrapped media playlists) belong to a running playback. A group checks
     // maintenance per member during selection.
     if matches!(stage, HlsRequestStage::Entry)
-        && entry_group.is_none()
+        && derived.entry_group.is_none()
         && !is_running_playback(user_session)
         && blocks_new_playback(app_state, input, user, false)
     {
         // A HEAD probe serves no stream, so it leaves no trace in the history or the log.
-        if !is_head {
+        if !request.is_head {
             let item_type =
                 if archive_reference.is_some() { PlaylistItemType::Catchup } else { PlaylistItemType::LiveHls };
             let mut stream_channel = get_stream_channel(app_state, target, virtual_id).await.unwrap_or_else(|| {
@@ -207,1220 +2372,17 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 failure_stage: FailureStage::Admission,
             });
         }
-        return hls_custom_video_manifest_response(
-            app_state,
-            user,
-            CustomVideoStreamType::Maintenance,
-            StatusCode::SERVICE_UNAVAILABLE,
-        )
-        .await;
-    }
-    let hls_cache_origin = build_hls_origin_resolution(input, &url);
-    let hls_origin_source = hls_cache_origin.as_ref().map(|_| {
-        build_hls_origin_source_for_playback(input, stream_ref.clone(), archive_reference, Some(url.as_str()))
-    });
-    let server_info = app_state.app_config.get_user_server_info(user);
-    let Some(server_info) = server_info else {
-        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-
-    let disabled_headers = app_state.get_disabled_headers();
-    let default_user_agent = app_state.app_config.config.load().default_user_agent.clone();
-    let mut headers = build_hls_manifest_request_headers(
-        &input.headers,
-        req_headers,
-        disabled_headers.as_ref(),
-        default_user_agent.as_deref(),
-        stream_context.identity().upstream_user_agent(),
-    );
-
-    let hls_cache_enabled = hls_cache_enabled_for_user(app_state, target, input, user);
-    if hls_cache_enabled {
-        // The cache entry session uses the identity resolved at route entry;
-        // only direct HLS routes without one resolve here, before any admission.
-        let cache_identity =
-            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
-        if let Some(group) = entry_group {
-            // The shared origin belongs to the selected member, so viewers of the same member share
-            // it. The cache path reserves its own provider account; the selection only picks.
-            let playback = group_playback_settings(app_state, target);
-            let kind = connection_kind.unwrap_or(crate::api::model::ConnectionKind::Normal);
-            let now_ts = chrono::Utc::now().timestamp();
-            let mode =
-                archive_reference.map_or(SelectionMode::Live, |start_ts| SelectionMode::Archive { start_ts, now_ts });
-            let fixed_member = fixed_member_index_for(
-                app_state,
-                &group,
-                Some(fingerprint),
-                session_token_hint.or_else(|| user_session.map(|session| session.token.as_str())),
-            );
-            let req = GroupSelectionRequest {
-                mode,
-                prefer: prefer_member,
-                only: fixed_member,
-                allow_provider_grace: playback.allow_provider_grace,
-                bypass_maintenance: user.is_recording_proxy_user(),
-                allow_preempt: false,
-                ..GroupSelectionRequest::new(
-                    target.name.as_str(),
-                    &group,
-                    playback.start,
-                    &fingerprint.addr,
-                    &user.username,
-                    connection_priority_for_kind(user, kind),
-                    kind,
-                )
-            };
-            let Ok((resolved, probed)) = super::group_start::resolve_checked_hls_group_entry(
-                app_state,
-                target,
-                Arc::clone(&group),
-                req,
-                req_headers,
-                false,
-                None,
-                true,
-                fingerprint,
-            )
-            .await
-            else {
-                return hls_panel_provisioning_or_status_response(
-                    app_state,
-                    user,
-                    input,
-                    virtual_id,
-                    original_hls_entry_path,
-                    server_info.path.as_deref(),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                .await;
-            };
-            // In shared cache mode, the cache reserves its own provider account during stream startup.
-            // Accepted limitation: one extra manifest probe request per fresh entry, and a potential
-            // provider account change between probe and cache worker start.
-            let mut selection_handle = resolved.acquired.handle;
-            let allocated = selection_handle
-                .handle()
-                .and_then(|handle| handle.allocation.get_provider_name())
-                .unwrap_or_else(|| Arc::clone(&resolved.member.input_name));
-            app_state.connection_manager.release_provider_handle(selection_handle.take());
-
-            // A live group session is keyed by the logical group. Once it exists, every viewer joins
-            // it and reuses its bound member (`origin_source`), so `prefer` only affects the first
-            // creation. Archive group playback keeps the per-member key below.
-            let existing_group_session = if archive_reference.is_none() {
-                super::group_start::shared_cache_group_session_origin(app_state, target, &group, group.group_vid.get())
-                    .await
-            } else {
-                None
-            };
-
-            let selected_matches_bound = existing_group_session.as_ref().is_some_and(|(bound_source, _)| {
-                bound_source.input_name.as_ref() == resolved.member.input_name.as_ref()
-                    && bound_source.stream_ref.as_str() == resolved.member.input_stream_id.as_ref()
-            });
-
-            // A web player fixed to another member than the bound one gets a session of its own and leaves the
-            // one of the group alone.
-            let plays_alone = fixed_member.is_some() && existing_group_session.is_some() && !selected_matches_bound;
-
-            let (member_source, member_url, member_input) = if let Some((bound_source, bound_url)) =
-                existing_group_session
-            {
-                if selected_matches_bound {
-                    let Some(bound_input) = app_state.app_config.get_input_by_name(&bound_source.input_name) else {
-                        return hls_panel_provisioning_or_status_response(
-                            app_state,
-                            user,
-                            input,
-                            virtual_id,
-                            original_hls_entry_path,
-                            server_info.path.as_deref(),
-                            StatusCode::SERVICE_UNAVAILABLE,
-                        )
-                        .await;
-                    };
-                    (bound_source, bound_url, bound_input)
-                } else {
-                    // R2: a fresh selection disagreed with the bound member of a non-reusable group
-                    // session. Trigger the member handoff (single-flight, coalesced with R3 triggers)
-                    // and serve the freshly selected member for this entry response.
-                    if probed.is_some() && !plays_alone {
-                        let session_key = HlsSessionKey::for_group(target.id, group.group_vid.get());
-                        if let Some(group_session) = app_state.hls.proxy.sessions().get_by_key(&session_key).await {
-                            let runtime = group_session.read().await.origin_account_runtime.clone();
-                            if let Some(runtime) = runtime {
-                                runtime
-                                    .notify_member_unhealthy(&group_session, HlsMemberUnhealthyReason::ManifestFailure);
-                            }
-                        }
-                    }
-                    let Some(member_url) = (if let Some(ref probed) = probed {
-                        Some(probed.request_url.clone())
-                    } else {
-                        super::group_start::build_hls_group_member_origin_url(
-                            app_state,
-                            target,
-                            &resolved.input,
-                            &resolved.member,
-                            &allocated,
-                            None,
-                        )
-                        .await
-                    }) else {
-                        return hls_panel_provisioning_or_status_response(
-                            app_state,
-                            user,
-                            input,
-                            virtual_id,
-                            original_hls_entry_path,
-                            server_info.path.as_deref(),
-                            StatusCode::SERVICE_UNAVAILABLE,
-                        )
-                        .await;
-                    };
-                    let member_source = build_hls_origin_source_for_playback(
-                        &resolved.input,
-                        resolved.member.input_stream_id.to_string(),
-                        archive_reference,
-                        Some(member_url.as_str()),
-                    );
-                    (member_source, member_url, Arc::clone(&resolved.input))
-                }
-            } else {
-                let Some(member_url) = (if let Some(ref probed) = probed {
-                    Some(probed.request_url.clone())
-                } else {
-                    super::group_start::build_hls_group_member_origin_url(
-                        app_state,
-                        target,
-                        &resolved.input,
-                        &resolved.member,
-                        &allocated,
-                        None,
-                    )
-                    .await
-                }) else {
-                    return hls_panel_provisioning_or_status_response(
-                        app_state,
-                        user,
-                        input,
-                        virtual_id,
-                        original_hls_entry_path,
-                        server_info.path.as_deref(),
-                        StatusCode::SERVICE_UNAVAILABLE,
-                    )
-                    .await;
-                };
-                let member_source = build_hls_origin_source_for_playback(
-                    &resolved.input,
-                    resolved.member.input_stream_id.to_string(),
-                    archive_reference,
-                    Some(member_url.as_str()),
-                );
-                (member_source, member_url, Arc::clone(&resolved.input))
-            };
-
-            if archive_reference.is_some() || plays_alone {
-                return create_hls_cache_entry_master_playlist_response_with_playback_id(
-                    app_state,
-                    fingerprint,
-                    user,
-                    &cache_identity,
-                    member_source,
-                    virtual_id,
-                    user_session,
-                    stream_context.known_bitrate_bps(),
-                    session_token_hint,
-                    member_url.as_str(),
-                    &member_input,
-                    connection_permission,
-                    connection_kind,
-                    server_info.path.as_deref(),
-                    playback_id,
-                )
-                .await;
-            }
-
-            let member_origin = build_hls_origin_resolution(&member_input, &member_url);
-            return create_hls_cache_entry_master_playlist_response_with_key_and_playback_id(
-                app_state,
-                fingerprint,
-                user,
-                &cache_identity,
-                member_source,
-                HlsSessionKey::for_group(target.id, group.group_vid.get()),
-                group.group_vid.get(),
-                user_session,
-                stream_context.known_bitrate_bps(),
-                session_token_hint,
-                member_origin.as_ref().map_or(member_url.as_str(), |origin| origin.session_entry_url.as_str()),
-                &member_input,
-                connection_permission,
-                connection_kind,
-                server_info.path.as_deref(),
-                playback_id,
-            )
-            .await;
-        }
-        let Some(origin_source) = hls_origin_source.clone() else {
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        return create_hls_cache_entry_master_playlist_response_with_playback_id(
-            app_state,
-            fingerprint,
-            user,
-            &cache_identity,
-            origin_source,
-            virtual_id,
-            user_session,
-            stream_context.known_bitrate_bps(),
-            session_token_hint,
-            if archive_reference.is_some() {
-                url.as_str()
-            } else {
-                hls_cache_origin.as_ref().map_or(url.as_str(), |origin| origin.session_entry_url.as_str())
-            },
-            input,
-            connection_permission,
-            connection_kind,
-            server_info.path.as_deref(),
-            playback_id,
-        )
-        .await;
-    }
-
-    let fallback_connection_kind = connection_kind.unwrap_or(crate::api::model::ConnectionKind::Normal);
-    let mut expected_binding = user_session.and_then(|session| session.member_binding.clone());
-    let mut bound_member_info: Option<(u32, Arc<ConfigInput>, String, Option<HalfOpenGuard>)> = None;
-    let mut is_stale_child_legacy_group = false;
-
-    // Set when the session cookie for the pinned URL's host replaced the request cookie; holds the prior value.
-    let mut replaced_cookie: Option<Option<axum::http::HeaderValue>> = None;
-    let mut session_cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>> = None;
-    // `pinned_stalker_stream` is set when a pinned refresh resolved its Stalker link; a rejected playlist then
-    // forces one fresh `create_link` for the same account.
-    let (
-        mut request_url,
-        session_token,
-        provider_handle,
-        selected_provider_config,
-        provider_binding_tag,
-        pinned_stalker_stream,
-        probed_manifest,
-        precomputed_user_agent_stream_index,
-        established_identity,
-    ): (String, _, _, _, _, _, _, _, _) = if let Some(session) = user_session {
-        let bound_inp_opt = session.member_binding.as_ref().and_then(|binding| {
-            app_state.app_config.get_input_by_name(&binding.input_name).map(|inp| (binding.member_vid, inp))
-        });
-        if let Some((member_vid, ref bound_inp)) = bound_inp_opt {
-            // The group entry's stream ref belongs to its representative channel; a bound member
-            // resolves its own portal stream and account on every Stalker refresh.
-            let member_stream_ref = if bound_inp.input_type.is_stalker() {
-                bound_member_portal_stream_id(app_state, target, member_vid)
-                    .await
-                    .map(|provider_id| provider_id.to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            bound_member_info = Some((member_vid, Arc::clone(bound_inp), member_stream_ref, None));
-        }
-        let effective_lookup_input = bound_inp_opt.as_ref().map_or(input, |(_, inp)| inp.as_ref());
-        let pinned_provider = if session.provider.is_empty() {
-            effective_lookup_input.name.clone()
-        } else {
-            Arc::clone(&session.provider)
-        };
-        let pinned_kind = hls_playback_kind(archive_reference, &url, Some(session.token.as_str()));
-        // A playlist is text, not media: a refresh of a running playback resolves its pinned account
-        // without allocating, waiting for or failing on provider capacity. Only segments hold slots.
-        let Some(selected_provider_config) = app_state.active_provider.find_provider_config(&pinned_provider) else {
-            debug_if_enabled!(
-                "HLS pinned provider {} is no longer configured for {}; aborting to prevent mid-session migration",
-                sanitize_sensitive_info(&pinned_provider),
-                sanitize_sensitive_info(&fingerprint.addr.to_string())
-            );
-            // An ended or rebound session must not trigger panel provisioning for the stale pinned account.
-            if app_state.active_users.session_identity(&user.username, &session.token).await != Some(session.identity())
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            return hls_panel_provisioning_or_status_response(
-                app_state,
-                user,
-                effective_lookup_input,
-                virtual_id,
-                original_hls_entry_path,
-                server_info.path.as_deref(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            )
-            .await;
-        };
-        if selected_provider_config.is_account_blocked() {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        // URL acceptance follows the provider that produced the sealed URL, not the session:
-        // entry URLs are re-resolved to the selected account on every fetch, child URLs
-        // (often CDN URLs) are fetched as sealed and only from their origin provider.
-        // A Stalker URL is account-bound: refreshes resolve a fresh link, sealed variants stay with their account.
-        // A group member session follows the same account-bound rules as any other Stalker session.
-        let is_live_legacy_group = is_live_hls && bound_member_info.is_some();
-        let selected_member_vid = bound_member_info.as_ref().map(|(member_vid, ..)| *member_vid);
-        let child_decision = super::legacy::evaluate_child_manifest_source(
-            stage,
-            selected_provider_config.name.as_ref(),
-            selected_member_vid,
-            is_live_legacy_group,
-        );
-        is_stale_child_legacy_group = child_decision == super::legacy::StaleChildDecision::ReResolveBoundMember;
-        let stalker_url = effective_lookup_input.input_type.is_stalker().then(|| {
-            if is_stale_child_legacy_group {
-                StalkerManifestUrl::Resolve
-            } else {
-                stalker_manifest_url(stage, selected_provider_config.name.as_ref())
-            }
-        });
-        if stalker_url == Some(StalkerManifestUrl::Reject) {
-            debug_if_enabled!(
-                "HLS Stalker manifest token without matching origin rejected for selected provider {}",
-                sanitize_sensitive_info(&selected_provider_config.name)
-            );
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        let accept_requested_stream_url = stalker_url == Some(StalkerManifestUrl::Accept)
-            || match child_decision {
-                super::legacy::StaleChildDecision::Accept => match stage {
-                    HlsRequestStage::Variant { source: HlsManifestSource::Child, .. } => true,
-                    HlsRequestStage::Entry | HlsRequestStage::LegacyVariant | HlsRequestStage::Variant { .. } => false,
-                },
-                super::legacy::StaleChildDecision::ReResolveBoundMember => false,
-                super::legacy::StaleChildDecision::RejectNotFound => {
-                    let origin_provider = match stage {
-                        HlsRequestStage::Variant { origin_provider, .. } => origin_provider,
-                        _ => None,
-                    };
-                    debug_if_enabled!(
-                        "HLS child manifest from provider {} rejected for selected provider {}",
-                        sanitize_sensitive_info(origin_provider.unwrap_or("<unknown>")),
-                        sanitize_sensitive_info(&selected_provider_config.name)
-                    );
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-            };
-        let pinned_stalker_stream = (stalker_url == Some(StalkerManifestUrl::Resolve))
-            .then(|| {
-                let stream_ref = bound_member_info.as_ref().map_or(stream_ref.as_str(), |(_, _, member_ref, _)| {
-                    if member_ref.is_empty() {
-                        stream_ref.as_str()
-                    } else {
-                        member_ref.as_str()
-                    }
-                });
-                stalker_hls_stream(stream_ref, archive_reference.is_some())
-            })
-            .flatten();
-        let selected_stream = if stalker_url == Some(StalkerManifestUrl::Resolve) {
-            match pinned_stalker_stream {
-                Some((provider_id, kind)) => {
-                    resolve_stalker_stream_for_account(
-                        app_state,
-                        effective_lookup_input,
-                        &selected_provider_config.name,
-                        provider_id,
-                        kind,
-                        false,
-                    )
-                    .await
-                }
-                None => None,
-            }
-        } else if accept_requested_stream_url {
-            Some((Arc::clone(&selected_provider_config.name), url.clone()))
-        } else if let Some((member_vid, member_input, _, _)) = bound_member_info.as_ref() {
-            // A bound group member resolves its own playlist URL from the group record on every
-            // refresh. The sealed entry URL belongs to the member at entry time and cannot be
-            // mapped across inputs after a runtime member switch.
-            resolve_bound_group_member_stream(app_state, target, *member_vid, member_input, &selected_provider_config)
-                .await
-                .map(|stream_url| (Arc::clone(&selected_provider_config.name), stream_url))
-        } else {
-            select_provider_stream_url(
-                &url,
-                effective_lookup_input,
-                &selected_provider_config,
-                accept_requested_stream_url,
-                &app_state.app_config,
-            )
-            .await
-        };
-        let Some((_provider_name, stream_url)) = selected_stream else {
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        // A session that ended or switched accounts meanwhile must not be rebound.
-        let (session_headers, pinned_session_cookies) = app_state
-            .active_users
-            .provider_headers_and_cookie_store_for_session_identity(
-                &user.username,
-                &session.token,
-                session.identity(),
-                &stream_url,
-            )
-            .await;
-        if session_headers == tuliprox_session::SessionProviderHeaders::NoSession {
-            debug_if_enabled!(
-                "HLS session {} changed while resolving pinned provider {}",
-                tuliprox_core::model::session_token_for_log(&session.token),
-                sanitize_sensitive_info(&pinned_provider)
-            );
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        if session.provider.as_ref() == selected_provider_config.name.as_ref() {
-            session_cookie_store = pinned_session_cookies;
-            if let tuliprox_session::SessionProviderHeaders::Headers(session_headers) = session_headers {
-                replaced_cookie = Some(headers.get(axum::http::header::COOKIE).cloned());
-                append_user_session_provider_headers(&mut headers, &session_headers);
-            }
-        }
-        // The refresh may only land on the session this request resolved provider and URL for: a
-        // switch that published another provider or member while the request ran must not be
-        // overwritten by this request's older view. The fence is checked in the session write lock.
-        let session_refresh = app_state
-            .active_users
-            .create_user_session_checked(
-                crate::api::model::CreateUserSessionParams {
-                    user,
-                    session_token: &session.token,
-                    virtual_id,
-                    provider: &selected_provider_config.name,
-                    stream_url: &stream_url,
-                    addr: &fingerprint.addr,
-                    client_ip: &fingerprint.client_ip,
-                    connection_permission,
-                    connection_kind: session.connection_kind.or(connection_kind),
-                    socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                },
-                Some((session.identity(), session.member_binding.as_ref())),
-            )
-            .await;
-        let Some((session_token, post_refresh_identity)) = session_refresh else {
-            debug_if_enabled!(
-                "HLS session {} changed while resolving pinned provider {}; retrying",
-                tuliprox_core::model::session_token_for_log(&session.token),
-                sanitize_sensitive_info(&pinned_provider)
-            );
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let session_ttl_secs = get_hls_playback_ttl_secs(app_state, pinned_kind);
-        app_state.active_provider.refresh_adaptive_playback_lease(
-            &selected_provider_config.name,
-            &session_token,
-            pinned_kind,
-            session_ttl_secs,
-        );
-        let provider_binding_tag = app_state.active_provider.binding_tag_for_owner(&session_token);
-        (
-            stream_url.clone(),
-            Some(session_token),
-            None,
-            Some(selected_provider_config),
-            provider_binding_tag,
-            pinned_stalker_stream,
-            None,
-            None,
-            Some(post_refresh_identity),
-        )
-    } else if let Some(group) = entry_group {
-        let identity =
-            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
-        let user_session_token = hls_entry_user_session_token(
-            &identity,
-            fingerprint,
-            &user.username,
-            virtual_id,
-            session_token_hint,
-            archive_reference,
-        );
-        let playback_kind = hls_playback_kind(archive_reference, &url, Some(user_session_token.as_str()));
-        let hls_session_ttl_secs = get_hls_playback_ttl_secs(app_state, playback_kind);
-
-        let playback = group_playback_settings(app_state, target);
-        let now_ts = chrono::Utc::now().timestamp();
-        let mode =
-            archive_reference.map_or(SelectionMode::Live, |start_ts| SelectionMode::Archive { start_ts, now_ts });
-        let req = GroupSelectionRequest {
-            mode,
-            prefer: prefer_member,
-            only: fixed_member_index_for(app_state, &group, Some(fingerprint), Some(user_session_token.as_str())),
-            lease: Some(PlaybackLeaseRef::new(user_session_token.as_str(), playback_kind)),
-            allow_provider_grace: playback.allow_provider_grace,
-            bypass_maintenance: user.is_recording_proxy_user(),
-            ..GroupSelectionRequest::new(
-                target.name.as_str(),
-                &group,
-                playback.start,
-                &fingerprint.addr,
-                &user.username,
-                connection_priority_for_kind(user, fallback_connection_kind),
-                fallback_connection_kind,
-            )
-        };
-
-        let Ok((resolved, probed_manifest)) = super::group_start::resolve_checked_hls_group_entry(
-            app_state,
-            target,
-            Arc::clone(&group),
-            req,
-            req_headers,
-            true,
-            Some((&user.username, user_session_token.as_str())),
-            false,
-            fingerprint,
-        )
-        .await
-        else {
-            return hls_panel_provisioning_or_status_response(
-                app_state,
-                user,
-                input,
-                virtual_id,
-                original_hls_entry_path,
-                server_info.path.as_deref(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            )
-            .await;
-        };
-
-        let precomputed_user_agent_stream_index = probed_manifest.as_ref().and_then(|p| p.user_agent_stream_index);
-
-        let selected_provider_config =
-            resolved.acquired.handle.handle().and_then(|handle| handle.allocation.get_provider_config());
-        let allocated = selected_provider_config
-            .as_ref()
-            .map_or_else(|| Arc::clone(&resolved.member.input_name), |cfg| Arc::clone(&cfg.name));
-
-        let Some(member_url) = (if let Some(probed) = probed_manifest.as_ref() {
-            Some(probed.request_url.clone())
-        } else {
-            super::group_start::build_hls_group_member_origin_url(
-                app_state,
-                target,
-                &resolved.input,
-                &resolved.member,
-                &allocated,
-                selected_provider_config.as_ref(),
-            )
-            .await
-        }) else {
-            return hls_panel_provisioning_or_status_response(
-                app_state,
-                user,
-                input,
-                virtual_id,
-                original_hls_entry_path,
-                server_info.path.as_deref(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            )
-            .await;
-        };
-
-        let mut acquired_handle = resolved.acquired.handle;
-        let provider_handle = acquired_handle.take();
-
-        let provider_name = selected_provider_config
-            .as_ref()
-            .map_or_else(|| Arc::clone(&resolved.input.name), |cfg| Arc::clone(&cfg.name));
-
-        let session_token = app_state
-            .active_users
-            .create_user_session_with_playback_id(
-                crate::api::model::CreateUserSessionParams {
-                    user,
-                    session_token: &user_session_token,
-                    virtual_id,
-                    provider: &provider_name,
-                    stream_url: &member_url,
-                    addr: &fingerprint.addr,
-                    client_ip: &fingerprint.client_ip,
-                    connection_permission,
-                    connection_kind: Some(fallback_connection_kind),
-                    socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                },
-                playback_id,
-            )
-            .await;
-
-        let new_binding = MemberBinding {
-            group_vid: group.group_vid.get(),
-            member_vid: resolved.member.member_vid.get(),
-            member_index: resolved.acquired.index,
-            input_name: Arc::clone(&resolved.member.input_name),
-            member_title: Arc::clone(&resolved.member.title),
-            provider: Arc::clone(&provider_name),
-        };
-        app_state.active_users.bind_member(&user.username, &session_token, new_binding.clone()).await;
-        expected_binding = Some(new_binding);
-
-        app_state.active_provider.refresh_adaptive_playback_lease(
-            &provider_name,
-            &session_token,
-            playback_kind,
-            hls_session_ttl_secs,
-        );
-
-        bound_member_info = Some((
-            resolved.member.member_vid.get(),
-            Arc::clone(&resolved.input),
-            resolved.member.input_stream_id.to_string(),
-            resolved.acquired.half_open,
-        ));
-
-        debug_if_enabled!(
-                "API endpoint [HLS] create_session_fingerprint user={} virtual_id={virtual_id} (group) member_vid={} provider={} stream_url={}",
-                sanitize_sensitive_info(&user.username),
-                resolved.member.member_vid.get(),
-                selected_provider_config.as_ref().map_or("<unknown>", |provider| provider.name.as_ref()),
-                sanitize_sensitive_info(&member_url)
-            );
-
-        entry_url = member_url.clone();
-
-        let provider_binding_tag = provider_handle.as_ref().and_then(|handle| handle.binding_tag);
-        let pinned_stalker_stream = if resolved.input.input_type.is_stalker() {
-            Some((resolved.member.provider_id, stalker_stream_kind(resolved.member.cluster, resolved.member.item_type)))
-        } else {
-            None
-        };
-        (
-            member_url,
-            Some(session_token),
-            provider_handle,
-            selected_provider_config,
-            provider_binding_tag,
-            pinned_stalker_stream,
-            probed_manifest,
-            precomputed_user_agent_stream_index,
-            None,
-        )
-    } else {
-        // Append/shift catchup must keep an m3u-catchup session token even when shared HLS
-        // cache is off; otherwise rewritten segments register as LiveHls in the panel.
-        let identity =
-            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
-        let user_session_token = hls_entry_user_session_token(
-            &identity,
-            fingerprint,
-            &user.username,
-            virtual_id,
-            session_token_hint,
-            archive_reference,
-        );
-        let hls_session_owner = if hls_cache_enabled {
-            let session_key = HlsSessionKey::new(input.id, stream_context.stream_ref());
-            let proxy_session_id = build_proxy_session_id(&session_key, &app_state.get_encrypt_secret());
-            Some(build_hls_origin_session_owner(&proxy_session_id))
-        } else {
-            None
-        };
-        let session_owner = hls_session_owner.as_deref().unwrap_or(user_session_token.as_str());
-        // Archive playback keeps its own reconnect window semantics, so the lease must
-        // be classified as catchup rather than plain live HLS.
-        let playback_kind = hls_playback_kind(archive_reference, &url, Some(user_session_token.as_str()));
-        let hls_session_ttl_secs = get_hls_playback_ttl_secs(app_state, playback_kind);
-        let Some(reservation) = try_reserve_hls_entry_origin_account_for_redirect(
-            app_state,
-            fingerprint,
-            user,
-            input,
-            virtual_id,
-            &url,
-            &user_session_token,
-            session_owner,
-            playback_kind,
-            hls_session_ttl_secs,
-            connection_permission,
-            fallback_connection_kind,
-            true,
-            playback_id,
-            stalker_hls_stream(stream_context.stream_ref(), archive_reference.is_some()),
-        )
-        .await
-        else {
-            return hls_panel_provisioning_or_status_response(
-                app_state,
-                user,
-                input,
-                virtual_id,
-                original_hls_entry_path,
-                server_info.path.as_deref(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            )
-            .await;
-        };
-        debug_if_enabled!(
-            "API endpoint [HLS] create_session_fingerprint user={} virtual_id={virtual_id} provider={} stream_url={}",
-            sanitize_sensitive_info(&user.username),
-            reservation.selected_provider_config.as_ref().map_or("<unknown>", |provider| provider.name.as_ref()),
-            sanitize_sensitive_info(&reservation.request_url)
-        );
-        let provider_binding_tag = reservation.provider_handle.as_ref().and_then(|handle| handle.binding_tag);
-        (
-            reservation.request_url,
-            Some(reservation.session_token),
-            reservation.provider_handle,
-            reservation.selected_provider_config,
-            provider_binding_tag,
-            None,
-            None,
-            None,
-            None,
-        )
-    };
-
-    // The session as created or reserved above; manifest response cookies may only enter this
-    // binding, not one an account switch installed while the playlist downloaded.
-    let mut session_identity = match established_identity {
-        Some(identity) => Some(identity),
-        None => match session_token.as_deref() {
-            Some(token) => app_state.active_users.session_identity(&user.username, token).await,
-            None => None,
-        },
-    };
-    let provider_request_id = provider_handle.as_ref().and_then(|handle| handle.playback_request_id);
-    let selected_provider_name = selected_provider_config.as_ref().map(|cfg| Arc::clone(&cfg.name));
-    // A legacy failover-group session holds a member binding; the timeline rebase and the runtime
-    // switch apply only to its live media playlist polls.
-    let legacy_group_session = bound_member_info.is_some();
-    let base_url = server_info.get_base_url();
-
-    // The entry request already downloaded this playlist; serve it once to the immediate variant
-    // request when it is still bound to the same provider binding.
-    if matches!(stage, HlsRequestStage::Variant { source: HlsManifestSource::Entry, .. }) {
-        if let (Some(session_token), Some(provider)) = (session_token.as_deref(), selected_provider_name.as_deref()) {
-            if let Some(entry) = app_state
-                .hls
-                .playlist_handoff
-                .take(session_token, hls_url)
-                .filter(|entry| entry.matches(provider, provider_binding_tag))
-            {
-                app_state.connection_manager.release_provider_handle(provider_handle);
-                release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
-                    .await;
-                return hls_response(entry.content).into_response();
-            }
-        }
-    }
-
-    let (effective_virtual_id, effective_input, effective_stream_ref, half_open_guard) =
-        if let Some((m_vid, ref m_input, ref m_sref, guard)) = bound_member_info {
-            (m_vid, m_input.as_ref(), if m_sref.is_empty() { stream_ref.as_str() } else { m_sref.as_str() }, guard)
-        } else {
-            (virtual_id, input, stream_ref.as_str(), None)
-        };
-
-    let user_agent_stream_index = if let Some(stream_index) = precomputed_user_agent_stream_index {
-        Some(stream_index)
-    } else {
-        crate::api::api_utils::resolve_stream_user_agent_index(
-            app_state,
-            effective_input,
-            selected_provider_config.is_some(),
-            &user.username,
-            session_token.as_deref(),
-        )
-        .await
-    };
-    if let Some(stream_index) = user_agent_stream_index {
-        request::append_user_agent_stream_index(&mut headers, stream_index);
-        if let Some(session_token) = session_token.as_deref() {
-            app_state
-                .active_users
-                .set_user_agent_stream_index_if_absent(&user.username, session_token, stream_index)
-                .await;
-        }
-    }
-
-    // Playlist requests only need the chosen provider account to derive the URL and pin the session.
-    // Holding the provider slot until the first segment request causes stale active connections and
-    // breaks forced same-account reuse on the next HLS/Catchup stream request.
-    app_state.connection_manager.release_provider_handle(provider_handle);
-
-    // A segment failure of the bound member marked it failed; the next manifest poll switches
-    // without retrying the failed member. If another actor owns the timeline now (the switch
-    // published a new binding or is in flight elsewhere), this request's snapshot still resolves
-    // the failed member, so it answers with a retry instead of downloading that member's URL.
-    if is_live_hls && legacy_group_session && user_session.is_some_and(|session| session.member_failed_on_segment) {
-        if let (Some(session), Some(session_token)) = (user_session, session_token.as_deref()) {
-            match try_switch_legacy_hls_member(
-                app_state,
-                fingerprint,
-                user,
-                target,
-                &base_url,
-                req_headers,
-                session,
-                session_token,
-                FailureClass::Stream,
-                false,
-                fallback_connection_kind,
-            )
-            .await
-            {
-                LegacySwitchOutcome::Switched(response) => return response,
-                // The switch already published the new member binding (lost fence, stale plan, ended
-                // session) or another request holds the single-flight guard: this request's snapshot
-                // still resolves the OLD, failed member, so answer instead of downloading it.
-                LegacySwitchOutcome::SwitchInFlight => {
-                    release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
-                        .await;
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
-                LegacySwitchOutcome::RetrySame
-                | LegacySwitchOutcome::GiveUp
-                | LegacySwitchOutcome::Disabled
-                | LegacySwitchOutcome::Committed
-                | LegacySwitchOutcome::Cooldown { .. }
-                | LegacySwitchOutcome::MemberNotFound => {}
-            }
-        }
-    }
-
-    let mut master_route: Option<Arc<crate::model::ProxyRoute>> = None;
-    let mut download_result = if let Some(probed) = probed_manifest {
-        master_route = Some(Arc::clone(&probed.route));
-        Ok((probed.content, probed.response_url, probed.response_headers, probed.playlist_kind))
-    } else {
-        match download_classified_hls_manifest(
-            app_state,
-            effective_input,
-            selected_provider_name.as_deref(),
-            &request_url,
-            &headers,
-            session_cookie_store.clone(),
-        )
-        .await
-        {
-            Ok((manifest, route)) => {
-                master_route = route;
-                Ok(manifest)
-            }
-            Err(err) => Err(err),
-        }
-    };
-    // A cached Stalker link the portal no longer honors: resolve a fresh one for the pinned account, retry once.
-    if let (true, Some((provider_id, kind)), Some(provider)) =
-        (is_rejected_hls_manifest_download(&download_result), pinned_stalker_stream, selected_provider_name.as_ref())
-    {
-        if let Some((_, fresh_url)) =
-            resolve_stalker_stream_for_account(app_state, effective_input, provider, provider_id, kind, true).await
-        {
-            if fresh_url != request_url {
-                debug_if_enabled!(
-                    "HLS Stalker playlist rejected for pinned provider {}; retrying with a fresh link",
-                    sanitize_sensitive_info(provider)
-                );
-                request_url = fresh_url;
-                if let (Some(token), Some(identity)) = (session_token.as_deref(), session_identity) {
-                    if !app_state
-                        .active_users
-                        .update_current_session_stream_url(&user.username, token, identity, &request_url)
-                        .await
-                    {
-                        session_identity = None;
-                    }
-                }
-                // Headers and cookie store come from one read, so both belong to the same session.
-                let (fresh_headers, fresh_cookies) = match (session_token.as_deref(), session_identity) {
-                    (Some(token), Some(identity)) => {
-                        app_state
-                            .active_users
-                            .provider_headers_and_cookie_store_for_session_identity(
-                                &user.username,
-                                token,
-                                identity,
-                                &request_url,
-                            )
-                            .await
-                    }
-                    _ => (tuliprox_session::SessionProviderHeaders::NoSession, None),
-                };
-                // Only a request that already carries the session's cookies seeds its redirect jar with them.
-                if session_cookie_store.is_some() || replaced_cookie.is_some() {
-                    session_cookie_store = fresh_cookies;
-                }
-                // The session cookie was chosen for the old URL's host; re-read it for the fresh URL.
-                if let Some(prior_cookie) = replaced_cookie.take() {
-                    let fresh_headers = match &fresh_headers {
-                        tuliprox_session::SessionProviderHeaders::Headers(headers) => Some(headers),
-                        _ => None,
-                    };
-                    rebind_session_cookie(&mut headers, prior_cookie, fresh_headers);
-                }
-                download_result = match download_classified_hls_manifest(
-                    app_state,
-                    effective_input,
-                    selected_provider_name.as_deref(),
-                    &request_url,
-                    &headers,
-                    session_cookie_store.clone(),
-                )
-                .await
-                {
-                    Ok((manifest, route)) => {
-                        master_route = route;
-                        Ok(manifest)
-                    }
-                    Err(err) => Err(err),
-                };
-            }
-        }
-    }
-    let mut download_result = match download_result {
-        Ok((content, response_url, response_headers, playlist_kind)) => match playlist_kind {
-            // A refresh keeps its session on a malformed body; the player retries the playlist.
-            HlsPlaylistKind::Invalid if stage != HlsRequestStage::Entry => {
-                warn!("Upstream HLS refresh returned no playlist for virtual_id={virtual_id}; keeping session");
-                if let Some(session_token) = session_token.as_deref() {
-                    release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
-                        .await;
-                }
-                return StatusCode::BAD_GATEWAY.into_response();
-            }
-            HlsPlaylistKind::Invalid => {
-                Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "upstream response is not an HLS playlist"))
-            }
-            playlist_kind => Ok((content, response_url, response_headers, playlist_kind)),
-        },
-        Err(err) => Err(err),
-    };
-    if is_stale_child_legacy_group {
-        if let Ok((content, response_url, response_headers, HlsPlaylistKind::Master)) = &download_result {
-            let target_bandwidth = stream_context.known_bitrate_bps().map(u64::from);
-            // The served child replaces the master, but the master's cookies still belong to the
-            // provider session; both sets are persisted below.
-            let master_response_headers = response_headers.clone();
-            let master_route = master_route.clone();
-            download_result = super::legacy::resolve_stale_child_master_variant(
-                app_state,
-                effective_input,
-                master_route.as_deref(),
-                content,
-                response_url,
-                response_headers,
-                &headers,
-                session_cookie_store.as_deref(),
-                target_bandwidth,
-            )
-            .await
-            .map(|variant| super::legacy::merge_master_response_cookies(variant, &master_response_headers));
-        }
-    }
-    match download_result {
-        Ok((content, response_url, response_headers, playlist_kind)) => {
-            if let Some(guard) = half_open_guard {
-                app_state.member_health.record_success_with(guard);
-            }
-            let encrypt_secret = app_state.get_encrypt_secret();
-            // A live legacy group media playlist continues the client timeline and feeds the
-            // switch budget with every successful serve.
-            let mut rebase_props = None;
-            if legacy_group_session && is_live_hls && playlist_kind == HlsPlaylistKind::Media {
-                if let Some(session_token) = session_token.as_deref() {
-                    // Plan and commit the timeline under the session write lock, so a response built
-                    // from this request's snapshot cannot overwrite a commit made in between. The
-                    // snapshot's offset travels with its generation: a restart commit rewrites the
-                    // offset, so a window rank only makes sense against the offset it was fetched for.
-                    let observed_rebase = user_session.and_then(|session| session.legacy_rebase.as_ref());
-                    let observed_failure_generation =
-                        user_session.map_or(0, |session| session.member_failure_generation);
-                    let mut committed = false;
-                    // A legacy group session is always bound to a member; the update is fenced on
-                    // that binding and on the identity read for this request.
-                    if let (Some(identity), Some(expected_binding)) = (session_identity, expected_binding.as_ref()) {
-                        // The window facts are parsed before the session write lock: the scan must
-                        // not run while the global `ActiveUserManager` lock is held.
-                        let window = LegacyMediaWindow::parse(&content, playlist_kind);
-                        let playback = group_playback_settings(app_state, target);
-                        let has_segments = window.segment_count > 0;
-                        let update = app_state
-                            .active_users
-                            .commit_legacy_media_serve_if_bound(
-                                &user.username,
-                                session_token,
-                                identity,
-                                expected_binding,
-                                observed_failure_generation,
-                                |state, budget_slot| {
-                                    let plan = plan_legacy_rebase(state, window, playlist_kind, observed_rebase);
-                                    if playback.failover.enabled {
-                                        // Only a window that is served and contains segments counts
-                                        // as playback for the failover budget; an empty one is not data.
-                                        if matches!(plan, LegacyRebasePlan::Serve(_)) && has_segments {
-                                            budget_slot
-                                                .get_or_insert_with(|| FailoverBudget::new(&playback.failover))
-                                                .on_data(std::time::Instant::now());
-                                        }
-                                    } else {
-                                        *budget_slot = None;
-                                    }
-                                    plan
-                                },
-                                |plan| matches!(plan, LegacyRebasePlan::Serve(_)) && has_segments,
-                            )
-                            .await;
-                        if let Some(LegacyRebasePlan::Serve(props)) = update {
-                            rebase_props = props;
-                            committed = true;
-                        }
-                    }
-                    // Commit only onto the binding this manifest was fetched for. A concurrent
-                    // switch or rebind owns the timeline now; the player retries the playlist.
-                    if !committed {
-                        release_prepared_hls_manifest_session(
-                            app_state,
-                            &user.username,
-                            session_token,
-                            &fingerprint.addr,
-                        )
-                        .await;
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                }
-            }
-            let rewrite_hls_props = RewriteHlsProps {
-                secret: &encrypt_secret,
-                base_url: &base_url,
-                content: &content,
-                hls_url: response_url,
-                target_id: target.id,
-                virtual_id: effective_virtual_id,
-                input_id: effective_input.id,
-                user_token: session_token.as_deref(),
-                origin_provider: selected_provider_name.as_deref(),
-                origin_member_vid: legacy_group_session.then_some(effective_virtual_id),
-                playlist_kind: Some(playlist_kind),
-                rebase: rebase_props,
-            };
-            let hls_content = rewrite_hls(user, &rewrite_hls_props);
-            if let Some(session_token) = session_token.as_deref() {
-                let session_headers = extract_hls_provider_session_headers(&response_headers);
-                if let (false, Some(identity)) = (session_headers.is_empty(), session_identity) {
-                    app_state
-                        .active_users
-                        .update_current_session_provider_response_headers_from(
-                            &user.username,
-                            session_token,
-                            identity,
-                            &session_headers,
-                            &rewrite_hls_props.hls_url,
-                        )
-                        .await;
-                }
-                release_prepared_hls_manifest_session(app_state, &user.username, session_token, &fingerprint.addr)
-                    .await;
-            }
-            if let (HlsRequestStage::Entry, HlsPlaylistKind::Media, Some(session_token), Some(provider)) =
-                (stage, playlist_kind, session_token.as_deref(), selected_provider_name.as_ref())
-            {
-                if hls_media_playlist_wrap_enabled(app_state, target, effective_input, user) {
-                    let master = wrap_media_playlist(
-                        HlsMediaPlaylistWrap {
-                            app_state,
-                            user,
-                            base_url: &base_url,
-                            target_id: target.id,
-                            input: effective_input,
-                            virtual_id: effective_virtual_id,
-                            session_token,
-                            sealed_url: &entry_url,
-                            provider,
-                            binding_tag: provider_binding_tag,
-                            known_bitrate_bps: stream_context.known_bitrate_bps(),
-                            stream_ref: Some(effective_stream_ref),
-                        },
-                        hls_content,
-                    )
-                    .await;
-                    return hls_response(master).into_response();
-                }
-            }
-            hls_response(hls_content).into_response()
-        }
-        Err(err) => {
-            // A hard failure of the bound member switches a running legacy group playback to the
-            // next member and answers this poll with the rebased manifest.
-            if is_live_hls && legacy_group_session {
-                let class = super::group_start::classify_hls_download_error(&err);
-                if is_legacy_manifest_failover_class(class) {
-                    if let (Some(session), Some(session_token)) = (user_session, session_token.as_deref()) {
-                        match try_switch_legacy_hls_member(
-                            app_state,
-                            fingerprint,
-                            user,
-                            target,
-                            &base_url,
-                            req_headers,
-                            session,
-                            session_token,
-                            class,
-                            true,
-                            fallback_connection_kind,
-                        )
-                        .await
-                        {
-                            LegacySwitchOutcome::Switched(response) => return response,
-                            // Another actor owns the timeline now, or the budget refuses to reuse the
-                            // same member: this request's snapshot resolves a member it may not
-                            // download, so answer with a retry instead.
-                            LegacySwitchOutcome::RetrySame | LegacySwitchOutcome::SwitchInFlight => {
-                                release_prepared_hls_manifest_session(
-                                    app_state,
-                                    &user.username,
-                                    session_token,
-                                    &fingerprint.addr,
-                                )
-                                .await;
-                                return StatusCode::BAD_GATEWAY.into_response();
-                            }
-                            LegacySwitchOutcome::GiveUp
-                            | LegacySwitchOutcome::Disabled
-                            | LegacySwitchOutcome::Committed
-                            | LegacySwitchOutcome::Cooldown { .. }
-                            | LegacySwitchOutcome::MemberNotFound => {}
-                        }
-                    }
-                }
-            }
-            if let Some(guard) = half_open_guard {
-                app_state.member_health.record_classified_failure_with(
-                    guard,
-                    FailureClass::Stream,
-                    std::time::Instant::now(),
-                );
-            }
-            error!("Failed to download m3u8: {}", request::text_response_error_log_label(&err));
-            if let Some(session_token) = session_token.as_deref() {
-                terminate_failed_hls_manifest_session(
-                    app_state,
-                    &user.username,
-                    session_token,
-                    selected_provider_name.as_ref(),
-                    provider_binding_tag,
-                    provider_request_id,
-                )
-                .await;
-            }
-
+        return Err(Box::new(
             hls_custom_video_manifest_response(
                 app_state,
                 user,
-                CustomVideoStreamType::ChannelUnavailable,
-                StatusCode::NOT_FOUND,
+                CustomVideoStreamType::Maintenance,
+                StatusCode::SERVICE_UNAVAILABLE,
             )
-            .await
-        }
+            .await,
+        ));
     }
+    Ok(())
 }
 
 /// Whether a legacy manifest download failure triggers a runtime member switch: stream errors
@@ -2478,25 +3440,25 @@ mod playback_provider_tests {
         let solis_hits_before = env.origin_hits("solis");
         let korath_hits_before = env.origin_hits("korath");
 
-        let response = handle_hls_stream_request(
-            &fingerprint,
-            &env.app_state,
-            &user,
-            &env.target,
-            session.as_ref(),
-            None,
-            "http://127.0.0.1/solis/child.m3u8",
-            None,
-            stream_source.stream_context,
-            &korath_input,
-            &HeaderMap::new(),
-            shared::model::UserConnectionPermission::Allowed,
-            None,
-            "/iptv/hls/viewer/secret/live/1.m3u8",
-            solis_child_stage,
-            None,
-            false,
-        )
+        let response = handle_hls_stream_request(HlsStreamRequest {
+            fingerprint: &fingerprint,
+            app_state: &env.app_state,
+            user: &user,
+            target: &env.target,
+            user_session: session.as_ref(),
+            session_token_hint: None,
+            hls_url: "http://127.0.0.1/solis/child.m3u8",
+            archive_reference: None,
+            stream_context: stream_source.stream_context,
+            input: &korath_input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: None,
+            original_hls_entry_path: "/iptv/hls/viewer/secret/live/1.m3u8",
+            stage: solis_child_stage,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response();
 
@@ -2526,25 +3488,25 @@ mod playback_provider_tests {
         )
         .await
         .expect("non group source");
-        let non_group_response = handle_hls_stream_request(
-            &fingerprint,
-            &env.app_state,
-            &user,
-            &env.target,
-            None,
-            None,
-            "http://127.0.0.1/solis/child.m3u8",
-            None,
-            non_group_source.stream_context,
-            &korath_input,
-            &HeaderMap::new(),
-            shared::model::UserConnectionPermission::Allowed,
-            None,
-            "/iptv/hls/viewer/secret/live/1.m3u8",
-            solis_child_stage,
-            None,
-            false,
-        )
+        let non_group_response = handle_hls_stream_request(HlsStreamRequest {
+            fingerprint: &fingerprint,
+            app_state: &env.app_state,
+            user: &user,
+            target: &env.target,
+            user_session: None,
+            session_token_hint: None,
+            hls_url: "http://127.0.0.1/solis/child.m3u8",
+            archive_reference: None,
+            stream_context: non_group_source.stream_context,
+            input: &korath_input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: None,
+            original_hls_entry_path: "/iptv/hls/viewer/secret/live/1.m3u8",
+            stage: solis_child_stage,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response();
         assert_eq!(non_group_response.status(), StatusCode::NOT_FOUND);
@@ -2620,25 +3582,25 @@ mod playback_provider_tests {
         // Expands at the call site so each request borrows the session snapshot it was given.
         macro_rules! request {
             ($session:expr, $stage:expr) => {
-                handle_hls_stream_request(
-                    &fingerprint,
-                    &env.app_state,
-                    &user,
-                    &env.target,
-                    $session,
-                    None,
-                    &sealed_child_url,
-                    None,
-                    stream_source.stream_context.clone(),
-                    &korath_input,
-                    &empty_headers,
-                    shared::model::UserConnectionPermission::Allowed,
-                    None,
-                    "/iptv/hls/viewer/secret/live/1.m3u8",
-                    $stage,
-                    None,
-                    false,
-                )
+                handle_hls_stream_request(HlsStreamRequest {
+                    fingerprint: &fingerprint,
+                    app_state: &env.app_state,
+                    user: &user,
+                    target: &env.target,
+                    user_session: $session,
+                    session_token_hint: None,
+                    hls_url: &sealed_child_url,
+                    archive_reference: None,
+                    stream_context: stream_source.stream_context.clone(),
+                    input: &korath_input,
+                    req_headers: &empty_headers,
+                    connection_permission: shared::model::UserConnectionPermission::Allowed,
+                    connection_kind: None,
+                    original_hls_entry_path: "/iptv/hls/viewer/secret/live/1.m3u8",
+                    stage: $stage,
+                    entry_identity: None,
+                    is_head: false,
+                })
                 .await
                 .into_response()
             };
@@ -2773,25 +3735,25 @@ mod playback_provider_tests {
         let solis_hits_before = env.origin_hits("solis");
         let korath_hits_before = env.origin_hits("korath");
 
-        let response = handle_hls_stream_request(
-            &fingerprint,
-            &env.app_state,
-            &user,
-            &env.target,
-            session.as_ref(),
-            None,
-            "http://127.0.0.1/solis/child.m3u8",
-            None,
-            stream_source.stream_context,
-            &korath_input,
-            &HeaderMap::new(),
-            shared::model::UserConnectionPermission::Allowed,
-            None,
-            "/iptv/hls/viewer/secret/live/1.m3u8",
-            solis_child_stage,
-            None,
-            false,
-        )
+        let response = handle_hls_stream_request(HlsStreamRequest {
+            fingerprint: &fingerprint,
+            app_state: &env.app_state,
+            user: &user,
+            target: &env.target,
+            user_session: session.as_ref(),
+            session_token_hint: None,
+            hls_url: "http://127.0.0.1/solis/child.m3u8",
+            archive_reference: None,
+            stream_context: stream_source.stream_context,
+            input: &korath_input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: None,
+            original_hls_entry_path: "/iptv/hls/viewer/secret/live/1.m3u8",
+            stage: solis_child_stage,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response();
 
@@ -2837,25 +3799,25 @@ mod playback_provider_tests {
         )
         .await
         .expect("non group source");
-        let non_group_response = handle_hls_stream_request(
-            &fingerprint,
-            &env.app_state,
-            &user,
-            &env.target,
-            non_group_session.as_ref(),
-            None,
-            "http://127.0.0.1/solis/child.m3u8",
-            None,
-            non_group_source.stream_context,
-            &korath_input,
-            &HeaderMap::new(),
-            shared::model::UserConnectionPermission::Allowed,
-            None,
-            "/iptv/hls/viewer/secret/live/1.m3u8",
-            solis_child_stage,
-            None,
-            false,
-        )
+        let non_group_response = handle_hls_stream_request(HlsStreamRequest {
+            fingerprint: &fingerprint,
+            app_state: &env.app_state,
+            user: &user,
+            target: &env.target,
+            user_session: non_group_session.as_ref(),
+            session_token_hint: None,
+            hls_url: "http://127.0.0.1/solis/child.m3u8",
+            archive_reference: None,
+            stream_context: non_group_source.stream_context,
+            input: &korath_input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: None,
+            original_hls_entry_path: "/iptv/hls/viewer/secret/live/1.m3u8",
+            stage: solis_child_stage,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response();
         assert_eq!(non_group_response.status(), StatusCode::NOT_FOUND);
@@ -3535,25 +4497,25 @@ mod legacy_rebase_tests {
             origin_member_vid: None,
         };
 
-        let response = handle_hls_stream_request(
-            &fingerprint,
-            &env.app_state,
-            &user,
-            &env.target,
-            session.as_ref(),
-            None,
-            "http://127.0.0.1/solis/child.m3u8",
-            None,
-            stream_source.stream_context,
-            &korath_input,
-            &HeaderMap::new(),
-            shared::model::UserConnectionPermission::Allowed,
-            None,
-            "/iptv/hls/viewer/secret/live/1.m3u8",
-            solis_child_stage,
-            None,
-            false,
-        )
+        let response = handle_hls_stream_request(HlsStreamRequest {
+            fingerprint: &fingerprint,
+            app_state: &env.app_state,
+            user: &user,
+            target: &env.target,
+            user_session: session.as_ref(),
+            session_token_hint: None,
+            hls_url: "http://127.0.0.1/solis/child.m3u8",
+            archive_reference: None,
+            stream_context: stream_source.stream_context,
+            input: &korath_input,
+            req_headers: &HeaderMap::new(),
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: None,
+            original_hls_entry_path: "/iptv/hls/viewer/secret/live/1.m3u8",
+            stage: solis_child_stage,
+            entry_identity: None,
+            is_head: false,
+        })
         .await
         .into_response();
 

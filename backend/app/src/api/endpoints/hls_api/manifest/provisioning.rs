@@ -19,7 +19,7 @@ use crate::{
             hls_virtual_entry_redirect_response, is_custom_video_stream_enabled, start_hls_panel_provisioning_once,
             try_hls_panel_provisioning_manifest_response, AppState, CustomVideoStreamType,
             HlsPanelProvisioningRedirectPaths, HlsProvisioningStatus, PlaybackLeaseRef,
-            ProviderConfig as RuntimeProviderConfig, ProviderHandle, TransportStreamBuffer,
+            ProviderConfig as RuntimeProviderConfig, TransportStreamBuffer,
         },
         panel_api::can_provision_on_exhausted,
     },
@@ -38,11 +38,12 @@ use tuliprox_hls::api::{
     OriginSegmentKey, SegmentCacheKey, SegmentCacheStatus, SegmentEntry, HLS_PROVISIONING_GAP_ORIGIN_EPOCH,
     HLS_PROVISIONING_ORIGIN_EPOCH, HLS_PROVISIONING_SEGMENT_DURATION_MS, HLS_PROVISIONING_TARGET_DURATION_SECS,
 };
+use tuliprox_session::ManagedProviderHandle;
 
 pub(in crate::api::endpoints::hls_api) struct HlsEntryOriginAccountReservation {
     pub(in crate::api::endpoints::hls_api) request_url: String,
     pub(in crate::api::endpoints::hls_api) session_token: String,
-    pub(in crate::api::endpoints::hls_api) provider_handle: Option<ProviderHandle>,
+    pub(in crate::api::endpoints::hls_api) provider_handle: Option<ManagedProviderHandle>,
     pub(in crate::api::endpoints::hls_api) selected_provider_config: Option<Arc<RuntimeProviderConfig>>,
 }
 
@@ -74,9 +75,12 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_entry_origin_acc
         connection_kind,
         Some(PlaybackLeaseRef::new(session_owner, playback_kind)),
     )?;
+    let selected_config = provider_handle.allocation.get_provider_config();
+    // A client that leaves during one of the awaits below must not keep the slot.
+    let provider_handle = ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), provider_handle);
 
-    let Some(provider_config) = provider_handle.allocation.get_provider_config() else {
-        app_state.connection_manager.release_provider_handle(Some(provider_handle));
+    let Some(provider_config) = selected_config else {
+        app_state.connection_manager.release_managed_provider_handle(Some(provider_handle));
         return None;
     };
     // A Stalker link is account-bound: resolve a fresh one for the allocated account.
@@ -92,7 +96,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_entry_origin_acc
         select_provider_stream_url(request_url, input, &provider_config, false, &app_state.app_config).await
     };
     let Some((_provider_name, stream_url)) = selected_stream else {
-        app_state.connection_manager.release_provider_handle(Some(provider_handle));
+        app_state.connection_manager.release_managed_provider_handle(Some(provider_handle));
         return None;
     };
 
@@ -288,7 +292,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
         return false;
     };
 
-    app_state.connection_manager.release_provider_handle(reservation.provider_handle);
+    app_state.connection_manager.release_managed_provider_handle(reservation.provider_handle);
     true
 }
 

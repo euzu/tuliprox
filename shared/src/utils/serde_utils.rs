@@ -393,7 +393,11 @@ where
 {
     Value::deserialize(deserializer).map(|v| match v {
         Value::String(value) => Some(vec![value.intern()]),
-        Value::Array(value) => Some(value_to_string_array(&value)),
+        Value::Array(value) => {
+            let mut values = value_to_string_array(&value);
+            values.shrink_to_fit();
+            Some(values)
+        }
         _ => None,
     })
 }

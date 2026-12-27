@@ -25,6 +25,23 @@ use tuliprox_core::{
 };
 use tuliprox_repository::get_input_storage_path;
 
+/// Takes a worker off the list when its task ends, also when it panics: a queue nobody reads must not stay listed.
+/// A newer worker of the same input is left alone.
+pub(super) struct WorkerRegistration {
+    pub(super) workers: Arc<DashMap<Arc<str>, InputWorkerContext>>,
+    pub(super) input_name: Arc<str>,
+    pub(super) worker_id: u64,
+    pub(super) queue_changed: Arc<super::queue_view::QueueChangeSignal>,
+}
+
+impl Drop for WorkerRegistration {
+    fn drop(&mut self) {
+        if MetadataUpdateManager::remove_worker_context_if_id(&self.workers, &self.input_name, self.worker_id) {
+            self.queue_changed.bump();
+        }
+    }
+}
+
 impl TaskKey {
     pub fn from_task(task: &UpdateTask) -> Self {
         match task {
@@ -94,7 +111,7 @@ pub(super) enum SubmitTaskResult {
 impl MetadataUpdateManager {
     pub fn new(cancel_token: CancellationToken) -> Self {
         Self {
-            workers: DashMap::new(),
+            workers: Arc::new(DashMap::new()),
             worker_lifecycle_lock: ParkingMutex::new(()),
             is_shutdown_flag: AtomicBool::new(false),
             ctx: tokio::sync::Mutex::new(None),
@@ -364,17 +381,15 @@ impl MetadataUpdateManager {
             };
 
             if let Some((worker_id, worker)) = worker_to_spawn {
-                let workers_ref = self.workers.clone();
-                let input_name_for_cleanup = input_name.clone();
+                let registration = WorkerRegistration {
+                    workers: Arc::clone(&self.workers),
+                    input_name: input_name.clone(),
+                    worker_id,
+                    queue_changed: Arc::clone(&self.queue_changed),
+                };
                 self.spawn(async move {
+                    let _registration = registration;
                     worker.run().await;
-
-                    // Cleanup only if this exact worker context is still active.
-                    if let Entry::Occupied(entry) = workers_ref.entry(input_name_for_cleanup.clone()) {
-                        if entry.get().worker_id == worker_id {
-                            entry.remove();
-                        }
-                    }
                 });
             }
 

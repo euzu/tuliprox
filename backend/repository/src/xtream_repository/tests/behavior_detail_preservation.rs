@@ -238,14 +238,14 @@ fn preserve_details_propagates_staging_batch_write_failure() {
     let error = preserve_details_with_injected_operation_failure(
         &paths.published_database,
         &paths.staging_database,
-        DetailPreservationOperation::BatchWrite,
+        DetailPreservationOperation::Update,
     )
     .expect_err("a staging batch write failure must fail the merge");
     let message = error.to_string();
 
-    assert!(message.contains("Failed to update staging Xtream tree"));
+    assert!(message.contains("Failed to preserve details in staging Xtream tree"));
     assert!(message.contains(&paths.staging_database.display().to_string()));
-    assert!(message.contains("injected BatchWrite failure"));
+    assert!(message.contains("injected Update failure"));
 }
 
 #[test]

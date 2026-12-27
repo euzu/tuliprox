@@ -5,7 +5,7 @@ use super::{
     hls_manifest_channel_unavailable_response_for_username, is_live_hls_session_token,
     legacy_hls_route_allowed_with_cache, looks_like_archive_media_path, m3u_archive_epg_reference_ts,
     recreate_hls_session_from_token, resolve_m3u_archive_reference, ApiStreamContext, HlsApiPathParams,
-    HlsEntryStreamContext, HlsRequestStage, HlsResolvedVirtualSource,
+    HlsEntryStreamContext, HlsRequestStage, HlsResolvedVirtualSource, HlsStreamRequest,
 };
 use crate::{
     api::{
@@ -598,25 +598,25 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
                 Err(status) => return status.into_response(),
             };
             let original_hls_entry_path = build_virtual_hls_entry_path(&target, &input, &user, virtual_id);
-            return handle_hls_stream_request(
-                &fingerprint,
-                &app_state,
-                &user,
-                &target,
-                Some(session),
-                None,
-                &session.stream_url,
+            return handle_hls_stream_request(HlsStreamRequest {
+                fingerprint: &fingerprint,
+                app_state: &app_state,
+                user: &user,
+                target: &target,
+                user_session: Some(session),
+                session_token_hint: None,
+                hls_url: &session.stream_url,
                 archive_reference,
-                source.stream_context,
-                &input,
-                &req_headers,
+                stream_context: source.stream_context,
+                input: &input,
+                req_headers: &req_headers,
                 connection_permission,
                 connection_kind,
-                &original_hls_entry_path,
-                manifest_stage,
-                lookup_identity.as_ref(),
+                original_hls_entry_path: &original_hls_entry_path,
+                stage: manifest_stage,
+                entry_identity: lookup_identity.as_ref(),
                 is_head,
-            )
+            })
             .await
             .into_response();
         }

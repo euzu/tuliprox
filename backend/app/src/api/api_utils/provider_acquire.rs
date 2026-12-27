@@ -5,8 +5,8 @@ use super::{
     failover_group::{
         acquire_group_member, excluded_members, fixed_member_index_for, group_playback_settings, group_representative,
         group_shared_key, open_failure_class, open_group_member, reserved_group_member,
-        shared_group_plays_other_member, wait_for_user_capacity, GroupOpenRequest, GroupSelectionFailure,
-        GroupSelectionRequest, OpenedGroupMember, PlaybackSource, ProbedPayload,
+        shared_group_plays_other_member, wait_for_user_capacity, AcquiredMember, GroupOpenRequest,
+        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, PlaybackSource, ProbedPayload,
     },
     failover_group_runtime::{GroupFailoverContext, GroupFailoverDriver, GroupFailoverStream},
     get_session_reservation_ttl_secs, get_stream_options, is_socket_bound_playback_session, is_stream_share_enabled,
@@ -16,7 +16,8 @@ use super::{
     resolve_xtream_vod_provider_url, select_provider_stream_url, should_pin_provider_for_session, stalker_stream_kind,
     stream_admission_rejected_response, try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload,
     ConnectFailedAttempt, DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass,
-    SessionActivationRequest, StreamResponseMode, StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
+    SessionActivationRequest, StreamMeteringConfig, StreamOptions, StreamResponseMode, StreamingAcquireOptions,
+    LEASE_EXPIRY_RECHECK_FLOOR,
 };
 use crate::{
     api::model::{
@@ -458,1106 +459,1561 @@ pub(super) async fn release_unbound_unless_kept(
         .await;
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::fn_params_excessive_bools)]
-pub(crate) async fn stream_response_with_provider_handle(
-    fingerprint: &Fingerprint,
-    app_state: &Arc<AppState>,
-    session_token: &str,
-    request_class: Option<PlaybackRequestClass>,
-    mut stream_channel: StreamChannel,
-    source: PlaybackSource<'_>,
-    pinned_provider: Option<&Arc<str>>,
-    req_headers: &HeaderMap,
-    target: &Arc<ConfigTarget>,
-    user: &ProxyUserCredentials,
+/// Borrowed arguments of one provider stream request.
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct ProviderStreamRequest<'a> {
+    pub(crate) fingerprint: &'a Fingerprint,
+    pub(crate) app_state: &'a Arc<AppState>,
+    pub(crate) session_token: &'a str,
+    pub(crate) request_class: Option<PlaybackRequestClass>,
+    pub(crate) stream_channel: StreamChannel,
+    pub(crate) source: PlaybackSource<'a>,
+    pub(crate) pinned_provider: Option<&'a Arc<str>>,
+    pub(crate) req_headers: &'a HeaderMap,
+    pub(crate) target: &'a Arc<ConfigTarget>,
+    pub(crate) user: &'a ProxyUserCredentials,
+    pub(crate) connection_permission: UserConnectionPermission,
+    pub(crate) connection_kind: crate::api::model::ConnectionKind,
+    pub(crate) allow_exhausted_shared_reconnect: bool,
+    pub(crate) grace_mode: Option<crate::api::model::GraceMode>,
+    pub(crate) preacquired_provider_handle: Option<tuliprox_session::ManagedProviderHandle>,
+    pub(crate) join_shared: bool,
+    pub(crate) is_free_join: bool,
+    pub(crate) dedicated: bool,
+    pub(crate) is_head: bool,
+}
+
+/// Request facts derived once and then carried through the phases.
+#[allow(clippy::struct_excessive_bools)]
+struct ProviderStreamDerived<'a> {
+    initial_input: Arc<ConfigInput>,
+    shared_lookup_key: Cow<'a, str>,
+    virtual_id: u32,
+    item_type: PlaylistItemType,
+    buffer_cluster: shared::model::XtreamCluster,
+    playback_extension: Option<&'a str>,
+    socket_bound: bool,
+    playback_id: Option<&'a str>,
+    activation: super::activation::PlaybackActivationResult,
+    keep_session: bool,
+    grace_mode: Option<crate::api::model::GraceMode>,
     connection_permission: UserConnectionPermission,
     connection_kind: crate::api::model::ConnectionKind,
-    allow_exhausted_shared_reconnect: bool,
-    grace_mode: Option<crate::api::model::GraceMode>,
-    preacquired_provider_handle: Option<tuliprox_session::ManagedProviderHandle>,
-    join_shared: bool,
-    is_free_join: bool,
-    dedicated: bool,
-    is_head: bool,
+    allow_shared_reuse: bool,
+    share_stream: bool,
+    shared_lock: Option<crate::utils::FileWriteGuard>,
+    placeholder_identity: Option<tuliprox_session::SessionIdentity>,
+    bound_member: Option<tuliprox_session::MemberBinding>,
+    recording_slot: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+
+/// The stream one provider open produced, before the response is built.
+struct OpenedStream {
+    stream_details: crate::api::model::StreamDetails,
+    input: Arc<ConfigInput>,
+    stream_url: Arc<str>,
+    stream_channel: StreamChannel,
+    group_runtime: Option<(Arc<tuliprox_repository::FailoverGroupRecord>, usize, shared::model::FailoverGroupPlayback)>,
+    group_burst_secs: Option<u64>,
+}
+
+/// State the response build carries from the shared-stream reservation to the body.
+struct PreparedStream {
+    is_stream_shared: bool,
+    pending_shared_cleanup: Option<tuliprox_session::PendingSharedSubscriberCleanup>,
+    metering: StreamMeteringConfig,
+    provider_handle: Option<tuliprox_session::ManagedProviderHandle>,
+    burst_secs: u64,
+    group_failover: Option<GroupFailoverDriver>,
+    open_failure: Option<FailureClass>,
+    should_pin_provider: bool,
+    user_agent_stream_index: Option<u64>,
+    created_media_session: Option<(tuliprox_session::SessionIdentity, u64)>,
+    adopted_media_version: Option<u64>,
+}
+
+/// Response of a phase helper that stops the request early, with its failure class.
+type EarlyStreamOutcome<T> = Result<T, Box<StreamPlaybackOutcome>>;
+
+/// Admits the user session, allocates a provider connection and builds the client stream response.
+pub(crate) async fn stream_response_with_provider_handle(
+    mut request: ProviderStreamRequest<'_>,
 ) -> StreamPlaybackOutcome {
-    if let PlaybackSource::Single { input, .. } = &source {
-        if blocks_new_playback(app_state, input, user, preacquired_provider_handle.is_some()) {
+    if let PlaybackSource::Single { input, .. } = &request.source {
+        if blocks_new_playback(request.app_state, input, request.user, request.preacquired_provider_handle.is_some()) {
             return StreamPlaybackOutcome::failure(
                 maintenance_rejection_response(
-                    app_state,
-                    fingerprint,
-                    user,
-                    stream_channel,
+                    request.app_state,
+                    request.fingerprint,
+                    request.user,
+                    request.stream_channel,
                     input,
-                    req_headers,
+                    request.req_headers,
                     false,
-                    is_head,
+                    request.is_head,
                 )
                 .await,
                 FailureClass::Stream,
             );
         }
     }
-    let _transition_guard = app_state.active_users.acquire_playback_transition(&user.username, session_token).await;
+    let mut preacquired_provider_handle = request.preacquired_provider_handle.take();
+    let _transition_guard =
+        request.app_state.active_users.acquire_playback_transition(&request.user.username, request.session_token).await;
 
-    if let PlaybackSource::Group { group, .. } = &source {
-        stream_channel.group_virtual_id = Some(group.group_vid.get());
+    if let PlaybackSource::Group { group, .. } = &request.source {
+        request.stream_channel.group_virtual_id = Some(group.group_vid.get());
     }
-
-    // A group stands in with its first resolvable member until the selection below picks one.
-    let (initial_input, initial_stream_url): (Arc<ConfigInput>, Cow<'_, str>) = match &source {
-        PlaybackSource::Single { input, stream_url } => (Arc::clone(input), Cow::Borrowed(*stream_url)),
-        PlaybackSource::Group { group, .. } => {
-            let Some((input, url)) = group_representative(app_state, group) else {
-                app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
-                    target_id: target.id,
-                    group_vid: group.group_vid.get(),
-                });
-                return StreamPlaybackOutcome::failure(
-                    create_custom_video_stream_response(
-                        &app_state.provider_stream_ctx(),
-                        &fingerprint.addr,
-                        CustomVideoStreamType::ChannelUnavailable,
-                    )
-                    .into_response(),
-                    FailureClass::Capacity,
-                );
-            };
-            (input, Cow::Borrowed(url))
-        }
+    let mut derived = match derive_provider_stream_request(&request).await {
+        Ok(derived) => derived,
+        Err(outcome) => return *outcome,
     };
+    if let Err(outcome) = join_existing_shared_stream(&request, &mut derived).await {
+        return *outcome;
+    }
+    if let Err(outcome) = check_provider_stream_admission(&request, &derived).await {
+        return *outcome;
+    }
+    if let Err(outcome) = resolve_group_grace_hold(&request, &mut derived).await {
+        return *outcome;
+    }
+    let stream_options = get_stream_options(&request.app_state.app_config, StreamResponseMode::Stream);
+    let mut opened =
+        match open_provider_stream(&request, &mut preacquired_provider_handle, &mut derived, &stream_options).await {
+            Ok(opened) => opened,
+            Err(outcome) => return *outcome,
+        };
+    opened = match probe_catchup_stream(&request, &derived, opened).await {
+        Ok(opened) => opened,
+        Err(outcome) => return *outcome,
+    };
+
+    // When no provider stream is available, still create an ActiveClientStream if a grace period
+    // needs to resolve (provider-grace with hold_stream, or user-grace). The grace task will
+    // determine the correct mode (UserExhausted / ProviderExhausted / Inner) and serve the
+    // appropriate custom video or terminate cleanly.
+    let deferred_grace_hold_stream = opened.stream_details.has_deferred_provider_open()
+        || derived.connection_permission == UserConnectionPermission::GracePeriod;
+    if opened.stream_details.has_stream() || deferred_grace_hold_stream {
+        build_open_stream_response(&request, &mut derived, &stream_options, opened).await
+    } else {
+        no_stream_outcome(&request, &derived, opened).await
+    }
+}
+
+async fn derive_provider_stream_request<'a>(
+    request: &'a ProviderStreamRequest<'a>,
+) -> EarlyStreamOutcome<ProviderStreamDerived<'a>> {
+    // A group stands in with its first resolvable member until the selection below picks one.
+    let (initial_input, initial_stream_url, initial_url): (Arc<ConfigInput>, Cow<'a, str>, &'a str) =
+        match &request.source {
+            PlaybackSource::Single { input, stream_url } => (Arc::clone(input), Cow::Borrowed(*stream_url), stream_url),
+            PlaybackSource::Group { group, .. } => {
+                let Some((input, url)) = group_representative(request.app_state, group) else {
+                    request.app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
+                        target_id: request.target.id,
+                        group_vid: group.group_vid.get(),
+                    });
+                    return Err(Box::new(StreamPlaybackOutcome::failure(
+                        create_custom_video_stream_response(
+                            &request.app_state.provider_stream_ctx(),
+                            &request.fingerprint.addr,
+                            CustomVideoStreamType::ChannelUnavailable,
+                        )
+                        .into_response(),
+                        FailureClass::Capacity,
+                    )));
+                };
+                (input, Cow::Borrowed(url), url)
+            }
+        };
 
     let request_log_stream_url = resolve_request_url_for_logging(&initial_input, &initial_stream_url);
     if log_enabled!(log::Level::Trace) {
         trace!("Try to open stream {}", sanitize_sensitive_info(request_log_stream_url.as_ref()));
     }
 
-    let virtual_id = stream_channel.client_virtual_id();
-    let item_type = stream_channel.item_type;
-    let buffer_cluster = stream_channel.cluster;
-    let playback_extension = extract_extension_from_url(&initial_stream_url);
+    let virtual_id = request.stream_channel.client_virtual_id();
+    let item_type = request.stream_channel.item_type;
+    let buffer_cluster = request.stream_channel.cluster;
+    let playback_extension = extract_extension_from_url(initial_url);
     let socket_bound = is_socket_bound_playback_session(item_type, playback_extension);
-    let playback_id = super::effective_playback_id_for_user(&app_state.app_config.config.load(), user, req_headers);
-    let mut connection_permission = connection_permission;
-    let mut connection_kind = connection_kind;
+    let playback_id = super::effective_playback_id_for_user(
+        &request.app_state.app_config.config.load(),
+        request.user,
+        request.req_headers,
+    );
     let activation = activate_session_before_stream_open_with_playback_id(
-        app_state,
+        request.app_state,
         SessionActivationRequest {
-            fingerprint,
+            fingerprint: request.fingerprint,
             input: &initial_input,
-            user,
-            session_token,
-            request_class,
+            user: request.user,
+            session_token: request.session_token,
+            request_class: request.request_class,
             virtual_id: VirtualId::new(virtual_id),
             item_type,
             stream_url: &initial_stream_url,
-            connection_permission,
-            connection_kind,
-            granted_grace_mode: grace_mode,
+            connection_permission: request.connection_permission,
+            connection_kind: request.connection_kind,
+            granted_grace_mode: request.grace_mode,
             socket_bound,
         },
         playback_id,
     )
     .await;
     // The version is no proof of ownership: an activation also bumps it on a session it only reuses.
-    let keep_session = is_head && !activation.placeholder_created;
-    let grace_mode = activation.grace_mode.or(grace_mode);
-    connection_permission = activation.admission.permission();
-    connection_kind = activation.admission.kind().unwrap_or(connection_kind);
+    let keep_session = request.is_head && !activation.placeholder_created;
+    let grace_mode = activation.grace_mode.or(request.grace_mode);
+    let connection_permission = activation.admission.permission();
+    let connection_kind = activation.admission.kind().unwrap_or(request.connection_kind);
 
     // A recording whose headers change the upstream request must neither join nor publish a share.
-    let recording_request_differs = user.is_recording_proxy_user()
-        && (crate::api::api_utils::auth::recording_headers_differ(&app_state.app_config, &initial_input)
-            || crate::api::api_utils::auth::recording_headers_differ_for_source(&app_state.app_config, &source));
-    let dedicated_active = dedicated && user.player_features.source_switch;
+    let recording_request_differs = request.user.is_recording_proxy_user()
+        && (crate::api::api_utils::auth::recording_headers_differ(&request.app_state.app_config, &initial_input)
+            || crate::api::api_utils::auth::recording_headers_differ_for_source(
+                &request.app_state.app_config,
+                &request.source,
+            ));
+    let dedicated_active = request.dedicated && request.user.player_features.source_switch;
     let allow_shared_reuse = !dedicated_active
         && !recording_request_differs
         && (connection_permission != UserConnectionPermission::Exhausted
-            || allow_exhausted_shared_reconnect
-            || is_free_join);
+            || request.allow_exhausted_shared_reconnect
+            || request.is_free_join);
+    let share_stream =
+        !dedicated_active && !recording_request_differs && is_stream_share_enabled(item_type, request.target);
+    let placeholder_identity = activation.placeholder_identity;
 
-    let shared_lookup_key = shared_lookup_key(target, &source);
+    Ok(ProviderStreamDerived {
+        initial_input,
+        shared_lookup_key: shared_lookup_key(request.target, &request.source),
+        virtual_id,
+        item_type,
+        buffer_cluster,
+        playback_extension,
+        socket_bound,
+        playback_id,
+        activation,
+        keep_session,
+        grace_mode,
+        connection_permission,
+        connection_kind,
+        allow_shared_reuse,
+        share_stream,
+        shared_lock: None,
+        placeholder_identity,
+        bound_member: None,
+        recording_slot: None,
+    })
+}
 
-    let mut share_stream =
-        !dedicated_active && !recording_request_differs && is_stream_share_enabled(item_type, target);
-    let mut shared_lock = if share_stream {
-        let write_lock = app_state.app_config.file_locks.write_lock_str(shared_lookup_key.as_ref()).await;
+async fn join_existing_shared_stream(
+    request: &ProviderStreamRequest<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
+) -> EarlyStreamOutcome<()> {
+    derived.shared_lock = if derived.share_stream {
+        let write_lock =
+            request.app_state.app_config.file_locks.write_lock_str(derived.shared_lookup_key.as_ref()).await;
         // Decided under the lock, so a stream of the group that starts right now is known.
-        if !join_shared && shared_group_plays_other_member(app_state, target.id, &source).await {
-            share_stream = false;
+        if !request.join_shared
+            && shared_group_plays_other_member(request.app_state, request.target.id, &request.source).await
+        {
+            derived.share_stream = false;
         }
 
-        if allow_shared_reuse && share_stream {
+        if derived.allow_shared_reuse && derived.share_stream {
             if let Some(value) = try_shared_stream_response_if_any(
-                app_state,
-                shared_lookup_key.as_ref(),
-                fingerprint,
-                user,
-                connection_permission,
-                connection_kind,
-                stream_channel.clone(),
-                session_token,
-                req_headers,
-                activation.placeholder_transition_version,
-                activation.placeholder_identity,
-                playback_id,
-                is_free_join,
-                keep_session,
+                request.app_state,
+                derived.shared_lookup_key.as_ref(),
+                request.fingerprint,
+                request.user,
+                derived.connection_permission,
+                derived.connection_kind,
+                request.stream_channel.clone(),
+                request.session_token,
+                request.req_headers,
+                derived.activation.placeholder_transition_version,
+                derived.activation.placeholder_identity,
+                derived.playback_id,
+                request.is_free_join,
+                derived.keep_session,
             )
             .await
             {
-                return StreamPlaybackOutcome::success(value.into_response());
+                return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
         }
-        share_stream.then_some(write_lock)
+        derived.share_stream.then_some(write_lock)
     } else {
         // Opportunistic cross-target sharing: if another target already runs a shared stream
         // for the same provider URL, subscribe to it instead of opening a separate connection.
-        if item_type == PlaylistItemType::Live && allow_shared_reuse {
+        if derived.item_type == PlaylistItemType::Live && derived.allow_shared_reuse {
             if let Some(value) = try_shared_stream_response_if_any(
-                app_state,
-                shared_lookup_key.as_ref(),
-                fingerprint,
-                user,
-                connection_permission,
-                connection_kind,
-                stream_channel.clone(),
-                session_token,
-                req_headers,
-                activation.placeholder_transition_version,
-                activation.placeholder_identity,
-                playback_id,
-                is_free_join,
-                keep_session,
+                request.app_state,
+                derived.shared_lookup_key.as_ref(),
+                request.fingerprint,
+                request.user,
+                derived.connection_permission,
+                derived.connection_kind,
+                request.stream_channel.clone(),
+                request.session_token,
+                request.req_headers,
+                derived.activation.placeholder_transition_version,
+                derived.activation.placeholder_identity,
+                derived.playback_id,
+                request.is_free_join,
+                derived.keep_session,
             )
             .await
             {
                 debug_if_enabled!(
                     "Opportunistic shared stream reuse for {}",
-                    sanitize_sensitive_info(shared_lookup_key.as_ref())
+                    sanitize_sensitive_info(derived.shared_lookup_key.as_ref())
                 );
-                return StreamPlaybackOutcome::success(value.into_response());
+                return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
         }
         None
     };
+    Ok(())
+}
 
-    if join_shared {
+async fn check_provider_stream_admission(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+) -> EarlyStreamOutcome<()> {
+    if request.join_shared {
         release_unbound_unless_kept(
-            app_state,
-            &user.username,
-            session_token,
-            activation.placeholder_transition_version,
-            keep_session,
+            request.app_state,
+            &request.user.username,
+            request.session_token,
+            derived.activation.placeholder_transition_version,
+            derived.keep_session,
         )
         .await;
         let response = crate::api::model::fallback_status_response(
             StatusCode::SERVICE_UNAVAILABLE,
             CustomVideoStreamType::ChannelUnavailable,
         );
-        return StreamPlaybackOutcome::failure(response, FailureClass::Capacity);
+        return Err(Box::new(StreamPlaybackOutcome::failure(response, FailureClass::Capacity)));
     }
 
-    if connection_permission == UserConnectionPermission::Exhausted {
-        if !activation.admission.is_reentry_suppressed() {
+    if derived.connection_permission == UserConnectionPermission::Exhausted {
+        if !derived.activation.admission.is_reentry_suppressed() {
             record_connect_failed_attempt(ConnectFailedAttempt {
-                app_state,
-                fingerprint,
-                user,
-                stream_channel: stream_channel.clone(),
-                provider_name: initial_input.name.clone(),
-                req_headers,
+                app_state: request.app_state,
+                fingerprint: request.fingerprint,
+                user: request.user,
+                stream_channel: request.stream_channel.clone(),
+                provider_name: derived.initial_input.name.clone(),
+                req_headers: request.req_headers,
                 reason: ConnectFailureReason::UserConnectionsExhausted,
                 failure_stage: FailureStage::Admission,
             });
         }
         let response = release_reservation_and_exhausted_response(
-            app_state,
-            user,
-            session_token,
-            activation.placeholder_transition_version,
-            activation.admission.is_reentry_suppressed(),
-            fingerprint,
-            keep_session,
+            request.app_state,
+            request.user,
+            request.session_token,
+            derived.activation.placeholder_transition_version,
+            derived.activation.admission.is_reentry_suppressed(),
+            request.fingerprint,
+            derived.keep_session,
         )
         .await;
-        return StreamPlaybackOutcome::failure(response, FailureClass::Capacity);
+        return Err(Box::new(StreamPlaybackOutcome::failure(response, FailureClass::Capacity)));
     }
+    Ok(())
+}
 
-    if matches!(&source, PlaybackSource::Group { .. })
-        && connection_permission == UserConnectionPermission::GracePeriod
-        && matches!(grace_mode, Some(crate::api::model::GraceMode::Hold))
+async fn resolve_group_grace_hold(
+    request: &ProviderStreamRequest<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
+) -> EarlyStreamOutcome<()> {
+    if matches!(&request.source, PlaybackSource::Group { .. })
+        && derived.connection_permission == UserConnectionPermission::GracePeriod
+        && matches!(derived.grace_mode, Some(crate::api::model::GraceMode::Hold))
     {
         // A hold can last the whole grace period: viewers joining this group's shared stream
         // must not wait behind it, so the share lock is given up while holding.
-        drop(shared_lock.take());
-        let hold_duration = Duration::from_millis(app_state.get_grace_options().period_millis);
-        let mut passed = wait_for_user_capacity(app_state, user, tokio::time::Instant::now() + hold_duration).await;
+        drop(derived.shared_lock.take());
+        let hold_duration = Duration::from_millis(request.app_state.get_grace_options().period_millis);
+        let mut passed =
+            wait_for_user_capacity(request.app_state, request.user, tokio::time::Instant::now() + hold_duration).await;
 
         if !passed {
-            if let Some(ref ctx) = activation.grace_context {
-                let eviction_guard = if socket_bound {
-                    tuliprox_session::admission::EvictionReentryGuard::SocketPlayback {
-                        virtual_id: shared::model::VirtualId(virtual_id),
-                    }
-                } else {
-                    tuliprox_session::admission::EvictionReentryGuard::Session(session_token)
-                };
-                let remaining_result = tuliprox_session::admission::evaluate_remaining_strategies_after_grace(
-                    &app_state.admission_ctx(),
-                    tuliprox_session::admission::AdmissionRequest {
-                        username: &user.username,
-                        max_connections: user.max_connections,
-                        soft_connections: user.soft_connections,
-                        client_ip: &fingerprint.client_ip,
-                        request_addr: &fingerprint.addr,
-                        use_session_admission: true,
-                        session_token: Some(session_token),
-                        activate_unbound_session: true,
-                        eviction_reentry_guard: eviction_guard,
-                    },
-                    ctx,
-                    activation.admission.kind(),
-                )
-                .await;
-                if matches!(
-                    remaining_result.admission.permission(),
-                    UserConnectionPermission::Allowed | UserConnectionPermission::GracePeriod
-                ) {
-                    passed = true;
-                }
-            }
+            passed = evaluate_remaining_after_grace_hold(request, derived).await;
         }
 
         if !passed {
             release_unbound_unless_kept(
-                app_state,
-                &user.username,
-                session_token,
-                activation.placeholder_transition_version,
-                keep_session,
+                request.app_state,
+                &request.user.username,
+                request.session_token,
+                derived.activation.placeholder_transition_version,
+                derived.keep_session,
             )
             .await;
             record_connect_failed_attempt(ConnectFailedAttempt {
-                app_state,
-                fingerprint,
-                user,
-                stream_channel: stream_channel.clone(),
-                provider_name: initial_input.name.clone(),
-                req_headers,
+                app_state: request.app_state,
+                fingerprint: request.fingerprint,
+                user: request.user,
+                stream_channel: request.stream_channel.clone(),
+                provider_name: derived.initial_input.name.clone(),
+                req_headers: request.req_headers,
                 reason: ConnectFailureReason::UserConnectionsExhausted,
                 failure_stage: FailureStage::Admission,
             });
-            return StreamPlaybackOutcome::failure(
+            return Err(Box::new(StreamPlaybackOutcome::failure(
                 create_custom_video_stream_response(
-                    &app_state.provider_stream_ctx(),
-                    &fingerprint.addr,
+                    &request.app_state.provider_stream_ctx(),
+                    &request.fingerprint.addr,
                     CustomVideoStreamType::UserConnectionsExhausted,
                 )
                 .into_response(),
                 FailureClass::Capacity,
-            );
+            )));
         }
-        connection_permission = UserConnectionPermission::Allowed;
-        if share_stream {
-            let write_lock = app_state.app_config.file_locks.write_lock_str(shared_lookup_key.as_ref()).await;
+        derived.connection_permission = UserConnectionPermission::Allowed;
+        if derived.share_stream {
+            let write_lock =
+                request.app_state.app_config.file_locks.write_lock_str(derived.shared_lookup_key.as_ref()).await;
             if let Some(value) = try_shared_stream_response_if_any(
-                app_state,
-                shared_lookup_key.as_ref(),
-                fingerprint,
-                user,
-                connection_permission,
-                connection_kind,
-                stream_channel.clone(),
-                session_token,
-                req_headers,
-                activation.placeholder_transition_version,
-                activation.placeholder_identity,
-                playback_id,
+                request.app_state,
+                derived.shared_lookup_key.as_ref(),
+                request.fingerprint,
+                request.user,
+                derived.connection_permission,
+                derived.connection_kind,
+                request.stream_channel.clone(),
+                request.session_token,
+                request.req_headers,
+                derived.activation.placeholder_transition_version,
+                derived.activation.placeholder_identity,
+                derived.playback_id,
                 false,
-                keep_session,
+                derived.keep_session,
             )
             .await
             {
-                return StreamPlaybackOutcome::success(value.into_response());
+                return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
-            let _ = shared_lock.insert(write_lock);
+            let _ = derived.shared_lock.insert(write_lock);
+        }
+    }
+    Ok(())
+}
+
+async fn evaluate_remaining_after_grace_hold(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+) -> bool {
+    if let Some(ref ctx) = derived.activation.grace_context {
+        let eviction_guard = if derived.socket_bound {
+            tuliprox_session::admission::EvictionReentryGuard::SocketPlayback {
+                virtual_id: shared::model::VirtualId(derived.virtual_id),
+            }
+        } else {
+            tuliprox_session::admission::EvictionReentryGuard::Session(request.session_token)
+        };
+        let remaining_result = tuliprox_session::admission::evaluate_remaining_strategies_after_grace(
+            &request.app_state.admission_ctx(),
+            tuliprox_session::admission::AdmissionRequest {
+                username: &request.user.username,
+                max_connections: request.user.max_connections,
+                soft_connections: request.user.soft_connections,
+                client_ip: &request.fingerprint.client_ip,
+                request_addr: &request.fingerprint.addr,
+                use_session_admission: true,
+                session_token: Some(request.session_token),
+                activate_unbound_session: true,
+                eviction_reentry_guard: eviction_guard,
+            },
+            ctx,
+            derived.activation.admission.kind(),
+        )
+        .await;
+        return matches!(
+            remaining_result.admission.permission(),
+            UserConnectionPermission::Allowed | UserConnectionPermission::GracePeriod
+        );
+    }
+    false
+}
+
+async fn open_provider_stream(
+    request: &ProviderStreamRequest<'_>,
+    preacquired_provider_handle: &mut Option<tuliprox_session::ManagedProviderHandle>,
+    derived: &mut ProviderStreamDerived<'_>,
+    stream_options: &StreamOptions,
+) -> EarlyStreamOutcome<OpenedStream> {
+    match &request.source {
+        PlaybackSource::Single { input, stream_url } => {
+            let input = Arc::clone(input);
+            let stream_url = *stream_url;
+            open_single_stream(request, preacquired_provider_handle, derived, stream_options, &input, stream_url).await
+        }
+        PlaybackSource::Group { group, mode, prefer, .. } => {
+            open_group_stream(
+                request,
+                preacquired_provider_handle,
+                derived,
+                stream_options,
+                group,
+                mode.clone(),
+                *prefer,
+            )
+            .await
+        }
+    }
+}
+
+async fn open_single_stream(
+    request: &ProviderStreamRequest<'_>,
+    preacquired_provider_handle: &mut Option<tuliprox_session::ManagedProviderHandle>,
+    derived: &ProviderStreamDerived<'_>,
+    stream_options: &StreamOptions,
+    input: &Arc<ConfigInput>,
+    stream_url: &str,
+) -> EarlyStreamOutcome<OpenedStream> {
+    let item_type = derived.item_type;
+    let session_state =
+        request.app_state.active_users.get_and_update_user_session(&request.user.username, request.session_token).await;
+    // A replayed session URL stays owned by the session account, even when the pin below is cleared.
+    let stream_url_owner = session_state
+        .as_ref()
+        .filter(|session| !session.provider.is_empty() && session.stream_url.as_ref() == stream_url)
+        .map(|session| Arc::clone(&session.provider));
+    let pinned_provider = request.pinned_provider.filter(|provider| {
+        item_type.is_live()
+            || session_state
+                .as_ref()
+                .is_some_and(|session| session.media_started.load(std::sync::atomic::Ordering::Acquire))
+            || request.app_state.active_provider.should_reuse_playback_provider(request.session_token, provider)
+    });
+    let provider_session_headers =
+        session_state.as_ref().and_then(|session| session.provider_session_headers_for(stream_url));
+    let details = match create_stream_response_details(
+        request.app_state,
+        stream_options,
+        stream_url,
+        &request.user.username,
+        request.fingerprint,
+        request.req_headers,
+        input,
+        &request.stream_channel,
+        item_type,
+        if item_type == PlaylistItemType::Catchup {
+            crate::api::model::ProviderContentRepresentationMode::Identity
+        } else {
+            crate::api::model::ProviderContentRepresentationMode::PreserveOrigin
+        },
+        derived.share_stream,
+        derived.connection_permission,
+        pinned_provider,
+        stream_url_owner.as_ref(),
+        pinned_provider.is_none() || allows_provider_pool_failover(item_type),
+        true,
+        VirtualId::new(request.stream_channel.virtual_id),
+        connection_priority_for_kind(request.user, derived.connection_kind),
+        derived.connection_kind,
+        false,
+        Some(request.session_token),
+        provider_session_headers.as_deref(),
+        pinned_provider.is_some(),
+        derived.grace_mode.map(|m| matches!(m, crate::api::model::GraceMode::Hold)),
+        derived.activation.grace_context.clone(),
+        None,
+        preacquired_provider_handle.take(),
+    )
+    .await
+    {
+        Ok(stream_details) => stream_details,
+        Err(err) => {
+            release_unbound_unless_kept(
+                request.app_state,
+                &request.user.username,
+                request.session_token,
+                derived.activation.placeholder_transition_version,
+                derived.keep_session,
+            )
+            .await;
+            error!("Failed to stream: {err}");
+            return Err(Box::new(StreamPlaybackOutcome::failure(
+                crate::api::api_utils::stream_open_failure_status(&err).into_response(),
+                FailureClass::Stream,
+            )));
+        }
+    };
+    Ok(OpenedStream {
+        stream_details: details,
+        input: Arc::clone(input),
+        stream_url: Arc::<str>::from(stream_url),
+        stream_channel: request.stream_channel.clone(),
+        group_runtime: None,
+        group_burst_secs: None,
+    })
+}
+
+struct GroupAttemptState {
+    target_name: String,
+    allow_provider_grace: bool,
+    start: shared::model::FailoverGroupStartConfig,
+    mode: tuliprox_session::failover_group::SelectionMode,
+    prefer: Option<usize>,
+    fixed_member: Option<usize>,
+    reserved: Option<AcquiredMember>,
+    exclude: Vec<usize>,
+    demoted_inputs: Vec<Arc<str>>,
+    is_recording: bool,
+    maintenance_only: bool,
+}
+
+enum GroupAttemptOutcome {
+    Opened(Box<OpenedGroupMember>),
+    MemberFailed,
+    Stop,
+}
+
+async fn attempt_group_member_open(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    open_req: &GroupOpenRequest<'_>,
+    state: &mut GroupAttemptState,
+    attempt: u8,
+    remaining: Duration,
+) -> GroupAttemptOutcome {
+    let excluded = excluded_members(request.app_state, open_req.group, request.user, open_req.priority, &state.exclude);
+    let req = GroupSelectionRequest {
+        mode: state.mode.clone(),
+        allow_provider_grace: state.allow_provider_grace,
+        allow_preempt: !state.is_recording,
+        exclude: &excluded,
+        demoted_inputs: &state.demoted_inputs,
+        prefer: if attempt == 0 { state.prefer } else { None },
+        only: state.fixed_member,
+        ..GroupSelectionRequest::new(
+            &state.target_name,
+            open_req.group,
+            state.start,
+            &request.fingerprint.addr,
+            &request.user.username,
+            open_req.priority,
+            derived.connection_kind,
+        )
+    };
+    let selected = match state.reserved.take() {
+        Some(member) => Ok(Ok(member)),
+        None => tokio::time::timeout(remaining, acquire_group_member(request.app_state, req)).await,
+    };
+    let acquired = match selected {
+        Ok(Ok(acquired)) => acquired,
+        Ok(Err(GroupSelectionFailure::Maintenance)) => {
+            state.maintenance_only = state.exclude.is_empty();
+            return GroupAttemptOutcome::Stop;
+        }
+        Ok(Err(GroupSelectionFailure::Exhausted | GroupSelectionFailure::NoCandidate)) | Err(_) => {
+            return GroupAttemptOutcome::Stop;
+        }
+    };
+    match open_group_member(open_req, acquired).await {
+        Ok(member) => {
+            let slot = member.details.provider_handle.as_ref().and_then(|managed| managed.handle());
+            if let (Some(reason), Some(slot)) = (&derived.recording_slot, slot) {
+                request.app_state.active_provider.report_close_reason_to(slot, reason);
+            }
+            GroupAttemptOutcome::Opened(Box::new(member))
+        }
+        Err(failure) => {
+            if matches!(failure.class, FailureClass::Auth | FailureClass::Capacity) {
+                state.demoted_inputs.push(failure.input_name);
+            }
+            state.exclude.push(failure.index);
+            // A viewer took the reserved slot: the worker queues the recording again.
+            if derived.recording_slot.as_ref().is_some_and(|reason| {
+                reason.load(std::sync::atomic::Ordering::Acquire)
+                    == tuliprox_core::model::ProviderCloseReason::PriorityPreempted as u8
+            }) {
+                return GroupAttemptOutcome::Stop;
+            }
+            GroupAttemptOutcome::MemberFailed
+        }
+    }
+}
+
+async fn open_group_stream(
+    request: &ProviderStreamRequest<'_>,
+    preacquired_provider_handle: &mut Option<tuliprox_session::ManagedProviderHandle>,
+    derived: &mut ProviderStreamDerived<'_>,
+    stream_options: &StreamOptions,
+    group: &Arc<tuliprox_repository::FailoverGroupRecord>,
+    mode: tuliprox_session::failover_group::SelectionMode,
+    prefer: Option<usize>,
+) -> EarlyStreamOutcome<OpenedStream> {
+    let playback = group_playback_settings(request.app_state, request.target);
+    let priority = connection_priority_for_kind(request.user, derived.connection_kind);
+    // The start budget bounds selection, provider open and payload probe of all attempts.
+    let budget_secs = if playback.start.timeout_secs == 0 { 86_400 } else { playback.start.timeout_secs };
+    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+    let is_recording = request.user.is_recording_proxy_user();
+    derived.recording_slot = preacquired_provider_handle
+        .as_ref()
+        .and_then(|managed| managed.handle())
+        .map(|handle| Arc::clone(&handle.close_reason));
+    let reserved = preacquired_provider_handle
+        .take()
+        .and_then(|handle| reserved_group_member(group, &request.stream_channel.input_name, prefer, handle));
+    let fixed_member =
+        fixed_member_index_for(request.app_state, group, Some(request.fingerprint), Some(request.session_token));
+    let mut state = GroupAttemptState {
+        target_name: request.target.name.clone(),
+        allow_provider_grace: playback.allow_provider_grace && !is_recording,
+        start: playback.start,
+        mode,
+        prefer,
+        fixed_member,
+        reserved,
+        exclude: Vec::new(),
+        demoted_inputs: Vec::new(),
+        is_recording,
+        maintenance_only: false,
+    };
+    let open_req = GroupOpenRequest {
+        app_state: request.app_state,
+        user: request.user,
+        fingerprint: request.fingerprint,
+        req_headers: request.req_headers,
+        group,
+        base_channel: &request.stream_channel,
+        stream_options,
+        share_stream: derived.share_stream,
+        connection_permission: derived.connection_permission,
+        connection_kind: derived.connection_kind,
+        priority,
+        session_token: request.session_token,
+        is_reopen: false,
+        deadline: start_deadline,
+    };
+    let mut opened: Option<OpenedGroupMember> = None;
+    for attempt in 0..playback.start.max_attempts.max(1) {
+        let remaining = start_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match attempt_group_member_open(request, derived, &open_req, &mut state, attempt, remaining).await {
+            GroupAttemptOutcome::Opened(member) => {
+                opened = Some(*member);
+                break;
+            }
+            GroupAttemptOutcome::MemberFailed => {}
+            GroupAttemptOutcome::Stop => break,
         }
     }
 
-    let stream_options = get_stream_options(&app_state.app_config, StreamResponseMode::Stream);
+    let Some(opened) = opened else {
+        return Err(Box::new(group_no_member_outcome(request, derived, group, &state).await));
+    };
+    bind_group_member(request, derived, opened, Arc::clone(group), playback).await
+}
 
-    let mut placeholder_identity = activation.placeholder_identity;
-    let mut bound_member: Option<tuliprox_session::MemberBinding> = None;
-    // Where the worker of a recording reads why its slot was closed.
-    let mut recording_slot: Option<Arc<std::sync::atomic::AtomicU8>> = None;
-
-    // A group started on an MPEG-TS member can fail over at runtime.
-    let (mut stream_details, input, stream_url, mut stream_channel, group_runtime, group_burst_secs) = match &source {
-        PlaybackSource::Single { input, stream_url } => {
-            let session_state = app_state.active_users.get_and_update_user_session(&user.username, session_token).await;
-            // A replayed session URL stays owned by the session account, even when the pin below is cleared.
-            let stream_url_owner = session_state
-                .as_ref()
-                .filter(|session| !session.provider.is_empty() && session.stream_url.as_ref() == *stream_url)
-                .map(|session| Arc::clone(&session.provider));
-            let pinned_provider = pinned_provider.filter(|provider| {
-                item_type.is_live()
-                    || session_state
-                        .as_ref()
-                        .is_some_and(|session| session.media_started.load(std::sync::atomic::Ordering::Acquire))
-                    || app_state.active_provider.should_reuse_playback_provider(session_token, provider)
-            });
-            let provider_session_headers =
-                session_state.as_ref().and_then(|session| session.provider_session_headers_for(stream_url));
-            let details = match create_stream_response_details(
-                app_state,
-                &stream_options,
-                stream_url,
-                &user.username,
-                fingerprint,
-                req_headers,
-                input,
-                &stream_channel,
-                item_type,
-                if item_type == PlaylistItemType::Catchup {
-                    crate::api::model::ProviderContentRepresentationMode::Identity
-                } else {
-                    crate::api::model::ProviderContentRepresentationMode::PreserveOrigin
-                },
-                share_stream,
-                connection_permission,
-                pinned_provider,
-                stream_url_owner.as_ref(),
-                pinned_provider.is_none() || allows_provider_pool_failover(item_type),
-                true,
-                VirtualId::new(stream_channel.virtual_id),
-                connection_priority_for_kind(user, connection_kind),
-                connection_kind,
+async fn group_no_member_outcome(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    group: &tuliprox_repository::FailoverGroupRecord,
+    state: &GroupAttemptState,
+) -> StreamPlaybackOutcome {
+    release_unbound_unless_kept(
+        request.app_state,
+        &request.user.username,
+        request.session_token,
+        derived.activation.placeholder_transition_version,
+        derived.keep_session,
+    )
+    .await;
+    if state.maintenance_only && !state.is_recording {
+        return StreamPlaybackOutcome::failure(
+            maintenance_rejection_response(
+                request.app_state,
+                request.fingerprint,
+                request.user,
+                request.stream_channel.clone(),
+                &derived.initial_input,
+                request.req_headers,
                 false,
-                Some(session_token),
-                provider_session_headers.as_deref(),
-                pinned_provider.is_some(),
-                grace_mode.map(|m| matches!(m, crate::api::model::GraceMode::Hold)),
-                activation.grace_context.clone(),
-                None,
-                preacquired_provider_handle,
+                request.is_head,
+            )
+            .await,
+            FailureClass::Stream,
+        );
+    }
+    request.app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
+        target_id: request.target.id,
+        group_vid: group.group_vid.get(),
+    });
+    record_connect_failed_attempt(ConnectFailedAttempt {
+        app_state: request.app_state,
+        fingerprint: request.fingerprint,
+        user: request.user,
+        stream_channel: request.stream_channel.clone(),
+        provider_name: derived.initial_input.name.clone(),
+        req_headers: request.req_headers,
+        reason: ConnectFailureReason::ProviderConnectionsExhausted,
+        failure_stage: FailureStage::ProviderOpen,
+    });
+    // A recording must not capture the notice video, and a web player goes on with its next source.
+    let response = if state.is_recording || state.fixed_member.is_some() {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    } else {
+        create_custom_video_stream_response(
+            &request.app_state.provider_stream_ctx(),
+            &request.fingerprint.addr,
+            CustomVideoStreamType::ProviderConnectionsExhausted,
+        )
+        .into_response()
+    };
+    StreamPlaybackOutcome::failure(response, FailureClass::Capacity)
+}
+
+async fn bind_group_member(
+    request: &ProviderStreamRequest<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
+    opened: OpenedGroupMember,
+    group: Arc<tuliprox_repository::FailoverGroupRecord>,
+    playback: shared::model::FailoverGroupPlayback,
+) -> EarlyStreamOutcome<OpenedStream> {
+    request.app_state.event_manager.send_event(EventMessage::FailoverGroupMemberSelected {
+        target_id: request.target.id,
+        group_vid: group.group_vid.get(),
+        member_vid: opened.member.member_vid.get(),
+        tier: opened.tier,
+    });
+    // The session plays the member's provider now, not the representative's.
+    let member_provider = opened.details.provider_name.clone().unwrap_or_else(|| Arc::clone(&opened.member.input_name));
+    let member_binding = tuliprox_session::MemberBinding {
+        group_vid: group.group_vid.get(),
+        member_vid: opened.member.member_vid.get(),
+        member_index: opened.index,
+        input_name: Arc::clone(&opened.member.input_name),
+        member_title: Arc::clone(&opened.member.title),
+        provider: Arc::clone(&member_provider),
+    };
+    if let Some(identity) = derived.placeholder_identity {
+        let Some(updated) = request
+            .app_state
+            .active_users
+            .bind_member_and_provider_with_identity(
+                &request.user.username,
+                request.session_token,
+                member_binding.clone(),
+                member_provider,
+                Arc::clone(&opened.url),
+                identity,
             )
             .await
-            {
-                Ok(stream_details) => stream_details,
-                Err(err) => {
-                    release_unbound_unless_kept(
-                        app_state,
-                        &user.username,
-                        session_token,
-                        activation.placeholder_transition_version,
-                        keep_session,
-                    )
-                    .await;
-                    error!("Failed to stream: {err}");
-                    return StreamPlaybackOutcome::failure(
-                        crate::api::api_utils::stream_open_failure_status(&err).into_response(),
-                        FailureClass::Stream,
-                    );
-                }
-            };
-            (details, Arc::clone(input), Arc::<str>::from(*stream_url), stream_channel, None, None)
-        }
-        PlaybackSource::Group { group, mode, prefer, .. } => {
-            let playback = group_playback_settings(app_state, target);
-            let priority = connection_priority_for_kind(user, connection_kind);
-            // The start budget bounds selection, provider open and payload probe of all attempts.
-            let budget_secs = if playback.start.timeout_secs == 0 { 86_400 } else { playback.start.timeout_secs };
-            let start_deadline = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
-            let open_req = GroupOpenRequest {
-                app_state,
-                user,
-                fingerprint,
-                req_headers,
-                group,
-                base_channel: &stream_channel,
-                stream_options: &stream_options,
-                share_stream,
-                connection_permission,
-                connection_kind,
-                priority,
-                session_token,
-                is_reopen: false,
-                deadline: start_deadline,
-            };
-            let is_recording = user.is_recording_proxy_user();
-            recording_slot = preacquired_provider_handle
-                .as_ref()
-                .and_then(|managed| managed.handle())
-                .map(|handle| Arc::clone(&handle.close_reason));
-            let mut reserved = preacquired_provider_handle
-                .and_then(|handle| reserved_group_member(group, &stream_channel.input_name, *prefer, handle));
-            let fixed_member = fixed_member_index_for(app_state, group, Some(fingerprint), Some(session_token));
-            let mut exclude: Vec<usize> = Vec::new();
-            let mut demoted_inputs: Vec<Arc<str>> = Vec::new();
-            let mut opened: Option<OpenedGroupMember> = None;
-            let mut maintenance_only = false;
-            for attempt in 0..playback.start.max_attempts.max(1) {
-                let remaining = start_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let excluded = excluded_members(app_state, group, user, priority, &exclude);
-                let req = GroupSelectionRequest {
-                    mode: mode.clone(),
-                    allow_provider_grace: playback.allow_provider_grace && !is_recording,
-                    allow_preempt: !is_recording,
-                    exclude: &excluded,
-                    demoted_inputs: &demoted_inputs,
-                    prefer: if attempt == 0 { *prefer } else { None },
-                    only: fixed_member,
-                    ..GroupSelectionRequest::new(
-                        target.name.as_str(),
-                        group,
-                        playback.start,
-                        &fingerprint.addr,
-                        &user.username,
-                        priority,
-                        connection_kind,
-                    )
-                };
-                let selected = match reserved.take() {
-                    Some(member) => Ok(Ok(member)),
-                    None => tokio::time::timeout(remaining, acquire_group_member(app_state, req)).await,
-                };
-                let acquired = match selected {
-                    Ok(Ok(acquired)) => acquired,
-                    Ok(Err(GroupSelectionFailure::Maintenance)) => {
-                        maintenance_only = exclude.is_empty();
-                        break;
-                    }
-                    Ok(Err(GroupSelectionFailure::Exhausted | GroupSelectionFailure::NoCandidate)) | Err(_) => break,
-                };
-                match open_group_member(&open_req, acquired).await {
-                    Ok(member) => {
-                        let slot = member.details.provider_handle.as_ref().and_then(|managed| managed.handle());
-                        if let (Some(reason), Some(slot)) = (&recording_slot, slot) {
-                            app_state.active_provider.report_close_reason_to(slot, reason);
-                        }
-                        opened = Some(member);
-                        break;
-                    }
-                    Err(failure) => {
-                        if matches!(failure.class, FailureClass::Auth | FailureClass::Capacity) {
-                            demoted_inputs.push(failure.input_name);
-                        }
-                        exclude.push(failure.index);
-                        // A viewer took the reserved slot: the worker queues the recording again.
-                        if recording_slot.as_ref().is_some_and(|reason| {
-                            reason.load(std::sync::atomic::Ordering::Acquire)
-                                == tuliprox_core::model::ProviderCloseReason::PriorityPreempted as u8
-                        }) {
-                            break;
-                        }
-                    }
-                }
-            }
+        else {
+            let mut opened = opened;
+            request.app_state.connection_manager.release_managed_provider_handle(opened.details.provider_handle.take());
+            return Err(Box::new(StreamPlaybackOutcome::failure(
+                stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &request.user.username),
+                FailureClass::Capacity,
+            )));
+        };
+        derived.placeholder_identity = Some(updated);
+    } else {
+        request
+            .app_state
+            .active_users
+            .bind_member(&request.user.username, request.session_token, member_binding.clone())
+            .await;
+        request
+            .app_state
+            .active_users
+            .update_session_provider_binding(
+                &request.user.username,
+                request.session_token,
+                member_provider,
+                Arc::clone(&opened.url),
+            )
+            .await;
+    }
+    derived.bound_member = Some(member_binding);
+    let OpenedGroupMember { index, details, input, url, channel, payload, .. } = opened;
+    // A group started on an MPEG-TS member can fail over at runtime.
+    let runtime =
+        (playback.failover.enabled && payload == ProbedPayload::Ts && derived.item_type == PlaylistItemType::Live)
+            .then(|| (Arc::clone(&group), index, playback));
+    Ok(OpenedStream {
+        stream_details: details,
+        input,
+        stream_url: url,
+        stream_channel: channel,
+        group_runtime: runtime,
+        group_burst_secs: playback.shared_burst_secs,
+    })
+}
 
-            let Some(mut opened) = opened else {
-                release_unbound_unless_kept(
-                    app_state,
-                    &user.username,
-                    session_token,
-                    activation.placeholder_transition_version,
-                    keep_session,
-                )
-                .await;
-                if maintenance_only && !is_recording {
-                    return StreamPlaybackOutcome::failure(
-                        maintenance_rejection_response(
-                            app_state,
-                            fingerprint,
-                            user,
-                            stream_channel,
-                            &initial_input,
-                            req_headers,
-                            false,
-                            is_head,
-                        )
-                        .await,
-                        FailureClass::Stream,
-                    );
-                }
-                app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
-                    target_id: target.id,
-                    group_vid: group.group_vid.get(),
-                });
-                record_connect_failed_attempt(ConnectFailedAttempt {
-                    app_state,
-                    fingerprint,
-                    user,
-                    stream_channel: stream_channel.clone(),
-                    provider_name: initial_input.name.clone(),
-                    req_headers,
-                    reason: ConnectFailureReason::ProviderConnectionsExhausted,
-                    failure_stage: FailureStage::ProviderOpen,
-                });
-                // A recording must not capture the notice video, and a web player goes on with its next source.
-                let response = if is_recording || fixed_member.is_some() {
-                    StatusCode::SERVICE_UNAVAILABLE.into_response()
-                } else {
-                    create_custom_video_stream_response(
-                        &app_state.provider_stream_ctx(),
-                        &fingerprint.addr,
-                        CustomVideoStreamType::ProviderConnectionsExhausted,
-                    )
-                    .into_response()
-                };
-                return StreamPlaybackOutcome::failure(response, FailureClass::Capacity);
-            };
-
-            app_state.event_manager.send_event(EventMessage::FailoverGroupMemberSelected {
-                target_id: target.id,
-                group_vid: group.group_vid.get(),
-                member_vid: opened.member.member_vid.get(),
-                tier: opened.tier,
-            });
-            // The session plays the member's provider now, not the representative's.
-            let member_provider =
-                opened.details.provider_name.clone().unwrap_or_else(|| Arc::clone(&opened.member.input_name));
-            let member_binding = tuliprox_session::MemberBinding {
-                group_vid: group.group_vid.get(),
-                member_vid: opened.member.member_vid.get(),
-                member_index: opened.index,
-                input_name: Arc::clone(&opened.member.input_name),
-                member_title: Arc::clone(&opened.member.title),
-                provider: Arc::clone(&member_provider),
-            };
-            if let Some(identity) = placeholder_identity {
-                let Some(updated) = app_state
-                    .active_users
-                    .bind_member_and_provider_with_identity(
-                        &user.username,
-                        session_token,
-                        member_binding.clone(),
-                        member_provider,
-                        Arc::clone(&opened.url),
-                        identity,
-                    )
-                    .await
-                else {
-                    app_state.connection_manager.release_managed_provider_handle(opened.details.provider_handle.take());
-                    return StreamPlaybackOutcome::failure(
-                        stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &user.username),
-                        FailureClass::Capacity,
-                    );
-                };
-                placeholder_identity = Some(updated);
-            } else {
-                app_state.active_users.bind_member(&user.username, session_token, member_binding.clone()).await;
-                app_state
-                    .active_users
-                    .update_session_provider_binding(
-                        &user.username,
-                        session_token,
-                        member_provider,
-                        Arc::clone(&opened.url),
-                    )
-                    .await;
-            }
-            bound_member = Some(member_binding);
-            let OpenedGroupMember { index, details, input, url, channel, payload, .. } = opened;
-            let runtime =
-                (playback.failover.enabled && payload == ProbedPayload::Ts && item_type == PlaylistItemType::Live)
-                    .then(|| (Arc::clone(group), index, playback));
-            (details, input, url, channel, runtime, playback.shared_burst_secs)
-        }
-    };
-
-    if item_type == PlaylistItemType::Catchup {
-        if let Some(provider_stream) = stream_details.stream.take() {
-            let probe_deadline = Duration::from_millis(app_state.hls.proxy.origin_manifest_timeout_ms().max(1));
+async fn probe_catchup_stream(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    mut opened: OpenedStream,
+) -> EarlyStreamOutcome<OpenedStream> {
+    if derived.item_type == PlaylistItemType::Catchup {
+        if let Some(provider_stream) = opened.stream_details.stream.take() {
+            let probe_deadline = Duration::from_millis(request.app_state.hls.proxy.origin_manifest_timeout_ms().max(1));
             match probe_catchup_payload(provider_stream, probe_deadline).await {
-                Ok(CatchupPayload::Direct(provider_stream)) => stream_details.stream = Some(provider_stream),
+                Ok(CatchupPayload::Direct(provider_stream)) => opened.stream_details.stream = Some(provider_stream),
                 Ok(CatchupPayload::HlsManifest(manifest)) => {
-                    return StreamPlaybackOutcome::success(
+                    let OpenedStream { stream_details, input, stream_url, .. } = opened;
+                    return Err(Box::new(StreamPlaybackOutcome::success(
                         detected_catchup_hls_response(DetectedCatchupHlsResponseParams {
-                            app_state,
+                            app_state: request.app_state,
                             stream_details,
                             manifest,
-                            user,
-                            target,
+                            user: request.user,
+                            target: request.target,
                             input: &input,
-                            fingerprint,
-                            session_token,
-                            virtual_id: VirtualId::new(virtual_id),
-                            connection_permission,
-                            connection_kind,
+                            fingerprint: request.fingerprint,
+                            session_token: request.session_token,
+                            virtual_id: VirtualId::new(derived.virtual_id),
+                            connection_permission: derived.connection_permission,
+                            connection_kind: derived.connection_kind,
                             fallback_stream_url: &stream_url,
-                            playback_id,
-                            placeholder_identity,
-                            bound_member: bound_member.as_ref(),
-                            keep_session,
+                            playback_id: derived.playback_id,
+                            placeholder_identity: derived.placeholder_identity,
+                            bound_member: derived.bound_member.as_ref(),
+                            keep_session: derived.keep_session,
                         })
                         .await,
-                    );
+                    )));
                 }
                 Err(err) => {
                     error!("Failed to inspect catch-up payload: {err}");
                     cleanup_failed_detected_catchup_hls(
-                        app_state,
-                        &mut stream_details,
-                        &user.username,
-                        session_token,
-                        keep_session,
+                        request.app_state,
+                        &mut opened.stream_details,
+                        &request.user.username,
+                        request.session_token,
+                        derived.keep_session,
                     )
                     .await;
-                    return StreamPlaybackOutcome::failure(
+                    return Err(Box::new(StreamPlaybackOutcome::failure(
                         StatusCode::BAD_GATEWAY.into_response(),
                         FailureClass::Transport,
-                    );
+                    )));
                 }
             }
         }
     }
+    Ok(opened)
+}
 
-    // When no provider stream is available, still create an ActiveClientStream if a grace period
-    // needs to resolve (provider-grace with hold_stream, or user-grace). The grace task will
-    // determine the correct mode (UserExhausted / ProviderExhausted / Inner) and serve the
-    // appropriate custom video or terminate cleanly.
-    let deferred_grace_hold_stream =
-        stream_details.has_deferred_provider_open() || connection_permission == UserConnectionPermission::GracePeriod;
+struct StreamResponseContext<'a> {
+    request: &'a ProviderStreamRequest<'a>,
+    derived: &'a ProviderStreamDerived<'a>,
+    prepared: &'a mut PreparedStream,
+    stream_options: &'a StreamOptions,
+    stream: BoxedProviderStream,
+    stream_uid: u32,
+    input: &'a Arc<ConfigInput>,
+    actual_request_url: &'a Arc<str>,
+    log_actual_request_url: &'a str,
+    provider_response: ProviderStreamInfo,
+    provider_name: &'a Option<Arc<str>>,
+}
 
-    if stream_details.has_stream() || deferred_grace_hold_stream {
-        // let content_length = get_stream_content_length(provider_response.as_ref());
-        let provider_response = stream_details
-            .stream_info
-            .as_ref()
-            .map(|(h, sc, response_url, cvt)| (h.clone(), *sc, response_url.clone(), *cvt));
-        let provider_name = stream_details.provider_name.clone();
-        let actual_request_url =
-            stream_details.request_url.clone().unwrap_or_else(|| Arc::<str>::from(stream_url.as_ref()));
-        let log_actual_request_url = resolve_request_url_for_logging(&input, actual_request_url.as_ref());
+async fn build_open_stream_response<'a>(
+    request: &'a ProviderStreamRequest<'a>,
+    derived: &'a mut ProviderStreamDerived<'a>,
+    stream_options: &'a StreamOptions,
+    mut opened: OpenedStream,
+) -> StreamPlaybackOutcome {
+    // let content_length = get_stream_content_length(provider_response.as_ref());
+    let provider_response = opened
+        .stream_details
+        .stream_info
+        .as_ref()
+        .map(|(h, sc, response_url, cvt)| (h.clone(), *sc, response_url.clone(), *cvt));
+    let provider_name = opened.stream_details.provider_name.clone();
+    let actual_request_url =
+        opened.stream_details.request_url.clone().unwrap_or_else(|| Arc::<str>::from(opened.stream_url.as_ref()));
+    let log_actual_request_url = resolve_request_url_for_logging(&opened.input, actual_request_url.as_ref());
 
-        debug_if_enabled!(
-            "Provider request mapping: allocated_provider={} actual_request_url={}",
-            sanitize_sensitive_info(provider_name.as_deref().unwrap_or("?")),
-            sanitize_sensitive_info(log_actual_request_url.as_ref())
-        );
+    debug_if_enabled!(
+        "Provider request mapping: allocated_provider={} actual_request_url={}",
+        sanitize_sensitive_info(provider_name.as_deref().unwrap_or("?")),
+        sanitize_sensitive_info(log_actual_request_url.as_ref())
+    );
 
-        if let Some((headers, status, _response_url, Some(CustomVideoStreamType::Provisioning))) =
-            stream_details.stream_info.as_ref()
-        {
-            debug_if_enabled!("panel_api provisioning response to client: status={} headers={:?}", status, headers);
+    if let Some((headers, status, _response_url, Some(CustomVideoStreamType::Provisioning))) =
+        opened.stream_details.stream_info.as_ref()
+    {
+        debug_if_enabled!("panel_api provisioning response to client: status={} headers={:?}", status, headers);
+    }
+
+    // Captured before `stream_details` is moved into `create_active_client_stream`.
+    // The pinning rule is centralized in `should_pin_provider_for_session` so it stays
+    // testable in isolation and in sync with the call site below.
+    let should_pin_provider =
+        should_pin_provider_for_session(&opened.stream_details, request.app_state, derived.item_type);
+    let user_agent_stream_index = opened.stream_details.user_agent_stream_index;
+    // Persist this before response construction because some item types skip the later
+    // create_user_session path, including placeholder sessions created by ensure_user_session_placeholder.
+    if let Some(stream_index) = user_agent_stream_index {
+        request
+            .app_state
+            .active_users
+            .set_user_agent_stream_index_if_absent(&request.user.username, request.session_token, stream_index)
+            .await;
+    }
+
+    let mut prepared = match reserve_shared_stream(request, derived, &mut opened).await {
+        Ok(prepared) => prepared,
+        Err(outcome) => return *outcome,
+    };
+    prepared.should_pin_provider = should_pin_provider;
+    prepared.user_agent_stream_index = user_agent_stream_index;
+    ensure_media_session(request, derived, &mut prepared, provider_name.as_deref(), &actual_request_url).await;
+    let has_group_runtime = opened.group_runtime.is_some();
+    build_group_failover(request, derived, &mut prepared, &mut opened);
+
+    let OpenedStream { stream_details, input, stream_channel, .. } = opened;
+    let (stream, stream_uid) = match create_registered_client_stream(
+        request,
+        derived,
+        &mut prepared,
+        stream_details,
+        stream_channel,
+        has_group_runtime,
+    )
+    .await
+    {
+        Ok(registered) => registered,
+        Err(outcome) => return *outcome,
+    };
+
+    let ctx = StreamResponseContext {
+        request,
+        derived,
+        prepared: &mut prepared,
+        stream_options,
+        stream,
+        stream_uid,
+        input: &input,
+        actual_request_url: &actual_request_url,
+        log_actual_request_url: &log_actual_request_url,
+        provider_response,
+        provider_name: &provider_name,
+    };
+    let stream_resp = if ctx.prepared.is_stream_shared {
+        match build_shared_stream_response(ctx).await {
+            Ok(response) => response,
+            Err(outcome) => return *outcome,
         }
-
-        // Captured before `stream_details` is moved into `create_active_client_stream`.
-        // The pinning rule is centralized in `should_pin_provider_for_session` so it stays
-        // testable in isolation and in sync with the call site below.
-        let should_pin_provider = should_pin_provider_for_session(&stream_details, app_state, item_type);
-        let user_agent_stream_index = stream_details.user_agent_stream_index;
-        // Persist this before response construction because some item types skip the later
-        // create_user_session path, including placeholder sessions created by ensure_user_session_placeholder.
-        if let Some(stream_index) = user_agent_stream_index {
-            app_state
-                .active_users
-                .set_user_agent_stream_index_if_absent(&user.username, session_token, stream_index)
-                .await;
+    } else {
+        match build_direct_stream_response(ctx).await {
+            Ok(response) => response,
+            Err(outcome) => return *outcome,
         }
+    };
 
-        let mut is_stream_shared = share_stream && !stream_details.has_deferred_provider_open();
-        if let Some((_header, _status_code, _url, Some(_custom_video))) = stream_details.stream_info.as_ref() {
-            if stream_details.stream.is_some() {
-                is_stream_shared = false;
-            }
+    let failure_class = prepared
+        .open_failure
+        .or_else(|| (!stream_resp.status().is_success()).then(|| FailureClass::from_status(stream_resp.status())));
+    match failure_class {
+        Some(class) => StreamPlaybackOutcome::failure(stream_resp, class),
+        None => StreamPlaybackOutcome::success(stream_resp),
+    }
+}
+
+async fn create_registered_client_stream(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    prepared: &mut PreparedStream,
+    mut stream_details: crate::api::model::StreamDetails,
+    stream_channel: StreamChannel,
+    has_group_runtime: bool,
+) -> EarlyStreamOutcome<(BoxedProviderStream, u32)> {
+    let has_custom_video = stream_details_has_custom_video(&stream_details);
+    let config = request.app_state.app_config.config.load();
+    if should_apply_first_rap_start(derived.item_type, prepared.is_stream_shared, has_custom_video, has_group_runtime) {
+        if let Some(stream) = stream_details.stream.take() {
+            stream_details.stream = Some(crate::api::model::FirstRapStream::new(stream).boxed());
         }
-        let shared_subscriber_id = is_stream_shared.then(|| {
-            tuliprox_core::model::SharedSubscriberId::from_stream_uid(app_state.connection_manager.next_stream_uid())
+    }
+    prepared.open_failure = open_failure_class(&stream_details);
+    if let Some(identity) = derived.placeholder_identity {
+        let limits_enabled =
+            config.user_access_control && (request.user.max_connections > 0 || request.user.soft_connections > 0);
+        stream_details.session_registration = Some(tuliprox_session::PlaybackSessionRegistration {
+            identity,
+            enforce_limits: limits_enabled && !request.is_free_join,
+            grace_admitted: derived.connection_permission == UserConnectionPermission::GracePeriod,
         });
-        let mut pending_shared_cleanup = if let Some(shared_subscriber_id) = shared_subscriber_id {
-            match SharedStreamManager::reserve_subscriber_cleanup(
-                &app_state.connection_manager,
-                shared_subscriber_id,
-                fingerprint.addr,
+    }
+    let outcome = match create_active_client_stream(crate::api::model::ActiveClientStreamParams {
+        stream_details,
+        app_state: request.app_state,
+        user: request.user,
+        connection_permission: derived.connection_permission,
+        connection_kind: derived.connection_kind,
+        fingerprint: request.fingerprint,
+        stream_channel,
+        socket_bound: derived.socket_bound,
+        session_token: Some(request.session_token),
+        req_headers: request.req_headers,
+        meter_uid: prepared.metering.meter_uid,
+        meter_stream: prepared.metering.meter_stream,
+        group_failover: prepared.group_failover.take(),
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            cleanup_failed_media_session(
+                request.app_state,
+                &request.user.username,
+                request.session_token,
+                prepared.created_media_session,
+                prepared.adopted_media_version.or(derived.activation.placeholder_transition_version),
             )
-            .await
-            {
-                Ok(cleanup) => Some(cleanup),
-                Err(reason) => {
-                    release_unbound_unless_kept(
-                        app_state,
-                        &user.username,
-                        session_token,
-                        activation.placeholder_transition_version,
-                        keep_session,
-                    )
-                    .await;
-                    return StreamPlaybackOutcome::failure(
-                        stream_admission_rejected_response(reason.into(), &user.username),
-                        FailureClass::Capacity,
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        let mut metering = prepare_stream_metering(
-            app_state,
-            if is_stream_shared { shared_lookup_key.as_ref() } else { stream_url.as_ref() },
-            is_stream_shared,
-            stream_details.stream.is_some(),
-            stream_details.has_deferred_provider_open(),
-        );
-        if let (Some(cleanup), Some(request_id)) = (
-            pending_shared_cleanup.as_mut(),
-            stream_details
-                .provider_handle
-                .as_ref()
-                .and_then(|managed| managed.handle())
-                .and_then(|handle| handle.playback_request_id),
-        ) {
-            cleanup.set_provider_request_identity(session_token, request_id);
+            .await;
+            return Err(Box::new(StreamPlaybackOutcome::failure(
+                stream_admission_rejected_response(error, &request.user.username),
+                FailureClass::Capacity,
+            )));
         }
-        let provider_handle = if is_stream_shared && !stream_details.has_deferred_provider_open() {
-            // Transfer the ManagedProviderHandle to the shared-stream manager.
-            // Ownership stays with the managed type across all awaits; the shared-stream
-            // manager disarms it only once it holds the write lock and commits to a new
-            // shared origin. If the future is cancelled before that point the Drop guard
-            // releases the slot.
-            stream_details.provider_handle.take()
-        } else {
-            None
-        };
+    };
+    Ok((outcome.stream, outcome.stream_uid))
+}
 
-        stream_channel.shared = is_stream_shared;
-        if is_stream_shared {
-            stream_channel.shared_joined_existing = Some(false);
-            stream_channel.shared_stream_id = Some(u64::from(metering.meter_uid));
-        } else {
-            stream_channel.shared_joined_existing = None;
-            stream_channel.shared_stream_id = None;
+async fn reserve_shared_stream(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    opened: &mut OpenedStream,
+) -> EarlyStreamOutcome<PreparedStream> {
+    let stream_details = &mut opened.stream_details;
+    let mut is_stream_shared = derived.share_stream && !stream_details.has_deferred_provider_open();
+    if let Some((_header, _status_code, _url, Some(_custom_video))) = stream_details.stream_info.as_ref() {
+        if stream_details.stream.is_some() {
+            is_stream_shared = false;
         }
-        if is_stream_shared {
-            stream_details.shared_subscriber_id =
-                pending_shared_cleanup.as_ref().map(tuliprox_session::PendingSharedSubscriberCleanup::capability);
-        }
-        // In the no-limits path there may be no placeholder yet. The body needs the
-        // session's media flag before its first byte; create that session now.
-        // Only the write-lock created bit decides ownership: a concurrent
-        // request may have inserted the session after the checks above, and
-        // an adopter must not terminate it on a later registration error.
-        let mut created_media_session: Option<(tuliprox_session::SessionIdentity, u64)> = None;
-        let mut adopted_media_version: Option<u64> = None;
-        if !is_stream_shared
-            && !item_type.is_live()
-            && item_type.requires_provider_affinity()
-            && placeholder_identity.is_none()
-            && request_class != Some(PlaybackRequestClass::FollowUp)
-            && app_state.active_users.media_started_flag(&user.username, session_token).await.is_none()
-        {
-            if let Some(provider) = provider_name.as_deref() {
-                let (version, identity, created) = app_state
-                    .active_users
-                    .ensure_user_session_placeholder_with_identity(
-                        crate::api::model::CreateUserSessionParams {
-                            user,
-                            session_token,
-                            virtual_id,
-                            provider,
-                            stream_url: actual_request_url.as_ref(),
-                            addr: &fingerprint.addr,
-                            client_ip: &fingerprint.client_ip,
-                            connection_permission,
-                            connection_kind: Some(connection_kind),
-                            socket_bound,
-                        },
-                        playback_id,
-                        false,
-                    )
-                    .await;
-                placeholder_identity = Some(identity);
-                if created {
-                    created_media_session = Some((identity, version));
-                } else {
-                    adopted_media_version = Some(version);
-                }
-            }
-        }
-        let has_group_runtime = group_runtime.is_some();
-        // Resolved once, so the member switches and the shared stream use the same value.
-        let burst_secs = app_state.app_config.config.load().resolve_shared_burst_secs(group_burst_secs, &input);
-        let has_provider_stream = stream_details.stream.is_some() && stream_details.custom_reason.is_none();
-        let group_driver = group_runtime.filter(|_| has_provider_stream).map(|(group, index, playback)| {
-            GroupFailoverDriver::new(
-                Arc::new(GroupFailoverContext {
-                    app_state: Arc::clone(app_state),
-                    target: Arc::clone(target),
-                    target_name: target.name.as_str().into(),
-                    group,
-                    playback,
-                    user: user.clone(),
-                    fingerprint: fingerprint.clone(),
-                    req_headers: req_headers.clone(),
-                    session_token: Arc::from(session_token),
-                    connection_kind,
-                    connection_permission,
-                    share_stream,
-                    base_channel: stream_channel.clone(),
-                    shared_key: is_stream_shared.then(|| Arc::from(shared_lookup_key.as_ref())),
-                    recording_slot,
-                }),
-                index,
-                burst_secs,
-            )
-        });
-        // A shared producer fails over inside the stream it feeds; a direct response through its
-        // client stream, which owns the provider slot.
-        let group_failover = match group_driver {
-            Some(driver) if is_stream_shared => {
-                // The shared stream takes over this handle below.
-                let slot = provider_handle.as_ref();
-                stream_details.stream =
-                    stream_details.stream.take().map(|stream| GroupFailoverStream::new(driver, stream, slot).boxed());
-                None
-            }
-            driver => driver,
-        };
-        let has_custom_video = stream_details_has_custom_video(&stream_details);
-        let config = app_state.app_config.config.load();
-
-        if should_apply_first_rap_start(item_type, is_stream_shared, has_custom_video, has_group_runtime) {
-            if let Some(stream) = stream_details.stream.take() {
-                stream_details.stream = Some(crate::api::model::FirstRapStream::new(stream).boxed());
-            }
-        }
-        let open_failure = open_failure_class(&stream_details);
-        if let Some(identity) = placeholder_identity {
-            let limits_enabled = config.user_access_control && (user.max_connections > 0 || user.soft_connections > 0);
-            stream_details.session_registration = Some(tuliprox_session::PlaybackSessionRegistration {
-                identity,
-                enforce_limits: limits_enabled && !is_free_join,
-                grace_admitted: connection_permission == UserConnectionPermission::GracePeriod,
-            });
-        }
-        let outcome = match create_active_client_stream(crate::api::model::ActiveClientStreamParams {
-            stream_details,
-            app_state,
-            user,
-            connection_permission,
-            connection_kind,
-            fingerprint,
-            stream_channel,
-            socket_bound,
-            session_token: Some(session_token),
-            req_headers,
-            meter_uid: metering.meter_uid,
-            meter_stream: metering.meter_stream,
-            group_failover,
-        })
+    }
+    let shared_subscriber_id = is_stream_shared.then(|| {
+        tuliprox_core::model::SharedSubscriberId::from_stream_uid(
+            request.app_state.connection_manager.next_stream_uid(),
+        )
+    });
+    let mut pending_shared_cleanup = if let Some(shared_subscriber_id) = shared_subscriber_id {
+        match SharedStreamManager::reserve_subscriber_cleanup(
+            &request.app_state.connection_manager,
+            shared_subscriber_id,
+            request.fingerprint.addr,
+        )
         .await
         {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                cleanup_failed_media_session(
-                    app_state,
-                    &user.username,
-                    session_token,
-                    created_media_session,
-                    adopted_media_version.or(activation.placeholder_transition_version),
+            Ok(cleanup) => Some(cleanup),
+            Err(reason) => {
+                release_unbound_unless_kept(
+                    request.app_state,
+                    &request.user.username,
+                    request.session_token,
+                    derived.activation.placeholder_transition_version,
+                    derived.keep_session,
                 )
                 .await;
-                return StreamPlaybackOutcome::failure(
-                    stream_admission_rejected_response(error, &user.username),
+                return Err(Box::new(StreamPlaybackOutcome::failure(
+                    stream_admission_rejected_response(reason.into(), &request.user.username),
                     FailureClass::Capacity,
-                );
+                )));
             }
-        };
-        let stream_resp = if is_stream_shared {
-            debug_if_enabled!(
-                "Streaming shared stream request from {}",
-                sanitize_sensitive_info(log_actual_request_url.as_ref())
-            );
-            let Some(pending_shared_cleanup) = pending_shared_cleanup else {
-                return StreamPlaybackOutcome::failure(
-                    stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &user.username),
-                    FailureClass::Capacity,
-                );
-            };
-            // Shared Stream response
-            let shared_headers = provider_response.as_ref().map_or_else(Vec::new, |(h, _, _, _)| h.clone());
-            let shared_subscriber_id = pending_shared_cleanup.capability().subscriber_id();
-            if let Some((broadcast_stream, _shared_provider, _cleanup_capability)) =
-                SharedStreamManager::register_shared_stream(
-                    SharedStreamCtx {
-                        app_config: &app_state.app_config,
-                        shared_stream_manager: &app_state.shared_stream_manager,
-                        active_provider: &app_state.active_provider,
-                        connection_manager: &app_state.connection_manager,
-                    },
-                    shared_lookup_key.as_ref(),
-                    outcome.stream,
-                    &fingerprint.addr,
-                    shared_subscriber_id,
-                    shared_headers,
-                    stream_options.buffer_size_for_cluster(buffer_cluster),
-                    burst_secs,
-                    provider_handle,
-                    pending_shared_cleanup,
-                    connection_priority_for_kind(user, connection_kind),
-                    connection_kind,
-                    &user.username,
-                    session_token,
-                )
-                .await
-            {
-                metering.commit_shared_registration();
-                let (status_code, header_map) =
-                    get_stream_response_with_headers(provider_response.map(|(h, s, _, _)| (h, s)));
-                let mut response = axum::response::Response::builder().status(status_code);
-                for (key, value) in &header_map {
-                    response = response.header(key, value);
-                }
-                let mut response = try_unwrap_body!(response.body(axum::body::Body::from_stream(broadcast_stream)));
-                mark_response_as_uncompressed(&mut response);
-                super::attach_stream_uid_header_if_eligible(
-                    &mut response,
-                    app_state,
-                    user,
-                    item_type,
-                    outcome.stream_uid,
-                );
-                response
-            } else {
-                StatusCode::BAD_REQUEST.into_response()
-            }
-        } else {
-            // Previously, we always persisted the provider's final request URL into the session.
-            // For VOD-like playback that can be the wrong thing to reuse later: a seek or reopen
-            // should start from the canonical playback entrypoint, not from a provider-specific
-            // redirected target that happened to be used for an earlier request.
-            // For Movies/Series/Catchup we therefore keep the canonical request URL in the session.
-            // That avoids "session poisoning" where later seeks/resumes inherit a non-canonical URL.
-            // For live playback we still keep the redirected URL when available, because staying on
-            // the chosen upstream edge/server is often desirable there.
-            let session_url: Cow<'_, str> = if matches!(
-                item_type,
-                PlaylistItemType::Catchup
-                    | PlaylistItemType::Video
-                    | PlaylistItemType::LocalVideo
-                    | PlaylistItemType::LocalAudio
-                    | PlaylistItemType::Series
-                    | PlaylistItemType::LocalSeries
-                    | PlaylistItemType::SeriesInfo
-                    | PlaylistItemType::LocalSeriesInfo
-            ) {
-                Cow::Owned(actual_request_url.to_string())
-            } else {
-                provider_response
-                    .as_ref()
-                    .and_then(|(_, _, u, _)| u.as_ref())
-                    .map_or_else(|| Cow::Owned(actual_request_url.to_string()), |url| Cow::Owned(url.to_string()))
-            };
-            let log_session_url = resolve_request_url_for_logging(&input, session_url.as_ref());
-            if log_enabled!(log::Level::Debug) {
-                if log_session_url.eq(log_actual_request_url.as_ref()) {
-                    debug!(
-                        "Streaming stream request from {}",
-                        sanitize_sensitive_info(log_actual_request_url.as_ref())
-                    );
-                } else {
-                    debug!(
-                        "Streaming stream request for {} from {}",
-                        sanitize_sensitive_info(log_actual_request_url.as_ref()),
-                        sanitize_sensitive_info(log_session_url.as_ref())
-                    );
-                }
-            }
-            let (status_code, header_map) =
-                get_stream_response_with_headers(provider_response.map(|(h, s, _, _)| (h, s)));
-            let mut response = axum::response::Response::builder().status(status_code);
-            for (key, value) in &header_map {
-                response = response.header(key, value);
-            }
-
-            if let Some(provider) = provider_name {
-                if matches!(
-                    item_type,
-                    PlaylistItemType::LiveHls
-                        | PlaylistItemType::LiveDash
-                        | PlaylistItemType::Video
-                        | PlaylistItemType::Series
-                        | PlaylistItemType::SeriesInfo
-                        | PlaylistItemType::LocalSeries
-                        | PlaylistItemType::LocalSeriesInfo
-                        | PlaylistItemType::Catchup
-                ) {
-                    if let Err(error) = finalize_direct_playback_session(DirectPlaybackSessionCommit {
-                        app_state,
-                        user,
-                        session_token,
-                        virtual_id,
-                        provider: &provider,
-                        session_url: &session_url,
-                        addr: &fingerprint.addr,
-                        client_ip: &fingerprint.client_ip,
-                        connection_permission,
-                        connection_kind,
-                        socket_bound,
-                        placeholder_identity,
-                        bound_member: bound_member.as_ref(),
-                        playback_id,
-                        user_agent_stream_index,
-                        should_pin_provider,
-                        item_type,
-                        playback_extension,
-                    })
-                    .await
-                    {
-                        return StreamPlaybackOutcome::failure(
-                            stream_admission_rejected_response(error, &user.username),
-                            FailureClass::Capacity,
-                        );
-                    }
-                    if item_type == PlaylistItemType::Catchup {
-                        app_state.active_users.mark_direct_archive(&user.username, session_token).await;
-                    }
-                }
-            }
-
-            let body_stream = prepare_body_stream(app_state, item_type, outcome.stream);
-            let mut response = try_unwrap_body!(response.body(body_stream));
-            mark_response_as_uncompressed(&mut response);
-            super::attach_stream_uid_header_if_eligible(&mut response, app_state, user, item_type, outcome.stream_uid);
-            response
-        };
-
-        let failure_class = open_failure
-            .or_else(|| (!stream_resp.status().is_success()).then(|| FailureClass::from_status(stream_resp.status())));
-        return match failure_class {
-            Some(class) => StreamPlaybackOutcome::failure(stream_resp, class),
-            None => StreamPlaybackOutcome::success(stream_resp),
-        };
+        }
+    } else {
+        None
+    };
+    let metering = prepare_stream_metering(
+        request.app_state,
+        if is_stream_shared { derived.shared_lookup_key.as_ref() } else { opened.stream_url.as_ref() },
+        is_stream_shared,
+        stream_details.stream.is_some(),
+        stream_details.has_deferred_provider_open(),
+    );
+    if let (Some(cleanup), Some(request_id)) = (
+        pending_shared_cleanup.as_mut(),
+        stream_details
+            .provider_handle
+            .as_ref()
+            .and_then(|managed| managed.handle())
+            .and_then(|handle| handle.playback_request_id),
+    ) {
+        cleanup.set_provider_request_identity(request.session_token, request_id);
     }
-    app_state.connection_manager.release_managed_provider_handle(stream_details.provider_handle);
+    let provider_handle = if is_stream_shared && !stream_details.has_deferred_provider_open() {
+        // Transfer the ManagedProviderHandle to the shared-stream manager.
+        // Ownership stays with the managed type across all awaits; the shared-stream
+        // manager disarms it only once it holds the write lock and commits to a new
+        // shared origin. If the future is cancelled before that point the Drop guard
+        // releases the slot.
+        stream_details.provider_handle.take()
+    } else {
+        None
+    };
+
+    opened.stream_channel.shared = is_stream_shared;
+    if is_stream_shared {
+        opened.stream_channel.shared_joined_existing = Some(false);
+        opened.stream_channel.shared_stream_id = Some(u64::from(metering.meter_uid));
+    } else {
+        opened.stream_channel.shared_joined_existing = None;
+        opened.stream_channel.shared_stream_id = None;
+    }
+    if is_stream_shared {
+        stream_details.shared_subscriber_id =
+            pending_shared_cleanup.as_ref().map(tuliprox_session::PendingSharedSubscriberCleanup::capability);
+    }
+    Ok(PreparedStream {
+        is_stream_shared,
+        pending_shared_cleanup,
+        metering,
+        provider_handle,
+        burst_secs: 0,
+        group_failover: None,
+        open_failure: None,
+        should_pin_provider: false,
+        user_agent_stream_index: None,
+        created_media_session: None,
+        adopted_media_version: None,
+    })
+}
+
+async fn ensure_media_session(
+    request: &ProviderStreamRequest<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
+    prepared: &mut PreparedStream,
+    provider_name: Option<&str>,
+    actual_request_url: &Arc<str>,
+) {
+    // In the no-limits path there may be no placeholder yet. The body needs the
+    // session's media flag before its first byte; create that session now.
+    // Only the write-lock created bit decides ownership: a concurrent
+    // request may have inserted the session after the checks above, and
+    // an adopter must not terminate it on a later registration error.
+    if !prepared.is_stream_shared
+        && !derived.item_type.is_live()
+        && derived.item_type.requires_provider_affinity()
+        && derived.placeholder_identity.is_none()
+        && request.request_class != Some(PlaybackRequestClass::FollowUp)
+        && request
+            .app_state
+            .active_users
+            .media_started_flag(&request.user.username, request.session_token)
+            .await
+            .is_none()
+    {
+        if let Some(provider) = provider_name {
+            let (version, identity, created) = request
+                .app_state
+                .active_users
+                .ensure_user_session_placeholder_with_identity(
+                    crate::api::model::CreateUserSessionParams {
+                        user: request.user,
+                        session_token: request.session_token,
+                        virtual_id: derived.virtual_id,
+                        provider,
+                        stream_url: actual_request_url.as_ref(),
+                        addr: &request.fingerprint.addr,
+                        client_ip: &request.fingerprint.client_ip,
+                        connection_permission: derived.connection_permission,
+                        connection_kind: Some(derived.connection_kind),
+                        socket_bound: derived.socket_bound,
+                    },
+                    derived.playback_id,
+                    false,
+                )
+                .await;
+            derived.placeholder_identity = Some(identity);
+            if created {
+                prepared.created_media_session = Some((identity, version));
+            } else {
+                prepared.adopted_media_version = Some(version);
+            }
+        }
+    }
+}
+
+fn build_group_failover(
+    request: &ProviderStreamRequest<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
+    prepared: &mut PreparedStream,
+    opened: &mut OpenedStream,
+) {
+    // Resolved once, so the member switches and the shared stream use the same value.
+    let burst_secs =
+        request.app_state.app_config.config.load().resolve_shared_burst_secs(opened.group_burst_secs, &opened.input);
+    prepared.burst_secs = burst_secs;
+    let has_provider_stream = opened.stream_details.stream.is_some() && opened.stream_details.custom_reason.is_none();
+    let group_driver = opened.group_runtime.take().filter(|_| has_provider_stream).map(|(group, index, playback)| {
+        GroupFailoverDriver::new(
+            Arc::new(GroupFailoverContext {
+                app_state: Arc::clone(request.app_state),
+                target: Arc::clone(request.target),
+                target_name: request.target.name.as_str().into(),
+                group,
+                playback,
+                user: request.user.clone(),
+                fingerprint: request.fingerprint.clone(),
+                req_headers: request.req_headers.clone(),
+                session_token: Arc::from(request.session_token),
+                connection_kind: derived.connection_kind,
+                connection_permission: derived.connection_permission,
+                share_stream: derived.share_stream,
+                base_channel: opened.stream_channel.clone(),
+                shared_key: prepared.is_stream_shared.then(|| Arc::from(derived.shared_lookup_key.as_ref())),
+                recording_slot: derived.recording_slot.take(),
+            }),
+            index,
+            burst_secs,
+        )
+    });
+    // A shared producer fails over inside the stream it feeds; a direct response through its
+    // client stream, which owns the provider slot.
+    prepared.group_failover = match group_driver {
+        Some(driver) if prepared.is_stream_shared => {
+            // The shared stream takes over this handle below.
+            let slot = prepared.provider_handle.as_ref();
+            opened.stream_details.stream = opened
+                .stream_details
+                .stream
+                .take()
+                .map(|stream| GroupFailoverStream::new(driver, stream, slot).boxed());
+            None
+        }
+        driver => driver,
+    };
+}
+
+async fn build_shared_stream_response(ctx: StreamResponseContext<'_>) -> EarlyStreamOutcome<axum::response::Response> {
+    let StreamResponseContext {
+        request,
+        derived,
+        prepared,
+        stream_options,
+        stream,
+        stream_uid,
+        log_actual_request_url,
+        provider_response,
+        ..
+    } = ctx;
+    debug_if_enabled!("Streaming shared stream request from {}", sanitize_sensitive_info(log_actual_request_url));
+    let Some(pending_shared_cleanup) = prepared.pending_shared_cleanup.take() else {
+        return Err(Box::new(StreamPlaybackOutcome::failure(
+            stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &request.user.username),
+            FailureClass::Capacity,
+        )));
+    };
+    // Shared Stream response
+    let shared_headers = provider_response.as_ref().map_or_else(Vec::new, |(h, _, _, _)| h.clone());
+    let shared_subscriber_id = pending_shared_cleanup.capability().subscriber_id();
+    if let Some((broadcast_stream, _shared_provider, _cleanup_capability)) =
+        SharedStreamManager::register_shared_stream(
+            SharedStreamCtx {
+                app_config: &request.app_state.app_config,
+                shared_stream_manager: &request.app_state.shared_stream_manager,
+                active_provider: &request.app_state.active_provider,
+                connection_manager: &request.app_state.connection_manager,
+            },
+            derived.shared_lookup_key.as_ref(),
+            stream,
+            &request.fingerprint.addr,
+            shared_subscriber_id,
+            shared_headers,
+            stream_options.buffer_size_for_cluster(derived.buffer_cluster),
+            prepared.burst_secs,
+            prepared.provider_handle.take(),
+            pending_shared_cleanup,
+            connection_priority_for_kind(request.user, derived.connection_kind),
+            derived.connection_kind,
+            &request.user.username,
+            request.session_token,
+        )
+        .await
+    {
+        prepared.metering.commit_shared_registration();
+        let (status_code, header_map) = get_stream_response_with_headers(provider_response.map(|(h, s, _, _)| (h, s)));
+        let mut response = axum::response::Response::builder().status(status_code);
+        for (key, value) in &header_map {
+            response = response.header(key, value);
+        }
+        let mut response = try_unwrap_body!(response.body(axum::body::Body::from_stream(broadcast_stream)));
+        mark_response_as_uncompressed(&mut response);
+        super::attach_stream_uid_header_if_eligible(
+            &mut response,
+            request.app_state,
+            request.user,
+            derived.item_type,
+            stream_uid,
+        );
+        return Ok(response);
+    }
+    Ok(StatusCode::BAD_REQUEST.into_response())
+}
+
+async fn build_direct_stream_response(ctx: StreamResponseContext<'_>) -> EarlyStreamOutcome<axum::response::Response> {
+    let StreamResponseContext {
+        request,
+        derived,
+        prepared,
+        stream,
+        stream_uid,
+        input,
+        actual_request_url,
+        log_actual_request_url,
+        provider_response,
+        provider_name,
+        ..
+    } = ctx;
+    // Previously, we always persisted the provider's final request URL into the session.
+    // For VOD-like playback that can be the wrong thing to reuse later: a seek or reopen
+    // should start from the canonical playback entrypoint, not from a provider-specific
+    // redirected target that happened to be used for an earlier request.
+    // For Movies/Series/Catchup we therefore keep the canonical request URL in the session.
+    // That avoids "session poisoning" where later seeks/resumes inherit a non-canonical URL.
+    // For live playback we still keep the redirected URL when available, because staying on
+    // the chosen upstream edge/server is often desirable there.
+    let session_url: Cow<'_, str> = if matches!(
+        derived.item_type,
+        PlaylistItemType::Catchup
+            | PlaylistItemType::Video
+            | PlaylistItemType::LocalVideo
+            | PlaylistItemType::LocalAudio
+            | PlaylistItemType::Series
+            | PlaylistItemType::LocalSeries
+            | PlaylistItemType::SeriesInfo
+            | PlaylistItemType::LocalSeriesInfo
+    ) {
+        Cow::Owned(actual_request_url.to_string())
+    } else {
+        provider_response
+            .as_ref()
+            .and_then(|(_, _, u, _)| u.as_ref())
+            .map_or_else(|| Cow::Owned(actual_request_url.to_string()), |url| Cow::Owned(url.to_string()))
+    };
+    let log_session_url = resolve_request_url_for_logging(input, session_url.as_ref());
+    if log_enabled!(log::Level::Debug) {
+        if log_session_url.eq(log_actual_request_url) {
+            debug!("Streaming stream request from {}", sanitize_sensitive_info(log_actual_request_url));
+        } else {
+            debug!(
+                "Streaming stream request for {} from {}",
+                sanitize_sensitive_info(log_actual_request_url),
+                sanitize_sensitive_info(log_session_url.as_ref())
+            );
+        }
+    }
+    let (status_code, header_map) = get_stream_response_with_headers(provider_response.map(|(h, s, _, _)| (h, s)));
+    let mut response = axum::response::Response::builder().status(status_code);
+    for (key, value) in &header_map {
+        response = response.header(key, value);
+    }
+
+    finalize_direct_session(request, derived, prepared, provider_name.as_ref(), &session_url).await?;
+
+    let body_stream = prepare_body_stream(request.app_state, derived.item_type, stream);
+    let mut response = try_unwrap_body!(response.body(body_stream));
+    mark_response_as_uncompressed(&mut response);
+    super::attach_stream_uid_header_if_eligible(
+        &mut response,
+        request.app_state,
+        request.user,
+        derived.item_type,
+        stream_uid,
+    );
+    Ok(response)
+}
+
+async fn finalize_direct_session(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    prepared: &PreparedStream,
+    provider_name: Option<&Arc<str>>,
+    session_url: &str,
+) -> EarlyStreamOutcome<()> {
+    if let Some(provider) = provider_name {
+        if matches!(
+            derived.item_type,
+            PlaylistItemType::LiveHls
+                | PlaylistItemType::LiveDash
+                | PlaylistItemType::Video
+                | PlaylistItemType::Series
+                | PlaylistItemType::SeriesInfo
+                | PlaylistItemType::LocalSeries
+                | PlaylistItemType::LocalSeriesInfo
+                | PlaylistItemType::Catchup
+        ) {
+            if let Err(error) = finalize_direct_playback_session(DirectPlaybackSessionCommit {
+                app_state: request.app_state,
+                user: request.user,
+                session_token: request.session_token,
+                virtual_id: derived.virtual_id,
+                provider,
+                session_url,
+                addr: &request.fingerprint.addr,
+                client_ip: &request.fingerprint.client_ip,
+                connection_permission: derived.connection_permission,
+                connection_kind: derived.connection_kind,
+                socket_bound: derived.socket_bound,
+                placeholder_identity: derived.placeholder_identity,
+                bound_member: derived.bound_member.as_ref(),
+                playback_id: derived.playback_id,
+                user_agent_stream_index: prepared.user_agent_stream_index,
+                should_pin_provider: prepared.should_pin_provider,
+                item_type: derived.item_type,
+                playback_extension: derived.playback_extension,
+            })
+            .await
+            {
+                return Err(Box::new(StreamPlaybackOutcome::failure(
+                    stream_admission_rejected_response(error, &request.user.username),
+                    FailureClass::Capacity,
+                )));
+            }
+            if derived.item_type == PlaylistItemType::Catchup {
+                request.app_state.active_users.mark_direct_archive(&request.user.username, request.session_token).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn no_stream_outcome(
+    request: &ProviderStreamRequest<'_>,
+    derived: &ProviderStreamDerived<'_>,
+    mut opened: OpenedStream,
+) -> StreamPlaybackOutcome {
+    request.app_state.connection_manager.release_managed_provider_handle(opened.stream_details.provider_handle.take());
     release_unbound_unless_kept(
-        app_state,
-        &user.username,
-        session_token,
-        activation.placeholder_transition_version,
-        keep_session,
+        request.app_state,
+        &request.user.username,
+        request.session_token,
+        derived.activation.placeholder_transition_version,
+        derived.keep_session,
     )
     .await;
-    if stream_details.custom_reason == Some(ProviderStreamCustomReason::ProviderExhausted) {
+    if opened.stream_details.custom_reason == Some(ProviderStreamCustomReason::ProviderExhausted) {
         record_connect_failed_attempt(ConnectFailedAttempt {
-            app_state,
-            fingerprint,
-            user,
-            stream_channel,
-            provider_name: stream_details.provider_name.unwrap_or_else(|| input.name.clone()),
-            req_headers,
+            app_state: request.app_state,
+            fingerprint: request.fingerprint,
+            user: request.user,
+            stream_channel: opened.stream_channel,
+            provider_name: opened.stream_details.provider_name.take().unwrap_or_else(|| opened.input.name.clone()),
+            req_headers: request.req_headers,
             reason: ConnectFailureReason::ProviderConnectionsExhausted,
             failure_stage: FailureStage::Admission,
         });
         return StreamPlaybackOutcome::failure(
             create_custom_video_stream_response(
-                &app_state.provider_stream_ctx(),
-                &fingerprint.addr,
+                &request.app_state.provider_stream_ctx(),
+                &request.fingerprint.addr,
                 CustomVideoStreamType::ProviderConnectionsExhausted,
             )
             .into_response(),
@@ -1566,7 +2022,7 @@ pub(crate) async fn stream_response_with_provider_handle(
     }
     StreamPlaybackOutcome::failure(
         crate::api::model::fallback_status_response(
-            no_custom_video_fallback_status(&app_state.app_config),
+            no_custom_video_fallback_status(&request.app_state.app_config),
             CustomVideoStreamType::ChannelUnavailable,
         ),
         FailureClass::Stream,

@@ -1,14 +1,14 @@
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use shared::model::{
     parse_input_override_file, parse_target_override_file, FieldError, InputOverrideFile, ItemOverridePatch,
     OverrideItemKind, OverrideParseError, TargetOverrideFile,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tuliprox_core::utils::KeyedLocks;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OverrideNameError {
@@ -221,24 +221,11 @@ pub type PreRenameHook = Arc<
         + Sync,
 >;
 
-/// Per-path async locks shared by the file repositories of this crate.
-#[derive(Default)]
-pub(crate) struct PerPathLocks {
-    locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-impl PerPathLocks {
-    pub(crate) fn lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.locks.lock();
-        locks.entry(path.to_path_buf()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-    }
-}
-
 pub struct OverrideRepository {
     dir: PathBuf,
-    locks: PerPathLocks,
+    locks: KeyedLocks<PathBuf>,
     #[cfg(test)]
-    pub(crate) pre_rename_hook: Mutex<Option<PreRenameHook>>,
+    pub(crate) pre_rename_hook: parking_lot::Mutex<Option<PreRenameHook>>,
     #[cfg(test)]
     pub(crate) fail_dir_sync: std::sync::atomic::AtomicBool,
 }
@@ -247,9 +234,9 @@ impl OverrideRepository {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            locks: PerPathLocks::default(),
+            locks: KeyedLocks::new(),
             #[cfg(test)]
-            pre_rename_hook: Mutex::new(None),
+            pre_rename_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
             fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         }

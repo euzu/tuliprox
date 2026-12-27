@@ -1124,12 +1124,13 @@ pub(crate) fn metadata_hook_item(
     title: &str,
     existing: Option<&XtreamPlaylistItem>,
 ) -> PlaylistItem {
+    let title = shared::utils::unique_arc_str(title);
     let mut header = PlaylistItemHeader {
         input_name: Arc::clone(&input.name),
         xtream_cluster: cluster,
         item_type: PlaylistItemType::from(cluster),
-        title: shared::utils::unique_arc_str(title),
-        name: shared::utils::unique_arc_str(title),
+        title: Arc::clone(&title),
+        name: title,
         ..PlaylistItemHeader::default()
     };
     if let ProviderIdType::Id(provider_id) = id {

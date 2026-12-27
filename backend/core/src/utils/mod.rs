@@ -11,6 +11,7 @@ pub mod ffmpeg;
 mod file;
 mod hls_duration;
 mod json_utils;
+mod keyed_locks;
 mod logging;
 mod lru_cache;
 pub mod memory;
@@ -82,6 +83,7 @@ pub use self::{
     file::*,
     hls_duration::{format_hls_duration_ms, hls_target_duration_secs},
     json_utils::*,
+    keyed_locks::*,
     logging::*,
     lru_cache::*,
     memory::release_free_heap,

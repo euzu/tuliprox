@@ -177,7 +177,7 @@ pub(in crate::xtream_repository::tests) fn fail_detail_preservation_after_qualit
     published_path: &Path,
     staging_path: &Path,
 ) -> Result<PreserveDetailsOutcome, TuliproxError> {
-    preserve_details_with_injected_operation_failure(published_path, staging_path, DetailPreservationOperation::Commit)
+    preserve_details_with_injected_operation_failure(published_path, staging_path, DetailPreservationOperation::Rewrite)
 }
 
 pub(in crate::xtream_repository::tests) fn read_series_props(path: &Path, provider_id: u32) -> SeriesStreamProperties {

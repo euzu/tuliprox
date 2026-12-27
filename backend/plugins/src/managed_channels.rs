@@ -18,13 +18,13 @@ use shared::{
     utils::{Internable, PROVIDER_SCHEME_PREFIX},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::Instant,
 };
 use tokio::{io::AsyncReadExt, sync::Mutex as AsyncMutex};
-use tuliprox_core::utils::{with_folded_epg_id, write_file_atomic};
+use tuliprox_core::utils::{with_folded_epg_id, write_file_atomic, KeyedLocks};
 use tuliprox_plugin_api::bindings::{
     exports::tuliprox::plugin::{
         managed_channel_hooks::{self as wit_v1, ManagedChannel},
@@ -108,19 +108,15 @@ struct Snapshot {
     guide_channels: Vec<PluginEpgChannel>,
 }
 
-type SnapshotLocks = HashMap<PathBuf, Arc<AsyncMutex<()>>>;
-
 pub(crate) struct ManagedSnapshots {
     root: PathBuf,
-    locks: Mutex<SnapshotLocks>,
+    locks: KeyedLocks<PathBuf>,
 }
 
 impl ManagedSnapshots {
-    pub(crate) fn new(root: PathBuf) -> Self { Self { root, locks: Mutex::new(HashMap::new()) } }
+    pub(crate) fn new(root: PathBuf) -> Self { Self { root, locks: KeyedLocks::new() } }
 
-    fn lock_for(&self, path: &Path) -> Arc<AsyncMutex<()>> {
-        Arc::clone(self.locks.lock().unwrap_or_else(PoisonError::into_inner).entry(path.to_path_buf()).or_default())
-    }
+    fn lock_for(&self, path: &Path) -> Arc<AsyncMutex<()>> { self.locks.lock_for(path) }
 }
 
 struct ManagedChannelInput {

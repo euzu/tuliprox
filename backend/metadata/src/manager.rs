@@ -54,7 +54,7 @@ pub enum TaskKey {
 /// - Workers terminate after an idle timeout and are respawned on demand
 pub struct MetadataUpdateManager {
     /// Per-input worker senders. Worker is spawned when entry is created.
-    workers: DashMap<Arc<str>, InputWorkerContext>,
+    workers: Arc<DashMap<Arc<str>, InputWorkerContext>>,
     /// Synchronizes cancellation token rotation with worker context creation.
     worker_lifecycle_lock: ParkingMutex<()>,
     /// Terminal shutdown flag; once set, token rotation must not reactivate workers.

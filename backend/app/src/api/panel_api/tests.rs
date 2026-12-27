@@ -10,5 +10,6 @@ mod persistence;
 mod query;
 mod retry;
 mod support;
+mod sync_boot;
 
 use self::support::source_doc_with_aliases;

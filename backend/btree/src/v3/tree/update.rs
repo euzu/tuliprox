@@ -1,16 +1,17 @@
 use super::{
     commit_ordered_page_refs_under_existing_lock, encode_value, invalid_data, invalid_input, is_verified,
     mark_verified, query_transaction, recover_pending_under_existing_lock, recovery_error, stage_delete, stage_upsert,
-    validate_transaction_links, verify_full, with_exclusive_sidecar, BPlusTree, BPlusTreeMetadata, BPlusTreeQuery,
-    BPlusTreeUpdate, DatabaseHeader, DatabaseImage, ExclusiveSidecarGuard, FlushPolicy, VerifiedIdentity,
-    WalOperationError, WalOutcome, WriteScratch, WriteTransaction, PAGE_SIZE,
+    sync_parent_directory, validate_transaction_links, verify_full, with_exclusive_sidecar, BPlusTree,
+    BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeUpdate, DatabaseHeader, DatabaseImage, ExclusiveSidecarGuard,
+    FlushPolicy, NoLeafIndex, VerifiedIdentity, WalOperationError, WalOutcome, WriteScratch, WriteTransaction,
+    PAGE_SIZE,
 };
 use crate::{
     codec::{binary_serialize, binary_serialize_into},
     common::{read_exact_at_offset, BPlusTreeError},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, io, marker::PhantomData, path::Path};
+use std::{fs::File, io, marker::PhantomData, path::Path};
 
 pub(super) struct ActiveBatch {
     pub(super) base: DatabaseImage,
@@ -379,7 +380,12 @@ where
         }
     }
 
-    pub fn compact(&mut self) -> io::Result<()> {
+    /// Rewrites the database without free or half-filled pages.
+    pub fn compact(&mut self) -> io::Result<()> { self.rewrite(|_, _| Ok(())) }
+
+    /// Rewrites the database in key order and lets `change` adjust each value on the way. Entries
+    /// are streamed, so memory does not grow with the database. An error keeps the old database.
+    pub fn rewrite(&mut self, mut change: impl FnMut(&K, &mut V) -> io::Result<()>) -> io::Result<()> {
         self.commit()?;
         let filepath = self.filepath.clone();
         let header = with_exclusive_sidecar(&filepath, || {
@@ -387,15 +393,18 @@ where
             let mut query = BPlusTreeQuery::<K, V>::from_file_unlocked(File::open(&filepath)?)?;
             let _ = verify_full(&mut query)?;
             let metadata = query.header.metadata.clone();
-            let mut entries = BTreeMap::new();
-            for entry in query.iter() {
-                let (key, value) = entry?;
-                let _ = entries.insert(key, value);
-            }
-            drop(query);
-
-            let mut replacement = BPlusTree { entries, metadata, dirty: true };
-            let _ = replacement.store_exclusive(&filepath)?;
+            let _ = BPlusTree::<K, V>::store_stream_exclusive_with_directory_sync(
+                &filepath,
+                metadata,
+                query.disk_iter().map(|entry| {
+                    let (key, mut value) = entry?;
+                    change(&key, &mut value)?;
+                    Ok((key, value))
+                }),
+                &mut NoLeafIndex,
+                sync_parent_directory,
+                &mut false,
+            )?;
             let file = File::open(&filepath)?;
             let mut page = [0; PAGE_SIZE];
             read_exact_at_offset(&file, &mut page, 0)?;

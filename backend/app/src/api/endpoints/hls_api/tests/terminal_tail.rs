@@ -1192,25 +1192,25 @@ pub(in crate::api::endpoints::hls_api::tests) async fn publication_fixture_with_
     user.username = "hls-user".to_string();
     user.password = "hls-pass".to_string();
     let entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345);
-    let entry_response = super::super::handle_hls_stream_request(
-        &test_fingerprint(),
-        &app_state,
-        &user,
-        &target,
-        None,
-        None,
-        &origin_manifest_url,
-        None,
-        test_hls_entry_stream_context(12345, "channel-a", None),
-        &input,
-        &HeaderMap::new(),
-        UserConnectionPermission::Allowed,
-        Some(ConnectionKind::Normal),
-        &entry_path,
-        super::super::HlsRequestStage::Entry,
-        None,
-        false,
-    )
+    let entry_response = super::super::handle_hls_stream_request(super::super::HlsStreamRequest {
+        fingerprint: &test_fingerprint(),
+        app_state: &app_state,
+        user: &user,
+        target: &target,
+        user_session: None,
+        session_token_hint: None,
+        hls_url: &origin_manifest_url,
+        archive_reference: None,
+        stream_context: test_hls_entry_stream_context(12345, "channel-a", None),
+        input: &input,
+        req_headers: &HeaderMap::new(),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        original_hls_entry_path: &entry_path,
+        stage: super::super::HlsRequestStage::Entry,
+        entry_identity: None,
+        is_head: false,
+    })
     .await
     .into_response();
     let (_, media_playlist_uri) = single_variant_master_playlist(entry_response).await;
