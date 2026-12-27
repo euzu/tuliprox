@@ -207,13 +207,25 @@ impl Client {
         Ok(providers::http_get_json(Gate::ESPN, url, route, Some(USER_AGENT))?)
     }
 
-    /// One attempt at `url` with the given per-attempt timeout, through the
-    /// ESPN backoff gate. A 5xx or a transport failure is returned at once:
-    /// the caller is a hook with its own deadline and decides what a failure
-    /// costs, not a task that may spend the retry budget.
+    /// One attempt at `url` with the given timeout, through the ESPN backoff
+    /// gate. The timeout bounds each phase and the whole request, body
+    /// included, so a slowly answering server cannot pass the caller's own
+    /// deadline. A 5xx or a transport failure is returned at once: the caller
+    /// is a hook with its own deadline and decides what a failure costs, not
+    /// a task that may spend the retry budget.
     pub fn get_json_once(&self, url: &str, timeout: Duration) -> Result<Value, Error> {
         let route = route_of(&self.base_url, url);
-        Ok(providers::http_get_json_policy(Gate::ESPN, url, url, None, route, Some(USER_AGENT), 1, timeout)?)
+        Ok(providers::http_get_json_policy(
+            Gate::ESPN,
+            url,
+            url,
+            None,
+            route,
+            Some(USER_AGENT),
+            1,
+            timeout,
+            Some(timeout),
+        )?)
     }
 }
 
@@ -698,10 +710,12 @@ mod tests {
         assert_eq!(client.team_schedule_fixture_once("soccer", "ger.1", "132", timeout), Err(Error::Status(503)));
         assert_eq!(mock::http_requests().len(), 1, "a 5xx is not retried in one attempt");
         assert_eq!(mock::http_requests()[0].timeout_value(), Some(timeout));
+        assert_eq!(mock::http_requests()[0].total_timeout_value(), Some(timeout), "the whole request is bounded");
 
         mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/teams/8/schedule"), 200, "{}");
         assert_eq!(client.team_schedule_once("football", "nfl", "8", timeout), Ok(serde_json::json!({})));
         assert_eq!(mock::http_requests()[1].timeout_value(), Some(timeout));
+        assert_eq!(mock::http_requests()[1].total_timeout_value(), Some(timeout));
     }
 
     #[test]

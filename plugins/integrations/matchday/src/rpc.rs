@@ -63,9 +63,9 @@ const EVENTS_BUDGET_BYTES: usize = HARD_BUDGET_BYTES;
 const PLAYER_EVENTS_BUDGET_BYTES: usize = HARD_BUDGET_BYTES;
 const PLAYER_STANDINGS_BUDGET_BYTES: usize = HARD_BUDGET_BYTES;
 const PLAYER_SEASON_BUDGET_BYTES: usize = HARD_BUDGET_BYTES;
-/// Per-attempt timeout of one season request from a player hook: a soccer
-/// season asks two URLs, so two attempts of this stay below the five-second
-/// hook deadline with room for parsing and answering.
+/// Timeout of one season request from a player hook, per phase and in total:
+/// a soccer season asks two URLs, so both stay below the five-second hook
+/// deadline with room for parsing and answering.
 const SEASON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most `managed_channel_ref` objects one player answer carries: the host
 /// refuses an answer with more.

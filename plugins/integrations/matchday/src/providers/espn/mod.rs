@@ -138,7 +138,8 @@ impl Provider {
     /// the played games, `schedule?fixture=true` the coming ones - so both are
     /// fetched and joined by event id, the played copy winning a duplicate.
     /// Every other sport needs the one schedule answer. Each URL is asked
-    /// once with `timeout`; a failed answer fails the season.
+    /// once with `timeout` as per-phase and total bound; a failed answer
+    /// fails the season.
     pub fn team_season(
         &self,
         league: &str,
@@ -554,6 +555,9 @@ mod tests {
                 format!("{BASE}/soccer/ger.1/teams/132/schedule?fixture=true"),
             ]
         );
+        let totals: Vec<Option<std::time::Duration>> =
+            mock::http_requests().iter().map(http::Request::total_timeout_value).collect();
+        assert_eq!(totals, [Some(std::time::Duration::from_secs(2)), Some(std::time::Duration::from_secs(2))]);
     }
 
     #[test]

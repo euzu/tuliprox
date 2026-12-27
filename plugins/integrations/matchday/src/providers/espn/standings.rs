@@ -257,6 +257,9 @@ fn collect_groups(
         }
     }
     if depth >= MAX_DEPTH {
+        if subtree_has_entries(node) {
+            *truncated = true;
+        }
         return;
     }
     if let Some(children) = node.get("children").and_then(Value::as_array) {
@@ -268,6 +271,31 @@ fn collect_groups(
             }
         }
     }
+}
+
+/// Whether a descendant below `node` carries entries a group would be left
+/// out for. The scan is bounded; a subtree past the bound counts as carrying
+/// entries, so the table is marked truncated rather than scanned without end.
+fn subtree_has_entries(node: &Value) -> bool {
+    let mut pending: Vec<&Value> =
+        node.get("children").and_then(Value::as_array).map_or_else(Vec::new, |children| children.iter().collect());
+    let mut visited = 0usize;
+    while let Some(current) = pending.pop() {
+        if current
+            .pointer("/standings/entries")
+            .is_some_and(|entries| entries.as_array().is_some_and(|list| !list.is_empty()))
+        {
+            return true;
+        }
+        visited += 1;
+        if visited > MAX_ROWS * 16 {
+            return true;
+        }
+        if let Some(children) = current.get("children").and_then(Value::as_array) {
+            pending.extend(children.iter());
+        }
+    }
+    false
 }
 
 /// Whether any entry of the tree carries a tie count other than zero. Only
@@ -521,6 +549,43 @@ mod tests {
         let table = parse(&payload, "football");
         assert_eq!(table.groups[0].rows.len(), MAX_ROWS);
         assert!(table.truncated);
+    }
+
+    #[test]
+    fn groups_below_the_depth_limit_mark_the_table_truncated() {
+        let entry = json!({"team": {"id": "1", "displayName": "Team One"}, "stats": []});
+        let wrap = |mut node: Value, levels: usize| {
+            for _ in 0..levels {
+                node = json!({"children": [node]});
+            }
+            node
+        };
+
+        // The entries node sits below the depth limit: its group is left out.
+        let deep = wrap(json!({"name": "Deep", "standings": {"entries": [entry.clone()]}}), MAX_DEPTH + 1);
+        let table = parse(&deep, "football");
+        assert!(table.groups.is_empty(), "the deep group is not parsed");
+        assert!(table.truncated, "the omitted group marks the table truncated");
+
+        // The entries node sits at the depth limit as a leaf: nothing is left out.
+        let leaf = wrap(json!({"name": "Leaf", "standings": {"entries": [entry.clone()]}}), MAX_DEPTH);
+        let table = parse(&leaf, "football");
+        assert_eq!(table.groups.len(), 1);
+        assert!(!table.truncated, "a leaf at the depth limit omits nothing");
+
+        // The shallow group is parsed, its child below the limit is left out.
+        let shallow = wrap(
+            json!({
+                "name": "Shallow",
+                "standings": {"entries": [entry.clone()]},
+                "children": [{"name": "Deep", "standings": {"entries": [entry]}}],
+            }),
+            MAX_DEPTH,
+        );
+        let table = parse(&shallow, "football");
+        assert_eq!(table.groups.len(), 1);
+        assert_eq!(table.groups[0].name, "Shallow");
+        assert!(table.truncated, "the omitted child group marks the table truncated");
     }
 
     #[test]

@@ -748,7 +748,7 @@ The fetch is bounded so a player call cannot turn into an ESPN lane:
 - at most 20 fetches in 10 minutes for the whole plugin, counted before the request (the counter lives in the plugin
   KV store, which all plugin instances share) — over the limit no request is sent and the answer is the stale season
   or `available: false` with `reason: "busy"`;
-- the ESPN backoff gate applies as everywhere; each URL is asked once with a two-second timeout, so even the two
+- the ESPN backoff gate applies as everywhere; each URL is asked once with a two-second total timeout, so even the two
   requests of a soccer team stay below the five-second hook deadline;
 - a failed fetch is remembered for five minutes, so a broken team is not asked on every click (`reason: "failed"`
   when no stale season exists);
@@ -809,7 +809,7 @@ ones — joined by event id; every other sport needs the one schedule answer. Th
 | Logos | through the host image cache: 2 MiB per image, 64 MiB per plugin |
 | Upstream requests | host outbound HTTP limits: 30 s per attempt, 8 concurrent, 20 per second (burst 40), circuit breaker after 5 failures for 30 s |
 | Standings tables | written by the `refresh-schedules` task only: one request per league per hour, 40 groups and 400 rows per table |
-| Team seasons from a player call | at most 20 fetches in 10 minutes for the whole plugin, one attempt per URL at a 2 s timeout; 128 fixed season slots with at most 200 games each |
+| Team seasons from a player call | at most 20 fetches in 10 minutes for the whole plugin, one attempt per URL at a 2 s total timeout; 128 fixed season slots with at most 200 games each |
 
 The match work is bounded: what does not fit into one `playlist.loaded` call is left for the next run. When the
 channel or programme budget of a binding runs out, the remaining team guides are omitted and the cut is logged, so the

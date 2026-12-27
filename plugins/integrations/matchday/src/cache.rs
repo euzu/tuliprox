@@ -8,6 +8,7 @@
 //! | `stats:<league>:<team id>` | one team's record, streak, ranks and scoring averages |
 //! | `rankings:<league>` | a league's poll rankings as `{team id: rank}` |
 //! | `standings:<league>` | one league's standings table for the player answer |
+//! | `standingsattempt:<league>` | when the standings fetch of a league last failed, against asking again inside the hour |
 //! | `season:<slot>` | one team's season games and bye week, fetched for a player; the slot is a stable hash of `<league>:<team id>` and the value names its owner |
 //! | `seasonfail:<slot>` | when the season fetch of the slot's owner last failed, against asking again |
 //! | `espn:season-window` | the shared counter of the season fetches of this window |
@@ -358,6 +359,27 @@ pub fn store_standings(league: &str, table: &crate::model::StandingsTable, ttl_s
     register(CacheRef::Standings { league: league.trim().to_string() })
 }
 
+/// The cache key of one league's failed standings attempt.
+#[must_use]
+pub fn standings_attempt_key(league: &str) -> String { format!("standingsattempt:{}", league.trim()) }
+
+/// Whether a league's failed standings attempt is cached. An expired entry is
+/// still present.
+fn is_standings_attempt_present(league: &str) -> bool { header(&standings_attempt_key(league)).is_some() }
+
+/// Whether a league's standings fetch failed inside [`TTL_STANDINGS_SECS`]:
+/// the failed request counts as the attempt for the hour, and the cached
+/// table of the league stays as it is.
+#[must_use]
+pub fn is_standings_attempt_fresh(league: &str) -> bool { fresh_header(&standings_attempt_key(league)).is_some() }
+
+/// Remembers a failed standings request at the host clock, for one standings
+/// TTL, so the next scheduled run does not ask the same league again.
+pub fn store_standings_attempt(league: &str, at: i64) -> Result<(), String> {
+    chunk::store_meta(&standings_attempt_key(league), &at, meta_for(0, TTL_STANDINGS_SECS))?;
+    register(CacheRef::StandingsAttempt { league: league.trim().to_string() })
+}
+
 /// One team's season as the cache keeps it: its owner, the bye week and the
 /// games. The owner names the team the slot currently holds; a reader whose
 /// team differs reads the slot as empty.
@@ -480,12 +502,24 @@ struct SeasonWindow {
 /// instance; an in-memory counter would spend the limit once per instance.
 /// KV writes commit at the end of a guest call and there is no
 /// compare-and-swap, so calls that run at the same moment can both read the
-/// same count - the same limit the cache registry already accepts. A store
-/// that cannot be written is logged by the caller path and counts as spent
-/// here: the limit is a guard against asking too much, not a lock.
+/// same count - the same limit the cache registry already accepts. A counter
+/// that cannot be read or cannot be stored refuses the fetch: an unreadable
+/// counter is not a missing one, and an unstored count would let later calls
+/// pass the same check again. An unreadable counter is overwritten with a
+/// fresh window while refusing, so one bad value cannot refuse every fetch.
 #[must_use]
 pub fn try_consume_season_fetch(now: i64) -> bool {
-    let window = load_value::<SeasonWindow>(SEASON_WINDOW_KEY).unwrap_or_default();
+    let window = match chunk::load::<SeasonWindow>(SEASON_WINDOW_KEY) {
+        Ok(window) => window.unwrap_or_default(),
+        Err(err) => {
+            warn!("the season fetch counter could not be read: {err}");
+            let fresh = SeasonWindow { started_at: now, count: 1 };
+            if let Err(store_err) = chunk::store(SEASON_WINDOW_KEY, &fresh) {
+                warn!("the season fetch counter could not be stored: {store_err}");
+            }
+            return false;
+        }
+    };
     let mut window = if window.started_at <= now
         && now < window.started_at.saturating_add(SEASON_FETCH_WINDOW_SECS)
         && window.started_at > 0
@@ -500,6 +534,7 @@ pub fn try_consume_season_fetch(now: i64) -> bool {
     window.count = window.count.saturating_add(1);
     if let Err(err) = chunk::store(SEASON_WINDOW_KEY, &window) {
         warn!("the season fetch counter could not be stored: {err}");
+        return false;
     }
     true
 }
@@ -541,6 +576,7 @@ enum CacheRef {
     Stats { league: String, team: String },
     Rankings { league: String },
     Standings { league: String },
+    StandingsAttempt { league: String },
 }
 
 /// The registry of the cache keys written, for the sweep. It is a hint, not the
@@ -670,6 +706,9 @@ pub fn sweep(from_day: i64, to_day: i64, leagues: &[String], teams: &[(String, S
             ),
             CacheRef::Rankings { league } => (rankings_key(league), configured(league), is_rankings_present(league)),
             CacheRef::Standings { league } => (standings_key(league), configured(league), is_standings_present(league)),
+            CacheRef::StandingsAttempt { league } => {
+                (standings_attempt_key(league), configured(league), is_standings_attempt_present(league))
+            }
         };
         let expired = header(&key).is_none_or(|header| expired(&header.meta));
         let drop = !present || (expired && !within);
@@ -1191,6 +1230,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_or_unstored_season_window_refuses_the_fetch() {
+        mock::reset();
+        mock::set_now(20_000_000);
+        assert!(try_consume_season_fetch(20_000_000), "a missing counter starts a window");
+
+        // A counter that cannot be read is not a missing one.
+        chunk::store(SEASON_WINDOW_KEY, &"not-a-window").expect("the wrong value stores");
+        assert!(!try_consume_season_fetch(20_000_000), "an unreadable counter refuses the fetch");
+        assert!(
+            try_consume_season_fetch(20_000_000),
+            "the refusal stored a fresh window, so the next fetch goes ahead"
+        );
+
+        mock::reset();
+        mock::set_now(20_000_000);
+        mock::set_kv_unavailable("quota");
+        assert!(!try_consume_season_fetch(20_000_000), "a counter that cannot be stored spends no fetch");
+    }
+
+    #[test]
     fn the_sweep_drops_the_standings_of_an_unconfigured_league_after_the_ttl() {
         mock::reset();
         mock::set_now(23_000_000);
@@ -1207,6 +1266,25 @@ mod tests {
         assert_eq!(removed, 1, "after the ttl the unconfigured league's table goes");
         assert!(is_standings_present("nfl"), "expired but configured stays");
         assert!(!is_standings_present("nba"));
+    }
+
+    #[test]
+    fn the_sweep_drops_a_failed_standings_attempt_of_an_unconfigured_league_after_the_ttl() {
+        mock::reset();
+        mock::set_now(24_000_000);
+        store_standings_attempt("nfl", 24_000_000).expect("the attempt stores");
+        store_standings_attempt("nba", 24_000_000).expect("the attempt stores");
+        assert!(is_standings_attempt_fresh("nba"));
+
+        let removed = sweep(20261128, 20261130, &["nfl".to_string()], &[]).expect("the sweep runs");
+        assert_eq!(removed, 0, "a fresh attempt stays even when its league left");
+
+        mock::advance(i64::from(TTL_STANDINGS_SECS));
+        assert!(!is_standings_attempt_fresh("nba"), "the attempt memory has passed");
+        let removed = sweep(20261128, 20261130, &["nfl".to_string()], &[]).expect("the sweep runs");
+        assert_eq!(removed, 1, "after the ttl the unconfigured league's attempt goes");
+        assert!(is_standings_attempt_present("nfl"), "expired but configured stays");
+        assert!(!is_standings_attempt_present("nba"));
     }
 
     #[test]

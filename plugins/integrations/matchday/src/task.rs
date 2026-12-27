@@ -874,15 +874,29 @@ struct StandingsRefresh {
 /// provider is ESPN and that has team endpoints, unless its cached table is
 /// still inside its TTL: at most one request per league per TTL, and an empty
 /// answer is stored too, so a league without a table is not asked again
-/// before the TTL ends. A failed request keeps the cached table.
+/// before the TTL ends. A failed request keeps the cached table and counts
+/// as the attempt for the TTL, so the league is due again after the hour.
 fn refresh_standings(provider: &espn::Provider, settings: &Settings, deadline: i64) -> StandingsRefresh {
     let mut out = StandingsRefresh::default();
     for code in crate::rpc::player_league_codes(settings) {
-        if !crate::rpc::league_has_team_data(&code) || cache::is_standings_fresh(&code) {
+        if !crate::rpc::league_has_team_data(&code)
+            || cache::is_standings_fresh(&code)
+            || cache::is_standings_attempt_fresh(&code)
+        {
             continue;
         }
         if clock::now_unix() >= deadline {
             out.stopped = true;
+            break;
+        }
+        // Under a running wait nothing is sent, so the league is not asked and
+        // the wait counts as no attempt of this league.
+        if stop_at_backoff(
+            "espn",
+            crate::providers::backoff::Gate::ESPN.active(clock::now_unix()),
+            "the standings step",
+            &mut out.backoff,
+        ) {
             break;
         }
         match provider.standings(&code) {
@@ -895,6 +909,9 @@ fn refresh_standings(provider: &espn::Provider, settings: &Settings, deadline: i
                 }
             }
             Err(err) => {
+                if let Err(store_err) = cache::store_standings_attempt(&code, clock::now_unix()) {
+                    warn!("could not remember the failed standings attempt of `{code}`: {store_err}");
+                }
                 if stop_at_backoff("espn", err.backoff_until(), "the standings step", &mut out.backoff) {
                     break;
                 }
@@ -2412,6 +2429,41 @@ mod tests {
         assert_eq!(table, old);
         assert_eq!(fetched_at, Some(NOW), "the failed request wrote nothing");
         assert_eq!(standings_requests().len(), 3, "the request was attempted with its retries");
+
+        // The failed request counts as an attempt: the next run inside the hour
+        // does not ask again, and the old table stays.
+        let again = refresh(&settings).expect("the run succeeds");
+        assert!(!again.contains("standings table"), "{again}");
+        assert_eq!(standings_requests().len(), 3, "inside the hour the failed league is not asked again");
+        let (table, fetched_at) = cache::load_standings("nfl").expect("the old table is still cached");
+        assert_eq!(table, old);
+        assert_eq!(fetched_at, Some(NOW));
+
+        // Past the hour since the failed attempt, the league is asked once more.
+        mock::advance(i64::from(cache::TTL_STANDINGS_SECS) + 1);
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/football/nfl/standings"),
+            200,
+            include_str!("../tests/fixtures/espn_standings_nfl.json"),
+        );
+        let later = refresh(&settings).expect("the run succeeds");
+        assert!(later.contains("1 standings table(s)"), "{later}");
+        assert_eq!(standings_requests().len(), 4, "past the hour the table is asked once more");
+    }
+
+    #[test]
+    fn a_standings_step_under_the_backoff_gate_sends_no_request_and_records_no_attempt() {
+        mock::reset();
+        mock::set_now(NOW);
+        let until = crate::providers::backoff::Gate::ESPN.start(NOW, None);
+        let provider = espn::Provider::new(BASE);
+        let settings = nfl_settings();
+
+        let out = refresh_standings(&provider, &settings, NOW + 600);
+        assert_eq!(out.backoff, Some(until), "the step stops at the running wait");
+        assert_eq!(standings_requests().len(), 0, "nothing was sent");
+        assert!(!cache::is_standings_attempt_fresh("nfl"), "no request was sent, so no attempt counts");
     }
 
     #[test]
