@@ -119,12 +119,16 @@ pub(super) fn get_mime_type(headers: &HeaderMap, resource_url: &str) -> Option<S
 /// the watcher, which resets its idle deadline, so a slow but active download
 /// stays counted. The watcher releases the permit exactly once: when the
 /// stream ends or errors (its sender is dropped), when the stream is dropped,
-/// or when no byte arrives for the idle timeout. On idle it also marks the
-/// stream ended and wakes it, so the upstream transfer stops.
+/// or when no byte arrives for the idle timeout. Only a transfer whose last
+/// poll waits for the upstream is ended at the idle timeout; when nobody
+/// reads (the client stopped, or the tee is blocked by its receiver) only the
+/// permit goes and the transfer continues on the next poll.
 struct PermitBodyStream<S> {
     inner: Option<S>,
     activity: Option<watch::Sender<tokio::time::Instant>>,
     ended: Arc<AtomicBool>,
+    // True while the last poll returned Pending: the reader waits for the upstream.
+    waiting: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
     done: bool,
 }
@@ -155,6 +159,7 @@ impl<S: Stream<Item = Result<Bytes, StreamError>> + Unpin> Stream for PermitBody
         };
         match Pin::new(inner).poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
+                self.waiting.store(false, Ordering::SeqCst);
                 if !bytes.is_empty() {
                     if let Some(activity) = self.activity.as_ref() {
                         activity.send_modify(|instant| *instant = tokio::time::Instant::now());
@@ -171,6 +176,7 @@ impl<S: Stream<Item = Result<Bytes, StreamError>> + Unpin> Stream for PermitBody
                 Poll::Ready(None)
             }
             Poll::Pending => {
+                self.waiting.store(true, Ordering::SeqCst);
                 if let Ok(mut slot) = self.waker.lock() {
                     *slot = Some(cx.waker().clone());
                 }
@@ -186,13 +192,15 @@ impl<S: Stream<Item = Result<Bytes, StreamError>> + Unpin> Stream for PermitBody
 
 fn with_permit_held<S>(stream: S, permit: Option<OwnedSemaphorePermit>) -> PermitBodyStream<S> {
     let ended = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(AtomicBool::new(false));
     let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
     let Some(permit) = permit else {
-        return PermitBodyStream { inner: Some(stream), activity: None, ended, waker, done: false };
+        return PermitBodyStream { inner: Some(stream), activity: None, ended, waiting, waker, done: false };
     };
     let (activity_tx, mut activity_rx) = watch::channel(tokio::time::Instant::now());
     tokio::spawn({
         let ended = Arc::clone(&ended);
+        let waiting = Arc::clone(&waiting);
         let waker = Arc::clone(&waker);
         async move {
             // The task owns the permit until the wait ends: the body ended, errored or was
@@ -202,13 +210,27 @@ fn with_permit_held<S>(stream: S, permit: Option<OwnedSemaphorePermit>) -> Permi
             loop {
                 tokio::select! {
                     () = tokio::time::sleep_until(deadline) => {
-                        ended.store(true, Ordering::SeqCst);
-                        if let Ok(mut slot) = waker.lock() {
-                            if let Some(waker) = slot.take() {
-                                waker.wake();
+                        // A late watcher can miss the newest byte: measure from the latest activity.
+                        let latest = *activity_rx.borrow() + RESOURCE_ATTEMPT_TIMEOUT;
+                        if latest > tokio::time::Instant::now() {
+                            deadline = latest;
+                        } else if waiting.load(Ordering::SeqCst) {
+                            // A byte can land between the activity read and this check: measure once more.
+                            let latest = *activity_rx.borrow() + RESOURCE_ATTEMPT_TIMEOUT;
+                            if latest > tokio::time::Instant::now() {
+                                deadline = latest;
+                            } else {
+                                ended.store(true, Ordering::SeqCst);
+                                if let Ok(mut slot) = waker.lock() {
+                                    if let Some(waker) = slot.take() {
+                                        waker.wake();
+                                    }
+                                }
+                                break;
                             }
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     changed = activity_rx.changed() => {
                         if changed.is_err() {
@@ -220,7 +242,7 @@ fn with_permit_held<S>(stream: S, permit: Option<OwnedSemaphorePermit>) -> Permi
             }
         }
     });
-    PermitBodyStream { inner: Some(stream), activity: Some(activity_tx), ended, waker, done: false }
+    PermitBodyStream { inner: Some(stream), activity: Some(activity_tx), ended, waiting, waker, done: false }
 }
 
 pub(super) async fn build_resource_stream_response(
@@ -894,13 +916,81 @@ mod permit_tests {
             assert_eq!(semaphore.available_permits(), 0, "permit survives past the total attempt timeout");
         }
 
-        // No byte for the idle timeout: the transfer ends and frees the permit.
+        // The reader waits for the upstream and no byte arrives for the idle
+        // timeout: the transfer ends and frees the permit.
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Pending), "the reader waits");
         tokio::time::advance(RESOURCE_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
         pump().await;
         assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Err(_)))), "idle transfer ends with an error");
         assert_eq!(semaphore.available_permits(), 1, "idle end releases the permit exactly once");
         assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(None)));
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_transfer_releases_only_the_permit_and_continues_when_read_again() {
+        let semaphore = one_permit();
+        let permit = semaphore.clone().acquire_owned().await.expect("permit");
+        let (inner, items) = ControlledStream::new();
+        let mut stream = with_permit_held(inner, Some(permit));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        items.lock().expect("items lock").push_back(Ok(Bytes::from_static(b"first")));
+        assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Ok(ref bytes))) if &**bytes == b"first"));
+
+        // Nobody polls for longer than the idle timeout: the permit goes, the transfer stays.
+        tokio::time::advance(RESOURCE_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
+        pump().await;
+        assert_eq!(semaphore.available_permits(), 1, "idle releases the permit");
+
+        items.lock().expect("items lock").push_back(Ok(Bytes::from_static(b"second")));
+        assert!(
+            matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Ok(ref bytes))) if &**bytes == b"second"),
+            "the transfer continues when the client reads again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_watcher_rechecks_the_latest_activity_before_ending_a_waiting_transfer() {
+        // Repeated: the watcher select can take either ready branch, and only the
+        // recheck keeps the transfer alive when the sleep branch wins.
+        for _ in 0..20 {
+            let semaphore = one_permit();
+            let permit = semaphore.clone().acquire_owned().await.expect("permit");
+            let (inner, items) = ControlledStream::new();
+            let mut stream = with_permit_held(inner, Some(permit));
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+
+            assert!(matches!(poll(&mut stream, &mut cx), Poll::Pending), "the client waits for the upstream");
+            tokio::time::advance(Duration::from_secs(14)).await;
+            items.lock().expect("items lock").push_back(Ok(Bytes::from_static(b"chunk")));
+            assert!(matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Ok(_)))), "a byte arrives");
+            assert!(matches!(poll(&mut stream, &mut cx), Poll::Pending), "waiting again");
+
+            // The watcher runs late, past the deadline of the old activity: it must
+            // measure from the latest byte, not end the transfer at the old deadline.
+            tokio::time::advance(Duration::from_secs(2)).await;
+            pump().await;
+            assert_eq!(semaphore.available_permits(), 0, "latest activity keeps the transfer");
+
+            items.lock().expect("items lock").push_back(Ok(Bytes::from_static(b"next")));
+            assert!(
+                matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Ok(ref bytes))) if &**bytes == b"next"),
+                "no spurious end from the old deadline"
+            );
+
+            // Waiting since the last byte: the idle timeout from that byte ends it.
+            assert!(matches!(poll(&mut stream, &mut cx), Poll::Pending));
+            tokio::time::advance(RESOURCE_ATTEMPT_TIMEOUT + Duration::from_secs(1)).await;
+            pump().await;
+            assert!(
+                matches!(poll(&mut stream, &mut cx), Poll::Ready(Some(Err(_)))),
+                "idle while waiting ends with an error"
+            );
+            assert_eq!(semaphore.available_permits(), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]
