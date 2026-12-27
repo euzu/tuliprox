@@ -107,11 +107,8 @@ sysinfo = { workspace = true, features = ["system", "network"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
-#[target.'cfg(target_os = "linux")'.dependencies]
-#mimalloc = "0.1"
-#[target.'cfg(not(target_env = "msvc"))'.dependencies]
-#tikv-jemallocator =  "0.6"
-# tikv-jemallocator =  { version = "*", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
 
 [build-dependencies]
 vergen = { version = "10.0.3", features = ["build"] }

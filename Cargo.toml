@@ -141,7 +141,7 @@ debug = false
 opt-level = 3       # Maximal performance
 lto = "fat"         # Enable Link Time Optimization
 codegen-units = 1   # Reduce number of codegen units to increase optimizations.
-panic = 'abort'     # Abort on panic
+panic = 'unwind'    # A panicking task fails alone instead of ending the server
 strip = true
 incremental = false
 
