@@ -1787,12 +1787,15 @@ async fn worker_that_panics_leaves_the_list_and_a_newer_one_stays() {
         pending_task_count: Arc::new(AtomicUsize::new(0)),
     };
     let input: Arc<str> = Arc::from("input");
+    let queue_changed = Arc::new(crate::manager::queue_view::QueueChangeSignal::new());
     for (listed, expected) in [(7, 0), (8, 1)] {
+        let version = queue_changed.version();
         workers.insert(Arc::clone(&input), context(listed));
         let registration = crate::manager::task_queue::WorkerRegistration {
             workers: Arc::clone(&workers),
             input_name: Arc::clone(&input),
             worker_id: 7,
+            queue_changed: Arc::clone(&queue_changed),
         };
         let task = tokio::spawn(async move {
             let _registration = registration;
@@ -1800,5 +1803,10 @@ async fn worker_that_panics_leaves_the_list_and_a_newer_one_stays() {
         });
         assert!(task.await.is_err_and(|err| err.is_panic()));
         assert_eq!(workers.len(), expected, "listed worker {listed}");
+        assert_eq!(
+            queue_changed.version() - version,
+            u64::from(expected == 0),
+            "a removed worker updates the queue view"
+        );
     }
 }
