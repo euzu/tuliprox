@@ -754,6 +754,17 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     };
     espn_backoff_until = espn_backoff_until.or(records.backoff);
 
+    // The standings tables the player answer reads. They run after the
+    // schedules and the records, inside the same run deadline, and a failed
+    // request keeps the cached table it could not replace.
+    let standings = if espn_backoff_until.is_none() {
+        refresh_standings(&provider, settings, deadline)
+    } else {
+        StandingsRefresh::default()
+    };
+    espn_backoff_until = espn_backoff_until.or(standings.backoff);
+    stopped_early |= standings.stopped;
+
     let mut report = if codes.is_empty() {
         "no league is configured".to_string()
     } else {
@@ -767,6 +778,12 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     }
     if records.missing > 0 {
         report.push_str(&format!(", {} team(s) without a record", records.missing));
+    }
+    if standings.fetched > 0 {
+        report.push_str(&format!(", {} standings table(s)", standings.fetched));
+    }
+    if standings.missing > 0 {
+        report.push_str(&format!(", {} league(s) without a standings table", standings.missing));
     }
     if skipped > 0 {
         report.push_str(&format!(", {skipped} already fresh"));
@@ -838,6 +855,71 @@ struct StatsRefresh {
     rankings: u32,
     /// The end of the wait ESPN answered, when the step met one.
     backoff: Option<i64>,
+}
+
+/// What one standings refresh did.
+#[derive(Default)]
+struct StandingsRefresh {
+    /// Tables with rows stored this run.
+    fetched: u32,
+    /// Leagues asked that answer with no table, stored empty this run.
+    missing: u32,
+    /// The end of the wait ESPN answered, when the step met one.
+    backoff: Option<i64>,
+    /// The step stopped before a league because the run deadline was reached.
+    stopped: bool,
+}
+
+/// Fetches the standings table of every league the player answer reads whose
+/// provider is ESPN and that has team endpoints, unless its cached table is
+/// still inside its TTL: at most one request per league per TTL, and an empty
+/// answer is stored too, so a league without a table is not asked again
+/// before the TTL ends. A failed request keeps the cached table and counts
+/// as the attempt for the TTL, so the league is due again after the hour.
+fn refresh_standings(provider: &espn::Provider, settings: &Settings, deadline: i64) -> StandingsRefresh {
+    let mut out = StandingsRefresh::default();
+    for code in crate::rpc::player_league_codes(settings) {
+        if !crate::rpc::league_has_team_data(&code)
+            || cache::is_standings_fresh(&code)
+            || cache::is_standings_attempt_fresh(&code)
+        {
+            continue;
+        }
+        if clock::now_unix() >= deadline {
+            out.stopped = true;
+            break;
+        }
+        // Under a running wait nothing is sent, so the league is not asked and
+        // the wait counts as no attempt of this league.
+        if stop_at_backoff(
+            "espn",
+            crate::providers::backoff::Gate::ESPN.active(clock::now_unix()),
+            "the standings step",
+            &mut out.backoff,
+        ) {
+            break;
+        }
+        match provider.standings(&code) {
+            Ok(table) => {
+                let found = table.has_rows();
+                match cache::store_standings(&code, &table, cache::TTL_STANDINGS_SECS) {
+                    Ok(()) if found => out.fetched += 1,
+                    Ok(()) => out.missing += 1,
+                    Err(err) => warn!("could not cache the standings of `{code}`: {err}"),
+                }
+            }
+            Err(err) => {
+                if let Err(store_err) = cache::store_standings_attempt(&code, clock::now_unix()) {
+                    warn!("could not remember the failed standings attempt of `{code}`: {store_err}");
+                }
+                if stop_at_backoff("espn", err.backoff_until(), "the standings step", &mut out.backoff) {
+                    break;
+                }
+                warn!("could not fetch the standings of `{code}`: {err}");
+            }
+        }
+    }
+    out
 }
 
 /// Fetches the record and poll rank of every team that plays in the cached
@@ -2274,6 +2356,135 @@ mod tests {
 
     fn configured(json: &str) -> Settings { Settings::parse(json).expect("the test settings parse") }
 
+    /// A fresh empty standings table, so a run spends no standings request in
+    /// tests that count the requests of the steps they mean.
+    fn fresh_standings(league: &str) {
+        cache::store_standings(league, &crate::model::StandingsTable::default(), cache::TTL_STANDINGS_SECS)
+            .expect("the standings are cached");
+    }
+
+    fn standings_requests() -> Vec<String> {
+        mock::http_requests()
+            .iter()
+            .map(|request| request.url().to_string())
+            .filter(|url| url.contains("/standings"))
+            .collect()
+    }
+
+    /// An nfl run whose days are all fresh, so the standings step is the only
+    /// step that can spend a request.
+    fn settled_nfl_run() {
+        for day in FETCHED_DAYS {
+            cache::store("nfl", day, &[], cache::TTL_ALL_FINAL_SECS).expect("the day is cached");
+        }
+    }
+
+    #[test]
+    fn the_run_writes_the_standings_once_per_ttl() {
+        const TABLE: &str = include_str!("../tests/fixtures/espn_standings_nfl.json");
+        mock::reset();
+        mock::set_now(NOW);
+        settled_nfl_run();
+        mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/standings"), 200, TABLE);
+        let settings = nfl_settings();
+
+        let report = refresh(&settings).expect("the run succeeds");
+        assert!(report.contains("1 standings table(s)"), "{report}");
+        let (table, fetched_at) = cache::load_standings("nfl").expect("the table is cached");
+        assert!(table.has_rows());
+        assert_eq!(table.groups[0].rows[0].team.name, "Buffalo Bills");
+        assert_eq!(fetched_at, Some(NOW));
+        assert_eq!(standings_requests().len(), 1);
+
+        let again = refresh(&settings).expect("the run succeeds");
+        assert!(!again.contains("standings table"), "{again}");
+        assert_eq!(standings_requests().len(), 1, "inside the ttl the table is not asked again");
+
+        mock::advance(i64::from(cache::TTL_STANDINGS_SECS) + 1);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/standings"), 200, TABLE);
+        let later = refresh(&settings).expect("the run succeeds");
+        assert!(later.contains("1 standings table(s)"), "{later}");
+        assert_eq!(standings_requests().len(), 2, "past the ttl the table is asked once more");
+    }
+
+    #[test]
+    fn a_failed_standings_request_keeps_the_cached_table() {
+        mock::reset();
+        mock::set_now(NOW);
+        settled_nfl_run();
+        let payload: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/espn_standings_nfl.json"))
+                .expect("the fixture is json");
+        let old = espn::standings::parse(&payload, "football");
+        cache::store_standings("nfl", &old, cache::TTL_STANDINGS_SECS).expect("the old table stores");
+        mock::advance(i64::from(cache::TTL_STANDINGS_SECS) + 1);
+        for _ in 0..3 {
+            mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/standings"), 500, "");
+        }
+        let settings = nfl_settings();
+
+        let report = refresh(&settings).expect("a failed table keeps the cache and is no run failure");
+        assert!(!report.contains("standings table(s)"), "{report}");
+        let (table, fetched_at) = cache::load_standings("nfl").expect("the old table is still cached");
+        assert_eq!(table, old);
+        assert_eq!(fetched_at, Some(NOW), "the failed request wrote nothing");
+        assert_eq!(standings_requests().len(), 3, "the request was attempted with its retries");
+
+        // The failed request counts as an attempt: the next run inside the hour
+        // does not ask again, and the old table stays.
+        let again = refresh(&settings).expect("the run succeeds");
+        assert!(!again.contains("standings table"), "{again}");
+        assert_eq!(standings_requests().len(), 3, "inside the hour the failed league is not asked again");
+        let (table, fetched_at) = cache::load_standings("nfl").expect("the old table is still cached");
+        assert_eq!(table, old);
+        assert_eq!(fetched_at, Some(NOW));
+
+        // Past the hour since the failed attempt, the league is asked once more.
+        mock::advance(i64::from(cache::TTL_STANDINGS_SECS) + 1);
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/football/nfl/standings"),
+            200,
+            include_str!("../tests/fixtures/espn_standings_nfl.json"),
+        );
+        let later = refresh(&settings).expect("the run succeeds");
+        assert!(later.contains("1 standings table(s)"), "{later}");
+        assert_eq!(standings_requests().len(), 4, "past the hour the table is asked once more");
+    }
+
+    #[test]
+    fn a_standings_step_under_the_backoff_gate_sends_no_request_and_records_no_attempt() {
+        mock::reset();
+        mock::set_now(NOW);
+        let until = crate::providers::backoff::Gate::ESPN.start(NOW, None);
+        let provider = espn::Provider::new(BASE);
+        let settings = nfl_settings();
+
+        let out = refresh_standings(&provider, &settings, NOW + 600);
+        assert_eq!(out.backoff, Some(until), "the step stops at the running wait");
+        assert_eq!(standings_requests().len(), 0, "nothing was sent");
+        assert!(!cache::is_standings_attempt_fresh("nfl"), "no request was sent, so no attempt counts");
+    }
+
+    #[test]
+    fn a_league_without_a_table_stores_empty_once_per_ttl() {
+        mock::reset();
+        mock::set_now(NOW);
+        settled_nfl_run();
+        mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/standings"), 200, "{}");
+        let settings = nfl_settings();
+
+        let report = refresh(&settings).expect("the run succeeds");
+        assert!(report.contains("1 league(s) without a standings table"), "{report}");
+        assert!(cache::is_standings_present("nfl"), "the empty answer is cached");
+        let (table, _) = cache::load_standings("nfl").expect("the empty table reads");
+        assert!(!table.has_rows());
+
+        let again = refresh(&settings).expect("the run succeeds");
+        assert!(!again.contains("without a standings table"), "{again}");
+        assert_eq!(standings_requests().len(), 1, "the empty league is not asked again inside the ttl");
+    }
+
     fn url(day: i64) -> String { format!("{BASE}/football/nfl/scoreboard?dates={day:08}") }
 
     fn nba_url(day: i64) -> String { format!("{BASE}/basketball/nba/scoreboard?dates={day:08}") }
@@ -2332,6 +2543,7 @@ mod tests {
     fn a_run_fills_yesterday_today_and_the_lookahead_once() {
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         for day in FETCHED_DAYS {
             mock::http_respond(http::Method::Get, &url(day), 200, SCOREBOARD_NFL);
         }
@@ -2381,6 +2593,7 @@ mod tests {
     fn a_failing_day_does_not_stop_the_others_and_a_total_failure_is_an_error() {
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         let settings = nfl_settings();
         mock::http_respond(http::Method::Get, &url(20261127), 200, "{}");
         mock::http_respond(http::Method::Get, &url(20261128), 500, "");
@@ -2397,6 +2610,7 @@ mod tests {
 
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         for day in FETCHED_DAYS {
             for _ in 0..3 {
                 mock::http_fail(http::Method::Get, &url(day), "timed out");
@@ -2532,6 +2746,8 @@ mod tests {
         let settings = configured(&format!(
             r#"{{"leagues":["uefa.champions","nfl"],"days_ahead":1,"timezone":"UTC","espn_base_url":"{BASE}"}}"#
         ));
+        fresh_standings("uefa.champions");
+        fresh_standings("nfl");
         // One day of the forbidden league is stale and the rest are cached, so the
         // league spends exactly one request per run.
         for day in [20261127, 20261128, 20261130, 20261201] {
@@ -2644,6 +2860,7 @@ mod tests {
         mock::set_now(NOW);
         assert_eq!(refresh(&configured("{}")), Ok("no league is configured, nothing to refresh".to_string()));
 
+        fresh_standings("nfl");
         let bad_tz = configured(r#"{"leagues":["nfl"],"days_ahead":1,"timezone":"Mars/Olympus"}"#);
         for day in FETCHED_DAYS {
             cache::store("nfl", day, &[], cache::TTL_ALL_FINAL_SECS).expect("the day is cached");
@@ -2657,6 +2874,7 @@ mod tests {
     fn the_widest_lookahead_fetches_eighteen_days() {
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         let settings = configured(&format!(r#"{{"leagues":["nfl"],"days_ahead":14,"espn_base_url":"{BASE}"}}"#));
         for offset in -2..=15 {
             let day = crate::cache::day_key_offset(crate::time::date_of_key(20261129).unwrap(), offset).unwrap();
@@ -2749,6 +2967,7 @@ mod tests {
     fn a_run_fetches_the_team_list_and_the_configured_team_schedule() {
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         let settings =
             configured(&format!(r#"{{"teams":[{{"league":"nfl","team":"Detroit Lions"}}],"espn_base_url":"{BASE}"}}"#));
         mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/teams?limit=1000"), 200, TEAMS_NFL);
@@ -2946,6 +3165,7 @@ mod tests {
     fn a_team_without_a_record_is_asked_once_per_window() {
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         let settings = nfl_settings();
         for day in FETCHED_DAYS {
             mock::http_respond(http::Method::Get, &url(day), 200, SCOREBOARD_NFL);
@@ -3452,6 +3672,7 @@ mod tests {
         // (e) OpenLigaDB 429 -> ESPN leagues of the same run still fetch, OpenLigaDB wait is reported.
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         for day in FETCHED_DAYS {
             mock::http_respond(http::Method::Get, &url(day), 200, "{}");
         }
@@ -3619,6 +3840,7 @@ mod tests {
     fn failed_team_list_is_fetched_and_reported_once_per_league() {
         mock::reset();
         mock::set_now(NOW);
+        fresh_standings("nfl");
         let settings = configured(&format!(
             r#"{{
                 "espn_base_url":"{BASE}",

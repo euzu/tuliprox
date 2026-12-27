@@ -11,6 +11,7 @@ workspace = true
 blake3.workspace = true
 shared = { workspace = true, path = "../shared" }
 chrono.workspace = true
+chrono-tz.workspace = true
 yew = "0.23.0"
 yew-router = "0.20.0"
 yew-hooks = "0.6.4"

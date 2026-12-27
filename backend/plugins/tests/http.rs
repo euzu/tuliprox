@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -161,6 +162,72 @@ async fn http_is_denied_without_the_network_capability() {
 
     assert_eq!(first_title(&items), "http:err:http-request-denied");
     assert_eq!(server.connections(), 0, "no connection was attempted");
+}
+
+/// A server that drips one byte every 100 ms and stops when the client goes away.
+struct DripServer {
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+impl DripServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind drip server");
+        let port = listener.local_addr().expect("drip server address").port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for _ in 0..300 {
+                        if socket.write_all(b"x").await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Self { port, task }
+    }
+}
+
+impl Drop for DripServer {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_total_timeout_ends_a_slowly_dripping_body_before_the_hook_deadline() {
+    let server = DripServer::start().await;
+    let url = format!("http://127.0.0.1:{}/drip", server.port);
+    let settings = json!({"mode": "http-total", "url": url, "total_ms": 800});
+    let Some(probe) =
+        load_probe(vec![probe_entry("probe-net", settings)], |data| PluginServices::new(reqwest::Client::new(), data))
+    else {
+        return;
+    };
+
+    let mut items = items(1);
+    let started = std::time::Instant::now();
+    run_stage(&probe.system, &mut items).await;
+
+    assert_eq!(first_title(&items), "http-total:err:http transport error: total timeout after 800ms");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the guest ended the request itself, not the host deadline: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

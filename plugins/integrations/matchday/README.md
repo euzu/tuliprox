@@ -55,7 +55,10 @@ channel per event with a pregame, event and postgame guide.
   TTL; OpenLigaDB team schedules come from the season payload, with no extra
   request, and an unfinished match 3 hours past kickoff counts as final). Team
   stats and records are not available for OpenLigaDB leagues (the stats step is
-  ESPN only). When the set of events whose create window opened, or whose
+  ESPN only). After the schedules, the task also refreshes the standings table
+  of every ESPN league the player answer reads that has team endpoints (one
+  request per league per hour; a league without a table caches the empty
+  answer, and a failed request keeps the cached table). When the set of events whose create window opened, or whose
   delete time passed — or a configured team's game window — changed since the
   last run, the task asks the host for a playlist update; `busy` and
   `rate-limited` are normal and never fail the run. A `rate-limited` request is
@@ -110,11 +113,17 @@ channel per event with a pregame, event and postgame guide.
 - **RPC exports**: `get-events`, `get-match-report`, `get-channels`,
   `get-teams`, `list-aliases`, `set-alias`, `delete-alias`,
   `set-correction`, `delete-correction`.
-- **Player API**: `get-player-events` is the one export with `audience: player`.
+- **Player API**: `get-player-events`, `get-player-standings` and
+  `get-player-team-season` are the exports with `audience: player`.
   A player client calls
   `POST /api/v1/me/plugins/matchday/rpc/get-player-events` and gets the cached
   events with a managed channel reference per channel of its own playlist that
-  shows them; the host resolves and drops the references. See the plugin docs.
+  shows them; the host resolves and drops the references. `get-player-standings`
+  reads the league table the refresh task caches (never a request of its own),
+  and `get-player-team-season` answers one favourite team's season - the one
+  player method that may reach ESPN, under a three-hour cache, a plugin-wide
+  budget of 20 fetches in 10 minutes, the ESPN backoff gate and a short
+  per-request timeout. See the plugin docs.
 
 Every stream of an event can either fold into one channel (`best_only`, the
 default) or become a failover group member (`failover`).
@@ -350,7 +359,9 @@ channel list across all bindings in order, `get-match-report` pages the streams)
 `POST /api/v1/me/plugins/matchday/rpc/get-player-events`, reachable with a player
 token whose plan allows `plugin_rpc` (`player_features.plugin_rpc`), and it answers cached events with managed
 channel references of the caller's playlist (see `docs/src/plugins/matchday.md`,
-"Player API").
+"Player API"). The same route serves `get-player-standings` (the cached league
+table of one league) and `get-player-team-season` (one favourite team's played
+and coming games, fetched from ESPN within the limits named there).
 
 ## UI
 
@@ -362,7 +373,10 @@ each `title` and `description` in `config-schema.json` is a locale key.
 ## KV state
 
 `events:<league>:<day>` and `team:<league>:<team id>` (schedules),
-`teams:<league>` (team lists), `inv:<input>` (stream inventory),
+`teams:<league>` (team lists), `standings:<league>` (standings tables),
+`season:<slot>` and `seasonfail:<slot>` (player team seasons and their failed
+fetches, in 128 fixed slots hashed from league and team), `espn:season-window`
+(the shared season fetch counter), `inv:<input>` (stream inventory),
 `match:<input>` (match results), `match:cursor:<input>:<batch>` (match rotation per batch),
 `match:pass:<input>` (batch progress of the running load), `plan:<binding>`
 (previous plan), `matchcache:<input>` (matcher cache, one per input),

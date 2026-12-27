@@ -1582,11 +1582,20 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 });
                 *holder.borrow_mut() = Some(attached_tracks);
-                (title, (heartbeat, reporter, sound, played_forget), observer, Rc::clone(&player), holder)
+                (
+                    title,
+                    (heartbeat, reporter, sound, played_forget),
+                    observer,
+                    Rc::clone(&player),
+                    holder,
+                    tracks_state.clone(),
+                )
             });
             move || {
-                if let Some((title, timers, observer, player, holder)) = running {
+                if let Some((title, timers, observer, player, holder, tracks_state)) = running {
                     *holder.borrow_mut() = None;
+                    // The menu must never offer the tracks of the source that just ended.
+                    tracks_state.set(Rc::new(VideoTracksPayload::default()));
                     let (generation, observer) = observer;
                     player.progress.detach_session(generation, observer);
                     *player.video.borrow_mut() = None;

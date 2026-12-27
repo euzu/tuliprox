@@ -555,7 +555,17 @@ pub struct StalkerDeviceProfile {
 impl StalkerDeviceProfile {
     pub fn mac(&self) -> Option<&str> { self.mac_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) }
 
-    fn with_alias_overrides(self, alias: Self) -> Self {
+    /// Lets the set values of an alias win. An alias with a MAC address of its own is another box, so it takes no serial
+    /// number, device ID or signature from the parent: a portal could bind its MAC address to the wrong box.
+    fn with_alias_overrides(mut self, alias: Self) -> Self {
+        let other_box =
+            alias.mac().is_some_and(|mac| !self.mac().is_some_and(|parent_mac| parent_mac.eq_ignore_ascii_case(mac)));
+        if other_box {
+            self.serial_number = None;
+            self.device_id = None;
+            self.device_id2 = None;
+            self.signature = None;
+        }
         Self {
             mac_address: alias.mac_address.or(self.mac_address),
             device_profile: alias.device_profile.or(self.device_profile),
@@ -645,6 +655,15 @@ impl StalkerInputConfig {
     }
 }
 
+/// Masks the separator of the fingerprint. A value without it stays as it is.
+fn escape_separator(value: &str) -> Cow<'_, str> {
+    if value.contains([':', '\\']) {
+        Cow::Owned(value.replace('\\', "\\\\").replace(':', "\\:"))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 fn merge_stalker_config(
     parent: Option<StalkerInputConfig>,
     alias: Option<StalkerInputConfig>,
@@ -680,6 +699,7 @@ impl StalkerInputConfig {
         self
     }
 
+    /// Identifies the account. It is stored with the catalog, so another format makes every stored catalog unknown.
     pub fn identity_fingerprint(&self, portal_url: &str) -> u64 {
         use std::fmt::Write;
         let mut identity = String::with_capacity(256);
@@ -696,11 +716,11 @@ impl StalkerInputConfig {
                 identity,
                 "|dev={}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                 device.mac_address.as_deref().unwrap_or_default(),
-                device.device_profile.as_deref().unwrap_or_default(),
-                device.serial_number.as_deref().unwrap_or_default(),
-                device.device_id.as_deref().unwrap_or_default(),
-                device.device_id2.as_deref().unwrap_or_default(),
-                device.signature.as_deref().unwrap_or_default(),
+                escape_separator(device.device_profile.as_deref().unwrap_or_default()),
+                escape_separator(device.serial_number.as_deref().unwrap_or_default()),
+                escape_separator(device.device_id.as_deref().unwrap_or_default()),
+                escape_separator(device.device_id2.as_deref().unwrap_or_default()),
+                escape_separator(device.signature.as_deref().unwrap_or_default()),
                 device.timezone.as_deref().unwrap_or_default(),
                 device.locale.as_deref().unwrap_or_default(),
                 device.user_agent.as_deref().unwrap_or_default(),
@@ -3377,5 +3397,66 @@ mod tests {
         assert_eq!(merged.auth_mode, StalkerAuthMode::MacPlusCredentials);
         assert_eq!(merged.username.as_deref(), Some("alias_user"));
         assert_eq!(merged.password.as_deref(), Some("alias_pass"));
+    }
+
+    fn device(mac: Option<&str>, serial: Option<&str>) -> StalkerDeviceProfile {
+        StalkerDeviceProfile {
+            mac_address: mac.map(ToString::to_string),
+            serial_number: serial.map(ToString::to_string),
+            ..StalkerDeviceProfile::default()
+        }
+    }
+
+    #[test]
+    fn stalker_alias_with_its_own_mac_does_not_take_the_identity_of_the_parent() {
+        let parent = StalkerDeviceProfile {
+            device_profile: Some("MAG254".to_string()),
+            device_id: Some("ID1".to_string()),
+            device_id2: Some("ID2".to_string()),
+            signature: Some("SIG".to_string()),
+            locale: Some("de_DE".to_string()),
+            ..device(Some("00:1A:79:00:00:01"), Some("SN1"))
+        };
+
+        let own_mac = parent.clone().with_alias_overrides(device(Some("00:1A:79:00:00:02"), Some("SN2")));
+        assert_eq!(
+            own_mac,
+            StalkerDeviceProfile {
+                device_profile: Some("MAG254".to_string()),
+                locale: Some("de_DE".to_string()),
+                ..device(Some("00:1A:79:00:00:02"), Some("SN2"))
+            }
+        );
+
+        let same_mac = parent.clone().with_alias_overrides(device(Some(" 00:1a:79:00:00:01 "), None));
+        assert_eq!(same_mac.serial_number.as_deref(), Some("SN1"));
+        assert_eq!(same_mac.signature.as_deref(), Some("SIG"));
+
+        let no_mac = parent.clone().with_alias_overrides(device(None, None));
+        assert_eq!(no_mac, parent);
+    }
+
+    #[test]
+    fn stalker_fingerprint_tells_shifted_device_values_apart() {
+        let config = |device_id: &str, device_id2: &str| StalkerInputConfig {
+            device: Some(StalkerDeviceProfile {
+                device_id: Some(device_id.to_string()),
+                device_id2: Some(device_id2.to_string()),
+                ..StalkerDeviceProfile::default()
+            }),
+            ..StalkerInputConfig::default()
+        };
+        let portal = "http://portal.example";
+        assert_ne!(config("a:b", "c").identity_fingerprint(portal), config("a", "b:c").identity_fingerprint(portal));
+        // Values without a separator keep the fingerprint their stored catalog has.
+        let config = config("a", "b");
+        let stored = format!(
+            "{portal}|auth={:?}|preset={:?}|endpoint={:?}|pages=None|dev=:::a:b:::::|credentials={}",
+            config.auth_mode,
+            config.mag_preset,
+            config.endpoint_preference,
+            shared::utils::short_hash("\n")
+        );
+        assert_eq!(format!("{:016X}", config.identity_fingerprint(portal)), shared::utils::short_hash(&stored));
     }
 }

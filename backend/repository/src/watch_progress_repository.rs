@@ -319,6 +319,25 @@ pub(crate) async fn remove_user_json_file_unlocked(
     }
 }
 
+/// Removes the file, or leaves an empty store behind when the removal fails,
+/// so no later reader sees the old entries. Errors only when neither works.
+pub(crate) async fn clear_user_json_file_unlocked(
+    path: &Path,
+) -> Result<(), UserJsonStoreError<std::convert::Infallible>> {
+    match remove_user_json_file_unlocked(path).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let overwritten = crate::user_settings_repository::safe_path(path).await.is_ok()
+                && write_file_atomic(path, b"[]").await.is_ok();
+            if overwritten {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 async fn read_progress<T, F>(path: &Path, locks: &FileLockManager, f: F) -> Result<T, WatchProgressError>
 where
     T: Send + 'static,
@@ -463,7 +482,7 @@ pub async fn delete_all_progress(path: &Path, locks: &FileLockManager) -> Result
 
 /// Removes the progress file without acquiring locks, used during user deletion.
 pub async fn remove_progress_unlocked(path: &Path) -> Result<(), WatchProgressError> {
-    Ok(remove_user_json_file_unlocked(path).await?)
+    Ok(clear_user_json_file_unlocked(path).await?)
 }
 
 /// Clears target-bound progress (`Movie`, `Episode`) while keeping `Recording` entries.

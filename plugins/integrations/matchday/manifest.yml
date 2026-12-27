@@ -53,6 +53,18 @@ ui:
       mcp: false
       description: Sports events with the channels of the caller's playlist that show them.
       input_schema: rpc/get-player-events.schema.json
+    - name: get-player-standings
+      kind: read
+      audience: player
+      mcp: false
+      description: The cached league table of one configured league, refreshed by the refresh-schedules task.
+      input_schema: rpc/get-player-standings.schema.json
+    - name: get-player-team-season
+      kind: read
+      audience: player
+      mcp: false
+      description: One favourite team's played and coming games, fetched from ESPN within strict limits when not cached.
+      input_schema: rpc/get-player-team-season.schema.json
     - name: get-match-report
       kind: read
       mcp: true

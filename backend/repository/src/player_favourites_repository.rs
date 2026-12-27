@@ -1,5 +1,5 @@
 use crate::watch_progress_repository::{
-    mutate_user_json_entries, read_user_json_entries, remove_user_json_file_unlocked, user_api_json_filename,
+    clear_user_json_file_unlocked, mutate_user_json_entries, read_user_json_entries, user_api_json_filename,
     user_api_json_path, user_json_error, UserJsonStoreError,
 };
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ where
 
 /// Removes the favourites file without acquiring locks, used during user deletion.
 pub async fn remove_favourites_unlocked(path: &Path) -> Result<(), FavouritesError> {
-    Ok(remove_user_json_file_unlocked(path).await?)
+    Ok(clear_user_json_file_unlocked(path).await?)
 }
 
 #[cfg(test)]

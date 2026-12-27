@@ -71,6 +71,53 @@ pub(super) fn format_time_of_day(ts: i64, locale: &str) -> String {
     }
 }
 
+/// A date and time in the active language and the browser time zone.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn format_date_time(ts: i64, locale: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let millis = ts.saturating_mul(1000) as f64;
+        let locale = if locale.is_empty() { "default" } else { locale };
+        let options = js_sys::Object::new();
+        for (part, value) in
+            [("year", "numeric"), ("month", "short"), ("day", "numeric"), ("hour", "2-digit"), ("minute", "2-digit")]
+        {
+            // Setting a property of a new object cannot fail.
+            let _ = js_sys::Reflect::set(&options, &part.into(), &value.into());
+        }
+        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_string(locale, &options).into()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = locale;
+        chrono::Local
+            .timestamp_opt(ts, 0)
+            .single()
+            .map_or_else(String::new, |time| time.format("%Y-%m-%d %H:%M").to_string())
+    }
+}
+
+/// A month and year in the active language and the browser time zone.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn format_month(ts: i64, locale: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let millis = ts.saturating_mul(1000) as f64;
+        let locale = if locale.is_empty() { "default" } else { locale };
+        let options = js_sys::Object::new();
+        for (part, value) in [("year", "numeric"), ("month", "long")] {
+            // Setting a property of a new object cannot fail.
+            let _ = js_sys::Reflect::set(&options, &part.into(), &value.into());
+        }
+        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_string(locale, &options).into()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = locale;
+        chrono::Local.timestamp_opt(ts, 0).single().map_or_else(String::new, |time| time.format("%B %Y").to_string())
+    }
+}
+
 /// "HH:MM - HH:MM" of a programme in the active language.
 pub(super) fn programme_range(programme: &UserLiveGuideProgrammeDto, locale: &str) -> String {
     format!("{} - {}", format_time_of_day(programme.start_ts, locale), format_time_of_day(programme.stop_ts, locale))

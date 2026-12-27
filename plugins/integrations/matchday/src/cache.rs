@@ -7,6 +7,11 @@
 //! | `teams:<league>` | a chunked JSON array, one league's team list |
 //! | `stats:<league>:<team id>` | one team's record, streak, ranks and scoring averages |
 //! | `rankings:<league>` | a league's poll rankings as `{team id: rank}` |
+//! | `standings:<league>` | one league's standings table for the player answer |
+//! | `standingsattempt:<league>` | when the standings fetch of a league last failed, against asking again inside the hour |
+//! | `season:<slot>` | one team's season games and bye week, fetched for a player; the slot is a stable hash of `<league>:<team id>` and the value names its owner |
+//! | `seasonfail:<slot>` | when the season fetch of the slot's owner last failed, against asking again |
+//! | `espn:season-window` | the shared counter of the season fetches of this window |
 //! | `cache:index` | the registry of the cache keys written, for the sweep |
 //!
 //! Every value goes through [`crate::state::chunk`], whose index carries the
@@ -20,7 +25,9 @@
 //! only the refresh task decides freshness ([`is_fresh`]) and overwrites. The
 //! refresh task's sweep ([`sweep`]) is the one place that deletes: entries past
 //! their expiry and outside the current read window, and entries of leagues or
-//! teams that are no longer configured.
+//! teams that are no longer configured. Seasons and their failure memories are
+//! the exception: they live in fixed slots outside the registry and the sweep,
+//! bounded by [`SEASON_SLOTS`] whatever teams players ask for.
 //!
 //! The TTL follows the day: a day whose events are all final is settled and kept
 //! for 30 days, a past day that still has an open event is re-read after 2 hours,
@@ -54,6 +61,20 @@ pub const TTL_TEAM_INFO_SECS: u32 = 24 * 3600;
 pub const TTL_TEAM_STATS_SECS: u32 = 4 * 3600;
 /// A league's poll rankings: polls are published weekly.
 pub const TTL_RANKINGS_SECS: u32 = 6 * 3600;
+/// A league's standings table: the refresh task asks at most once an hour.
+pub const TTL_STANDINGS_SECS: u32 = 3600;
+/// A team's season fetched for a player: schedules move slowly.
+pub const TTL_SEASON_SECS: u32 = 3 * 3600;
+/// How long a failed season fetch keeps its team from being asked again.
+pub const SEASON_FAIL_SECS: i64 = 5 * 60;
+/// The most season fetches the whole plugin starts inside one window.
+pub const SEASON_FETCH_LIMIT: u32 = 20;
+/// The length of one season fetch window.
+pub const SEASON_FETCH_WINDOW_SECS: i64 = 10 * 60;
+/// The fixed season slots. Storage is bounded by slots times games:
+/// `SEASON_SLOTS` slots with at most `MAX_SEASON_GAMES` games each stay
+/// clearly below the 50 MiB store quota.
+pub const SEASON_SLOTS: usize = 128;
 
 /// The cache key of one league day. `day` is a `YYYYMMDD` key.
 #[must_use]
@@ -81,6 +102,28 @@ pub fn stats_key(league: &str, team_id: &str) -> String {
 /// The cache key of one league's poll rankings.
 #[must_use]
 pub fn rankings_key(league: &str) -> String { format!("rankings:{}", league.trim()) }
+
+/// The cache key of one league's standings table.
+#[must_use]
+pub fn standings_key(league: &str) -> String { format!("standings:{}", league.trim()) }
+
+/// The fixed slot of one team's season: a stable hash of
+/// `<league lowercase>:<team id>` modulo [`SEASON_SLOTS`], from
+/// [`crate::state::digest`], so the slot is the same in every build and run.
+/// Any team id lands in a numbered slot, so no id can name another key.
+fn season_slot(league: &str, team_id: &str) -> usize {
+    let owner = format!("{}:{}", league.trim().to_ascii_lowercase(), team_id.trim());
+    let hash = u64::from_str_radix(&crate::state::digest(&owner), 16).unwrap_or_default();
+    (hash % SEASON_SLOTS as u64) as usize
+}
+
+/// The cache key of the season slot of one team.
+#[must_use]
+pub fn season_key(league: &str, team_id: &str) -> String { format!("season:{}", season_slot(league, team_id)) }
+
+/// The cache key of the failure-memory slot of one team.
+#[must_use]
+pub fn season_fail_key(league: &str, team_id: &str) -> String { format!("seasonfail:{}", season_slot(league, team_id)) }
 
 /// The TTL of a day `offset` days from today.
 #[must_use]
@@ -289,6 +332,213 @@ pub fn store_rankings(league: &str, rankings: &BTreeMap<String, i64>, ttl_secs: 
     register(CacheRef::Rankings { league: league.trim().to_string() })
 }
 
+/// Whether a league's standings table is cached. An expired entry is still
+/// present, and an empty table counts as present: the league was asked and
+/// has no table.
+#[must_use]
+pub fn is_standings_present(league: &str) -> bool { header(&standings_key(league)).is_some() }
+
+/// Whether a league's standings table is cached and still inside its TTL.
+#[must_use]
+pub fn is_standings_fresh(league: &str) -> bool { fresh_header(&standings_key(league)).is_some() }
+
+/// A league's cached standings table with the time it was fetched, expired or
+/// not. An empty table is `Some`: the refresh task asked and the league
+/// answered with no table.
+#[must_use]
+pub fn load_standings(league: &str) -> Option<(crate::model::StandingsTable, Option<i64>)> {
+    let (table, meta) = chunk::load_meta::<crate::model::StandingsTable>(&standings_key(league)).ok().flatten()?;
+    Some((table, meta.fetched_at))
+}
+
+/// Stores a league's standings table for `ttl_secs`, an empty one too: a
+/// league without a table is not asked again before the TTL ends.
+pub fn store_standings(league: &str, table: &crate::model::StandingsTable, ttl_secs: u32) -> Result<(), String> {
+    let rows = table.groups.iter().map(|group| group.rows.len()).sum::<usize>();
+    chunk::store_meta(&standings_key(league), table, meta_for(rows, ttl_secs))?;
+    register(CacheRef::Standings { league: league.trim().to_string() })
+}
+
+/// The cache key of one league's failed standings attempt.
+#[must_use]
+pub fn standings_attempt_key(league: &str) -> String { format!("standingsattempt:{}", league.trim()) }
+
+/// Whether a league's failed standings attempt is cached. An expired entry is
+/// still present.
+fn is_standings_attempt_present(league: &str) -> bool { header(&standings_attempt_key(league)).is_some() }
+
+/// Whether a league's standings fetch failed inside [`TTL_STANDINGS_SECS`]:
+/// the failed request counts as the attempt for the hour, and the cached
+/// table of the league stays as it is.
+#[must_use]
+pub fn is_standings_attempt_fresh(league: &str) -> bool { fresh_header(&standings_attempt_key(league)).is_some() }
+
+/// Remembers a failed standings request at the host clock, for one standings
+/// TTL, so the next scheduled run does not ask the same league again.
+pub fn store_standings_attempt(league: &str, at: i64) -> Result<(), String> {
+    chunk::store_meta(&standings_attempt_key(league), &at, meta_for(0, TTL_STANDINGS_SECS))?;
+    register(CacheRef::StandingsAttempt { league: league.trim().to_string() })
+}
+
+/// One team's season as the cache keeps it: its owner, the bye week and the
+/// games. The owner names the team the slot currently holds; a reader whose
+/// team differs reads the slot as empty.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeasonEntry {
+    #[serde(default)]
+    pub league: String,
+    #[serde(default)]
+    pub team: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bye_week: Option<i64>,
+    #[serde(default)]
+    pub games: Vec<Event>,
+}
+
+/// Whether a stored owner names the asked team. The league compares without
+/// case, the team id as the provider gave it.
+fn owner_matches(league: &str, team: &str, asked_league: &str, asked_team: &str) -> bool {
+    league.eq_ignore_ascii_case(asked_league.trim()) && team == asked_team.trim()
+}
+
+/// The slot read behind the season answers: the entry and its index record,
+/// but only when the slot still holds the asked team.
+fn read_season(league: &str, team_id: &str) -> Option<(SeasonEntry, Meta)> {
+    let (entry, meta) = chunk::load_meta::<SeasonEntry>(&season_key(league, team_id)).ok().flatten()?;
+    owner_matches(&entry.league, &entry.team, league, team_id).then_some((entry, meta))
+}
+
+/// Whether a team's season is cached and still inside its TTL. Another team
+/// in the same slot is never fresh: the slot is read, not only its index.
+#[must_use]
+pub fn is_season_fresh(league: &str, team_id: &str) -> bool {
+    read_season(league, team_id).is_some_and(|(_, meta)| !expired(&meta))
+}
+
+/// A team's cached season with the time it was fetched and whether it is
+/// still inside its TTL, from one read of its slot: the player call derives
+/// the season, the fetch time and the freshness together. A stale season is
+/// still served when no fetch is allowed.
+#[must_use]
+pub fn load_season_with_freshness(league: &str, team_id: &str) -> Option<(SeasonEntry, Option<i64>, bool)> {
+    let (entry, meta) = read_season(league, team_id)?;
+    let fresh = !expired(&meta);
+    Some((entry, meta.fetched_at, fresh))
+}
+
+/// A team's cached season with the time it was fetched, expired or not: a
+/// stale season is still served when no fetch is allowed.
+#[must_use]
+pub fn load_season(league: &str, team_id: &str) -> Option<(SeasonEntry, Option<i64>)> {
+    let (entry, fetched_at, _) = load_season_with_freshness(league, team_id)?;
+    Some((entry, fetched_at))
+}
+
+/// Stores a team's season for `ttl_secs` and answers the fetch time written
+/// into its index. The owner is stamped from the call, and storing overwrites
+/// whatever team the slot held: it is a cache. The games are cut to the
+/// season bound again here, so no caller can store more than the answer
+/// serves.
+pub fn store_season(league: &str, team_id: &str, entry: &SeasonEntry, ttl_secs: u32) -> Result<i64, String> {
+    let mut stored = entry.clone();
+    stored.league = league.trim().to_ascii_lowercase();
+    stored.team = team_id.trim().to_string();
+    stored.games.truncate(crate::providers::espn::MAX_SEASON_GAMES);
+    let meta = meta_for(stored.games.len(), ttl_secs);
+    let fetched_at = meta.fetched_at.unwrap_or(0);
+    chunk::store_meta(&season_key(league, team_id), &stored, meta)?;
+    Ok(fetched_at)
+}
+
+/// The failure memory of a slot: its owner and the host clock of the failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SeasonFailEntry {
+    #[serde(default)]
+    league: String,
+    #[serde(default)]
+    team: String,
+    #[serde(default)]
+    at: i64,
+}
+
+/// Whether a team's season fetch failed inside the failure memory window.
+/// Another team in the same slot is not remembered.
+#[must_use]
+pub fn is_season_fail_fresh(league: &str, team_id: &str) -> bool {
+    let Some((entry, meta)) = chunk::load_meta::<SeasonFailEntry>(&season_fail_key(league, team_id)).ok().flatten()
+    else {
+        return false;
+    };
+    owner_matches(&entry.league, &entry.team, league, team_id) && !expired(&meta)
+}
+
+/// Remembers that a team's season fetch failed at the host clock, so a broken
+/// team is not asked on every click inside [`SEASON_FAIL_SECS`]. The memory
+/// lives in the failure slots and never removes the stale season of its team.
+pub fn store_season_fail(league: &str, team_id: &str, at: i64) -> Result<(), String> {
+    let entry = SeasonFailEntry { league: league.trim().to_ascii_lowercase(), team: team_id.trim().to_string(), at };
+    let ttl = u32::try_from(SEASON_FAIL_SECS.max(0)).unwrap_or(u32::MAX);
+    chunk::store_meta(&season_fail_key(league, team_id), &entry, meta_for(1, ttl))
+}
+
+/// The KV key of the shared season fetch counter.
+const SEASON_WINDOW_KEY: &str = "espn:season-window";
+
+/// The persisted season fetch window: its start and the fetches it counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SeasonWindow {
+    #[serde(default)]
+    started_at: i64,
+    #[serde(default)]
+    count: u32,
+}
+
+/// Spends one season fetch of the current window, counted before the request
+/// is sent. `true` when the fetch may go ahead, `false` when the window
+/// already counted [`SEASON_FETCH_LIMIT`] fetches.
+///
+/// The counter lives in the plugin KV store, which every instance of the
+/// plugin shares, so the limit holds over the whole plugin and not per
+/// instance; an in-memory counter would spend the limit once per instance.
+/// KV writes commit at the end of a guest call and there is no
+/// compare-and-swap, so calls that run at the same moment can both read the
+/// same count - the same limit the cache registry already accepts. A counter
+/// that cannot be read or cannot be stored refuses the fetch: an unreadable
+/// counter is not a missing one, and an unstored count would let later calls
+/// pass the same check again. An unreadable counter is overwritten with a
+/// fresh window while refusing, so one bad value cannot refuse every fetch.
+#[must_use]
+pub fn try_consume_season_fetch(now: i64) -> bool {
+    let window = match chunk::load::<SeasonWindow>(SEASON_WINDOW_KEY) {
+        Ok(window) => window.unwrap_or_default(),
+        Err(err) => {
+            warn!("the season fetch counter could not be read: {err}");
+            let fresh = SeasonWindow { started_at: now, count: 1 };
+            if let Err(store_err) = chunk::store(SEASON_WINDOW_KEY, &fresh) {
+                warn!("the season fetch counter could not be stored: {store_err}");
+            }
+            return false;
+        }
+    };
+    let mut window = if window.started_at <= now
+        && now < window.started_at.saturating_add(SEASON_FETCH_WINDOW_SECS)
+        && window.started_at > 0
+    {
+        window
+    } else {
+        SeasonWindow { started_at: now, count: 0 }
+    };
+    if window.count >= SEASON_FETCH_LIMIT {
+        return false;
+    }
+    window.count = window.count.saturating_add(1);
+    if let Err(err) = chunk::store(SEASON_WINDOW_KEY, &window) {
+        warn!("the season fetch counter could not be stored: {err}");
+        return false;
+    }
+    true
+}
+
 // =============================================================================
 // data fingerprint
 // =============================================================================
@@ -325,10 +575,12 @@ enum CacheRef {
     Teams { league: String },
     Stats { league: String, team: String },
     Rankings { league: String },
+    Standings { league: String },
+    StandingsAttempt { league: String },
 }
 
 /// The registry of the cache keys written, for the sweep. It is a hint, not the
-/// data: every entry lives under its own key, so a row lost to a concurrent
+/// data: every tracked entry lives under its own key, so a row lost to a concurrent
 /// load-mutate-store only survives one sweep longer, and the next store of the
 /// key adds it back. No reader needs it; the sweep simply skips what it cannot
 /// name.
@@ -412,8 +664,12 @@ pub fn stats_teams(
 /// longer configured, a team schedule or team list that is expired and no
 /// longer configured, and team statistics whose team no longer appears in the
 /// configured events or team channels. A league that only a configured team
-/// names is configured: its team list, statistics and poll belong to that team
-/// channel. `Ok` is the number of keys removed.
+/// names is configured: its team list, statistics, poll and standings table
+/// belong to that team channel. A standings table of a league that is no
+/// longer configured is deleted once expired, like the other league entries.
+/// Seasons and their failure memories are not registry entries and are never
+/// swept: the fixed [`SEASON_SLOTS`] bound them. `Ok` is the number of keys
+/// removed.
 pub fn sweep(from_day: i64, to_day: i64, leagues: &[String], teams: &[(String, String)]) -> Result<usize, String> {
     // A `teams[]` entry names a league the global list need not repeat.
     let configured = |league: &str| {
@@ -449,6 +705,10 @@ pub fn sweep(from_day: i64, to_day: i64, leagues: &[String], teams: &[(String, S
                 is_team_stats_present(league, team),
             ),
             CacheRef::Rankings { league } => (rankings_key(league), configured(league), is_rankings_present(league)),
+            CacheRef::Standings { league } => (standings_key(league), configured(league), is_standings_present(league)),
+            CacheRef::StandingsAttempt { league } => {
+                (standings_attempt_key(league), configured(league), is_standings_attempt_present(league))
+            }
         };
         let expired = header(&key).is_none_or(|header| expired(&header.meta));
         let drop = !present || (expired && !within);
@@ -537,6 +797,16 @@ mod tests {
 
     fn keys(prefix: &str) -> Vec<String> {
         mock::kv_snapshot().keys().filter(|key| key.starts_with(prefix)).cloned().collect()
+    }
+
+    /// A team id that lands in the same season slot as `team`, found by trying
+    /// ids in order: the fixed slots fill quickly.
+    fn team_sharing_slot(league: &str, team: &str) -> String {
+        let slot = season_slot(league, team);
+        (0..100_000)
+            .map(|index| index.to_string())
+            .find(|id| id != team && season_slot(league, id) == slot)
+            .expect("a colliding team id is found quickly")
     }
 
     #[test]
@@ -906,6 +1176,202 @@ mod tests {
         assert!(is_teams_present("nfl"), "the team list of the team's league stays");
         assert!(is_rankings_present("nfl"), "its poll stays");
         assert!(is_team_stats_present("nfl", "8"), "its record stays");
+    }
+
+    #[test]
+    fn the_season_fetch_window_counts_twenty_then_refuses_until_it_ends() {
+        mock::reset();
+        mock::set_now(20_000_000);
+        let start = 20_000_000;
+        for spent in 1..=SEASON_FETCH_LIMIT {
+            assert!(try_consume_season_fetch(start), "fetch {spent} of the window is allowed");
+        }
+        assert!(!try_consume_season_fetch(start), "the twenty-first fetch is refused");
+        assert!(!try_consume_season_fetch(start + SEASON_FETCH_WINDOW_SECS - 1), "the window has not ended yet");
+        assert!(try_consume_season_fetch(start + SEASON_FETCH_WINDOW_SECS), "the window ends and counts afresh");
+        assert!(try_consume_season_fetch(start + SEASON_FETCH_WINDOW_SECS + 1));
+    }
+
+    #[test]
+    fn a_season_is_fresh_for_its_ttl_and_reads_after_it() {
+        mock::reset();
+        mock::set_now(21_000_000);
+        let entry = SeasonEntry {
+            league: "nfl".to_string(),
+            team: "8".to_string(),
+            bye_week: Some(6),
+            games: vec![event("g1", 1_800_000_000, StatusState::Final)],
+        };
+        let fetched_at = store_season("nfl", "8", &entry, TTL_SEASON_SECS).expect("the season stores");
+        assert_eq!(fetched_at, 21_000_000);
+        assert!(is_season_fresh("nfl", "8"));
+        assert_eq!(load_season("nfl", "8"), Some((entry.clone(), Some(21_000_000))));
+
+        mock::advance(i64::from(TTL_SEASON_SECS) - 1);
+        assert!(is_season_fresh("nfl", "8"), "still inside the ttl");
+        mock::advance(1);
+        assert!(!is_season_fresh("nfl", "8"), "the ttl has passed");
+        assert_eq!(load_season("nfl", "8"), Some((entry, Some(21_000_000))), "a stale season still reads");
+        assert_eq!(load_season("nfl", "12"), None);
+    }
+
+    #[test]
+    fn a_failed_season_is_remembered_for_five_minutes() {
+        mock::reset();
+        mock::set_now(22_000_000);
+        assert!(!is_season_fail_fresh("nfl", "8"));
+        store_season_fail("nfl", "8", 22_000_000).expect("the failure stores");
+        assert!(is_season_fail_fresh("nfl", "8"));
+        assert!(!is_season_fail_fresh("nfl", "12"), "another team is not remembered");
+        mock::advance(SEASON_FAIL_SECS - 1);
+        assert!(is_season_fail_fresh("nfl", "8"));
+        mock::advance(1);
+        assert!(!is_season_fail_fresh("nfl", "8"), "the memory has passed");
+    }
+
+    #[test]
+    fn an_unreadable_or_unstored_season_window_refuses_the_fetch() {
+        mock::reset();
+        mock::set_now(20_000_000);
+        assert!(try_consume_season_fetch(20_000_000), "a missing counter starts a window");
+
+        // A counter that cannot be read is not a missing one.
+        chunk::store(SEASON_WINDOW_KEY, &"not-a-window").expect("the wrong value stores");
+        assert!(!try_consume_season_fetch(20_000_000), "an unreadable counter refuses the fetch");
+        assert!(
+            try_consume_season_fetch(20_000_000),
+            "the refusal stored a fresh window, so the next fetch goes ahead"
+        );
+
+        mock::reset();
+        mock::set_now(20_000_000);
+        mock::set_kv_unavailable("quota");
+        assert!(!try_consume_season_fetch(20_000_000), "a counter that cannot be stored spends no fetch");
+    }
+
+    #[test]
+    fn the_sweep_drops_the_standings_of_an_unconfigured_league_after_the_ttl() {
+        mock::reset();
+        mock::set_now(23_000_000);
+        let table = crate::model::StandingsTable::default();
+        store_standings("nfl", &table, TTL_STANDINGS_SECS).expect("the table stores");
+        store_standings("nba", &table, TTL_STANDINGS_SECS).expect("the table stores");
+
+        let removed = sweep(20261128, 20261130, &["nfl".to_string()], &[]).expect("the sweep runs");
+        assert_eq!(removed, 0, "a fresh table stays even when its league left");
+        assert!(is_standings_present("nba"));
+
+        mock::advance(i64::from(TTL_STANDINGS_SECS));
+        let removed = sweep(20261128, 20261130, &["nfl".to_string()], &[]).expect("the sweep runs");
+        assert_eq!(removed, 1, "after the ttl the unconfigured league's table goes");
+        assert!(is_standings_present("nfl"), "expired but configured stays");
+        assert!(!is_standings_present("nba"));
+    }
+
+    #[test]
+    fn the_sweep_drops_a_failed_standings_attempt_of_an_unconfigured_league_after_the_ttl() {
+        mock::reset();
+        mock::set_now(24_000_000);
+        store_standings_attempt("nfl", 24_000_000).expect("the attempt stores");
+        store_standings_attempt("nba", 24_000_000).expect("the attempt stores");
+        assert!(is_standings_attempt_fresh("nba"));
+
+        let removed = sweep(20261128, 20261130, &["nfl".to_string()], &[]).expect("the sweep runs");
+        assert_eq!(removed, 0, "a fresh attempt stays even when its league left");
+
+        mock::advance(i64::from(TTL_STANDINGS_SECS));
+        assert!(!is_standings_attempt_fresh("nba"), "the attempt memory has passed");
+        let removed = sweep(20261128, 20261130, &["nfl".to_string()], &[]).expect("the sweep runs");
+        assert_eq!(removed, 1, "after the ttl the unconfigured league's attempt goes");
+        assert!(is_standings_attempt_present("nfl"), "expired but configured stays");
+        assert!(!is_standings_attempt_present("nba"));
+    }
+
+    #[test]
+    fn the_slot_of_a_team_is_a_fixed_number() {
+        assert_eq!(season_slot("nfl", "8"), 117, "the stable hash guards the slot");
+        assert_eq!(season_key("nfl", "8"), "season:117");
+        assert_eq!(season_slot(" NFL ", " 8 "), 117, "the league is trimmed and lowercased");
+        assert_eq!(season_fail_key("nfl", "8"), "seasonfail:117");
+    }
+
+    #[test]
+    fn a_second_team_in_a_slot_evicts_the_first() {
+        mock::reset();
+        mock::set_now(26_000_000);
+        let other = team_sharing_slot("nfl", "8");
+        let first = SeasonEntry {
+            league: "nfl".to_string(),
+            team: "8".to_string(),
+            bye_week: Some(1),
+            games: vec![event("a", 1, StatusState::Final)],
+        };
+        store_season("nfl", "8", &first, TTL_SEASON_SECS).expect("the first season stores");
+        assert_eq!(load_season("nfl", "8"), Some((first, Some(26_000_000))));
+
+        let second =
+            SeasonEntry { league: "nfl".to_string(), team: other.clone(), bye_week: Some(2), games: Vec::new() };
+        store_season("nfl", &other, &second, TTL_SEASON_SECS).expect("the second season stores");
+        assert_eq!(load_season("nfl", "8"), None, "the first team reads as not cached");
+        assert!(!is_season_fresh("nfl", "8"), "and never as fresh");
+        assert_eq!(load_season("nfl", &other), Some((second, Some(26_000_000))));
+        assert!(is_season_fresh("nfl", &other));
+        let slot = format!("season:{}:", season_slot("nfl", "8"));
+        assert_eq!(keys(&slot).len(), 1, "the overwritten slot leaves no parts of the first team");
+    }
+
+    #[test]
+    fn the_failure_of_one_team_does_not_block_a_team_in_its_slot() {
+        mock::reset();
+        mock::set_now(27_000_000);
+        let other = team_sharing_slot("nfl", "8");
+        store_season_fail("nfl", "8", 27_000_000).expect("the failure stores");
+        assert!(is_season_fail_fresh("nfl", "8"));
+        assert!(!is_season_fail_fresh("nfl", &other), "the other team asks for its own season");
+    }
+
+    #[test]
+    fn a_failure_keeps_the_stale_season_of_its_team() {
+        mock::reset();
+        mock::set_now(28_000_000);
+        let entry = SeasonEntry {
+            league: "nfl".to_string(),
+            team: "8".to_string(),
+            bye_week: Some(4),
+            games: vec![event("g1", 1_800_000_000, StatusState::Final)],
+        };
+        store_season("nfl", "8", &entry, TTL_SEASON_SECS).expect("the season stores");
+        mock::advance(i64::from(TTL_SEASON_SECS));
+        assert!(!is_season_fresh("nfl", "8"), "the season is stale");
+
+        store_season_fail("nfl", "8", 28_000_000 + i64::from(TTL_SEASON_SECS)).expect("the failure stores");
+        assert!(is_season_fail_fresh("nfl", "8"));
+        assert_eq!(
+            load_season("nfl", "8"),
+            Some((entry, Some(28_000_000))),
+            "the stale season survives its failure memory"
+        );
+        assert!(!is_season_fresh("nfl", "8"));
+    }
+
+    #[test]
+    fn a_thousand_teams_leave_at_most_128_season_keys() {
+        mock::reset();
+        mock::set_now(29_000_000);
+        for index in 0..1000 {
+            store_season("nfl", &index.to_string(), &SeasonEntry::default(), TTL_SEASON_SECS)
+                .expect("the season stores");
+        }
+        let slots: BTreeSet<usize> = (0..1000).map(|index| season_slot("nfl", &index.to_string())).collect();
+        let indexes = keys("season:")
+            .iter()
+            .filter(|key| {
+                key.strip_prefix("season:")
+                    .is_some_and(|slot| !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit()))
+            })
+            .count();
+        assert_eq!(indexes, slots.len(), "one index key per used slot");
+        assert_eq!(slots.len(), SEASON_SLOTS, "a thousand teams fill every slot and no more");
     }
 
     #[test]

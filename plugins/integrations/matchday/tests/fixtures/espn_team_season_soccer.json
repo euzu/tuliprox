@@ -1,0 +1,21 @@
+{
+ "timestamp": "2026-12-26T19:58:00Z",
+ "status": "success",
+ "season": {
+  "year": 2026,
+  "type": 14358,
+  "name": "2026-27 German Bundesliga",
+  "displayName": "2026-27 German Bundesliga",
+  "half": 1
+ },
+ "team": {
+  "id": "132",
+  "displayName": "Bayern Munich",
+  "abbreviation": "MUN",
+  "location": "Bayern Munich",
+  "name": "Bayern Munich",
+  "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/132.png",
+  "color": "dc052d"
+ },
+ "events": []
+}

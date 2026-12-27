@@ -17,6 +17,27 @@
 
 use crate::providers::{self, backoff::Gate, HttpError};
 use serde_json::Value;
+use std::time::Duration;
+
+/// The path below the host the site API base URL names.
+const SITE_SPORTS_SUFFIX: &str = "/apis/site/v2/sports";
+/// The path below the host the standings API names, on the same host.
+const SPORTS_SUFFIX: &str = "/apis/v2/sports";
+
+/// The standings base URL for a configured site API base URL.
+///
+/// The one derivation every standings request uses: a base ending in
+/// `.../apis/site/v2/sports` keeps its host and path prefix and swaps the
+/// suffix for `.../apis/v2/sports`. Any other base (a mock server root) is
+/// kept as it is, with the standings path below it.
+#[must_use]
+pub fn standings_base_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match base.strip_suffix(SITE_SPORTS_SUFFIX) {
+        Some(root) if !root.is_empty() => format!("{root}{SPORTS_SUFFIX}"),
+        _ => base.to_string(),
+    }
+}
 
 /// ESPN answers its site API to curl, so that is the agent it is asked with.
 const USER_AGENT: &str = "curl/8.7.1";
@@ -113,6 +134,44 @@ impl Client {
         self.get_json(&format!("{}/{sport}/{league}/teams/{team_id}/schedule", self.base_url))
     }
 
+    /// A team's own schedule in one attempt with a short timeout, for a hook
+    /// that answers a player inside the hook deadline.
+    pub fn team_schedule_once(
+        &self,
+        sport: &str,
+        league: &str,
+        team_id: &str,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
+        let team_id = path_id(team_id)?;
+        let url = format!("{}/{sport}/{league}/teams/{team_id}/schedule", self.base_url);
+        self.get_json_once(&url, timeout)
+    }
+
+    /// A soccer team's coming games (`schedule?fixture=true`): the plain
+    /// schedule of a soccer team carries the played games, this one the games
+    /// still to come. One attempt with a short timeout, as in
+    /// [`Self::team_schedule_once`].
+    pub fn team_schedule_fixture_once(
+        &self,
+        sport: &str,
+        league: &str,
+        team_id: &str,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
+        let team_id = path_id(team_id)?;
+        let url = format!("{}/{sport}/{league}/teams/{team_id}/schedule?fixture=true", self.base_url);
+        self.get_json_once(&url, timeout)
+    }
+
+    /// The league standings, below the standings base derived from this
+    /// client's base URL (see [`standings_base_url`]).
+    pub fn standings(&self, sport: &str, league: &str) -> Result<Value, Error> {
+        let url = format!("{}/{sport}/{league}/standings", standings_base_url(&self.base_url));
+        let route = format!("{sport}/{league}");
+        self.get_json_routed(&url, &route)
+    }
+
     /// One team's record and season statistics, by id.
     pub fn team(&self, sport: &str, league: &str, team_id: &str) -> Result<Value, Error> {
         let team_id = path_id(team_id)?;
@@ -139,7 +198,34 @@ impl Client {
     /// provider refused this answer.
     pub fn get_json(&self, url: &str) -> Result<Value, Error> {
         let route = route_of(&self.base_url, url);
+        self.get_json_routed(url, route)
+    }
+
+    /// [`Self::get_json`] for a URL below another base of the same host (the
+    /// standings), where the 403 route is named by the caller.
+    fn get_json_routed(&self, url: &str, route: &str) -> Result<Value, Error> {
         Ok(providers::http_get_json(Gate::ESPN, url, route, Some(USER_AGENT))?)
+    }
+
+    /// One attempt at `url` with the given timeout, through the ESPN backoff
+    /// gate. The timeout bounds each phase and the whole request, body
+    /// included, so a slowly answering server cannot pass the caller's own
+    /// deadline. A 5xx or a transport failure is returned at once: the caller
+    /// is a hook with its own deadline and decides what a failure costs, not
+    /// a task that may spend the retry budget.
+    pub fn get_json_once(&self, url: &str, timeout: Duration) -> Result<Value, Error> {
+        let route = route_of(&self.base_url, url);
+        Ok(providers::http_get_json_policy(
+            Gate::ESPN,
+            url,
+            url,
+            None,
+            route,
+            Some(USER_AGENT),
+            1,
+            timeout,
+            Some(timeout),
+        )?)
     }
 }
 
@@ -581,5 +667,67 @@ mod tests {
             Ok(serde_json::json!({})),
             "a provider id is trimmed, not refused"
         );
+    }
+
+    #[test]
+    fn the_standings_base_swaps_the_site_suffix_on_the_same_host() {
+        assert_eq!(
+            standings_base_url("https://site.api.espn.com/apis/site/v2/sports"),
+            "https://site.api.espn.com/apis/v2/sports"
+        );
+        assert_eq!(
+            standings_base_url("https://site.api.espn.com/apis/site/v2/sports/"),
+            "https://site.api.espn.com/apis/v2/sports"
+        );
+        assert_eq!(
+            standings_base_url("http://127.0.0.1:18980/apis/site/v2/sports"),
+            "http://127.0.0.1:18980/apis/v2/sports",
+            "a custom base with the site suffix keeps its prefix"
+        );
+        assert_eq!(
+            standings_base_url("http://127.0.0.1:18980"),
+            "http://127.0.0.1:18980",
+            "a mock server root is kept as it is"
+        );
+        assert_eq!(standings_base_url(""), "");
+    }
+
+    #[test]
+    fn standings_are_requested_below_the_derived_base() {
+        let client = client_at(NOW);
+        let url = "http://127.0.0.1:18980/apis/v2/sports/football/nfl/standings";
+        mock::http_respond(http::Method::Get, url, 200, "{}");
+        assert_eq!(client.standings("football", "nfl"), Ok(serde_json::json!({})));
+        assert_eq!(mock::http_requests()[0].url(), url);
+    }
+
+    #[test]
+    fn a_once_schedule_is_one_attempt_with_the_given_timeout() {
+        let client = client_at(NOW);
+        let timeout = Duration::from_secs(2);
+        let url = format!("{BASE}/soccer/ger.1/teams/132/schedule?fixture=true");
+        mock::http_respond(http::Method::Get, &url, 503, "");
+        assert_eq!(client.team_schedule_fixture_once("soccer", "ger.1", "132", timeout), Err(Error::Status(503)));
+        assert_eq!(mock::http_requests().len(), 1, "a 5xx is not retried in one attempt");
+        assert_eq!(mock::http_requests()[0].timeout_value(), Some(timeout));
+        assert_eq!(mock::http_requests()[0].total_timeout_value(), Some(timeout), "the whole request is bounded");
+
+        mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/teams/8/schedule"), 200, "{}");
+        assert_eq!(client.team_schedule_once("football", "nfl", "8", timeout), Ok(serde_json::json!({})));
+        assert_eq!(mock::http_requests()[1].timeout_value(), Some(timeout));
+        assert_eq!(mock::http_requests()[1].total_timeout_value(), Some(timeout));
+    }
+
+    #[test]
+    fn a_once_schedule_answers_backoff_without_a_request() {
+        let client = client_at(NOW);
+        let url = scoreboard_url();
+        mock::http_respond(http::Method::Get, &url, 429, "");
+        assert_eq!(client.scoreboard("football", "nfl", 20261129), Err(Error::Backoff { until: NOW + 300 }));
+        assert_eq!(
+            client.team_schedule_once("football", "nfl", "8", Duration::from_secs(2)),
+            Err(Error::Backoff { until: NOW + 300 })
+        );
+        assert_eq!(mock::http_requests().len(), 1, "the wait is read, not spent on a request");
     }
 }

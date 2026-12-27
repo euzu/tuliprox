@@ -414,12 +414,33 @@ pub async fn mutate_settings_unlocked(
     Ok(result)
 }
 
-pub async fn remove_settings_unlocked(path: &Path, _owner: &SettingsOwner) -> Result<(), SettingsError> {
+/// Removes the settings file, or leaves an empty document behind when the
+/// removal fails, so no later reader sees the old settings.
+pub async fn remove_settings_unlocked(path: &Path, owner: &SettingsOwner) -> Result<(), SettingsError> {
     safe_path(path).await?;
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io_error(&err)),
+        Err(err) => {
+            let first = io_error(&err);
+            let overwritten = async {
+                safe_path(path).await?;
+                let content =
+                    serde_saphyr::to_string(&UserSettingsEntity::empty(owner).document).map_err(|ser_err| {
+                        log::warn!("User settings serialization failed: {ser_err}");
+                        SettingsError::Io
+                    })?;
+                write_file_atomic(path, content.as_bytes()).await.map_err(|write_err| io_error(&write_err))?;
+                Ok::<(), SettingsError>(())
+            }
+            .await
+            .is_ok();
+            if overwritten {
+                Ok(())
+            } else {
+                Err(first)
+            }
+        }
     }
 }
 

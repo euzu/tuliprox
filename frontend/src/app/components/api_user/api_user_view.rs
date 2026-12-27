@@ -14,7 +14,10 @@ use crate::{
     hooks::use_service_context,
     i18n::use_translation,
     provider::DialogProvider,
-    services::{is_playing_as_user, sports_available, stop_playing_as_user, RecordingService},
+    services::{
+        is_playing_as_user, season_available, sports_available, standings_available, stop_playing_as_user,
+        RecordingService,
+    },
 };
 use std::rc::Rc;
 use yew::{
@@ -51,6 +54,8 @@ pub fn ApiUserView() -> Html {
     let music_available = use_state(|| false);
     let player_available = use_state(|| false);
     let sports_tab_available = use_state(|| false);
+    let sports_standings_available = use_state(|| false);
+    let sports_season_available = use_state(|| false);
     let recordings_available = use_state(|| false);
     let active_tab = use_state(|| TAB_PLAYLIST.to_string());
     // The player opens first, unless the user already went somewhere.
@@ -61,12 +66,22 @@ pub fn ApiUserView() -> Html {
     let progress_gate = use_memo((), |()| WebProgressGate::default());
 
     {
-        let (music_available, player_available, recordings_available, active_tab, sports_tab_available) = (
+        let (
+            music_available,
+            player_available,
+            recordings_available,
+            active_tab,
+            sports_tab_available,
+            sports_standings_available,
+            sports_season_available,
+        ) = (
             music_available.clone(),
             player_available.clone(),
             recordings_available.clone(),
             active_tab.setter(),
             sports_tab_available.setter(),
+            sports_standings_available.setter(),
+            sports_season_available.setter(),
         );
         let music = Rc::clone(&services.music);
         let tab_chosen = Rc::clone(&tab_chosen);
@@ -80,6 +95,8 @@ pub fn ApiUserView() -> Html {
                         }
                         player_available.set(true);
                         sports_tab_available.set(sports_available(&capabilities));
+                        sports_standings_available.set(standings_available(&capabilities));
+                        sports_season_available.set(season_available(&capabilities));
                     }
                     // The recordings tab needs the read permission and a
                     // running DVR, checked like the admin preflight does.
@@ -141,7 +158,15 @@ pub fn ApiUserView() -> Html {
             },
         );
         let live = while_open(TAB_LIVE, html! { <WebPlayerLive /> });
-        let sports = while_open(TAB_SPORTS, html! { <WebPlayerSports /> });
+        let sports = while_open(
+            TAB_SPORTS,
+            html! {
+                <WebPlayerSports
+                    standings_available={*sports_standings_available}
+                    season_available={*sports_season_available}
+                />
+            },
+        );
         let movies = while_open(
             TAB_MOVIES,
             html! { <WebPlayerTitles kind={TitleKind::Movies} open_virtual_id={*home_open_movie} /> },

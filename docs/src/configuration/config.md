@@ -1868,6 +1868,17 @@ The player has these pages:
   A card starts its one channel at once, opens a choice with several, and does nothing without one. The star of a team
   saves it as a favourite team (at most 100). While today is shown and nothing plays, the page reads again every
   minute; the player route answers `429` after 30 calls in a minute, and this refresh then waits out the `Retry-After`.
+  When the capabilities also list `get-player-standings`, a *Games*/*Tables* switch heads the page and the table
+  stands in place of the day chips. The table comes only from the plugin cache that the `refresh-schedules` task fills; it shows the provider
+  groups, the note colour bar and legend, the update time under the table, and a star per team row as on the cards.
+  The chosen league is shared with the games view, and only the leagues of the events answer are offered. The page
+  keeps the current table and at most the last eight tables in memory, drops answers that arrive after the user moved
+  on, and reads a visible table again only when its last read is ten minutes old at least. A league without a table
+  in the cache shows no table yet. When the capabilities list `get-player-team-season` as well, a team name in a table
+  or on a card opens the season of that team inside the page: the played and coming games grouped by month, earliest
+  first, opening at the next game that has not ended. The season is read once, without automatic refresh; it can be
+  stale (the plugin caches it), too many requests and a league without team endpoints are shown as such. A back
+  button (and Escape) returns to the games or table place the season was opened from.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
   Search and guide buttons fold away, on a phone they start folded; the browser remembers both choices.
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from

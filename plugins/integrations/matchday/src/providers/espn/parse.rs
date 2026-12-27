@@ -263,7 +263,7 @@ fn team_from_data(data: &Value, league: &str, sport: &str) -> Team {
 }
 
 /// The team logo: `logo` on the scoreboard, else the `logos` list of the API.
-fn logo(data: &Value) -> Option<String> {
+pub(super) fn logo(data: &Value) -> Option<String> {
     if let Some(logo) = non_empty(data, "logo") {
         return Some(logo);
     }

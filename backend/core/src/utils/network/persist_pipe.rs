@@ -44,6 +44,8 @@ where
             select! {
                 () = &mut idle => {
                    debug!("Persist pipe stream idle for too long, closing");
+                   writer_active = false;
+                   write_err = Some(StreamError::Stream("upstream idle".to_string()));
                    break;
                 }
 
@@ -79,13 +81,13 @@ where
                             }
                         }
                         Some(Err(e)) => {
-                            if receiver_active && tx.send(Err(e)).await.is_err() {
-                                receiver_active = false;
+                            // The rest is missing: a truncated file must not reach the cache.
+                            writer_active = false;
+                            write_err = Some(StreamError::Stream(e.to_string()));
+                            if receiver_active {
+                                let _ = tx.send(Err(e)).await;
                             }
-                            if !writer_active && !receiver_active {
-                                debug!("Persist pipe stream has no writer and no receiver, closing");
-                                break;
-                            }
+                            break;
                         }
                         None => {
                             debug_if_enabled!("Persist pipe stream ended. Closing {}", resource_path.display());
@@ -186,4 +188,45 @@ pub async fn tee_dyn_reader(
     });
 
     Box::pin(rx) as DynReader
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn persist(items: Vec<Result<Bytes, StreamError>>) -> (usize, usize, bool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("poster");
+        let file = tokio::fs::File::create(&path).await.expect("cache file");
+        let cached = Arc::new(AtomicUsize::new(0));
+        let on_cached = Arc::clone(&cached);
+        let tee = tee_stream(
+            tokio_stream::iter(items),
+            async_file_writer(file),
+            &path,
+            Arc::new(move |size| on_cached.store(size, Ordering::SeqCst)),
+        );
+        let delivered = tee.collect::<Vec<_>>().await.len();
+        // The file is settled shortly after the receiver ends.
+        for _ in 0..200 {
+            if cached.load(Ordering::SeqCst) > 0 || !path.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        (delivered, cached.load(Ordering::SeqCst), path.exists())
+    }
+
+    #[tokio::test]
+    async fn a_complete_download_is_cached() {
+        let items = vec![Ok(Bytes::from_static(b"one")), Ok(Bytes::from_static(b"two"))];
+        assert_eq!(persist(items).await, (2, 6, true));
+    }
+
+    #[tokio::test]
+    async fn a_broken_download_is_not_cached() {
+        let items = vec![Ok(Bytes::from_static(b"one")), Err(StreamError::Stream("reset".to_string()))];
+        assert_eq!(persist(items).await, (2, 0, false), "the error reaches the client and the part is removed");
+    }
 }

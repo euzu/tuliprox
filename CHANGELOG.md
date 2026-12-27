@@ -7,13 +7,22 @@
   moved to another target keeps them; a deleted user loses them. The new **Sports** page of the web player shows the
   Matchday events of a day when the capabilities list `get-player-events` for the user: league chips, the plugin's days
   from yesterday to five days ahead, and the events under Live, Later and Finished with favourite teams first. A star
-  saves or removes a team at once; the home page shows a *Live sports* row behind *On TV now*.
+  saves or removes a team at once; the home page shows a *Live sports* row behind *On TV now*. When the capabilities
+  also list `get-player-standings`, a *Games*/*Tables* switch heads the page: the cached table of the chosen league in
+  its provider groups, with the note legend and the update time and a star per row as on the cards. A team name in a
+  table or on a card opens the team's season inside the page when `get-player-team-season` is listed too.
 - **Matchday player answer with league list and team keys.** `get-player-events` now lists every league it reads under
   `leagues` (code, name, short name and logo, also for a league without an event in the range) and carries the stable team
   key as the `id` of `home` and `away`. The same club keys alike in its league and in a cup.
+- **Matchday league tables and team seasons for players.** The new player methods `get-player-standings` and
+  `get-player-team-season` answer the league table of a configured ESPN league and the played and coming games of one
+  favourite team. The table comes only from the cache the `refresh-schedules` task fills (one request per league per
+  hour); a season may reach ESPN, bounded by a three-hour cache, at most 20 fetches in 10 minutes for the whole plugin,
+  the ESPN backoff gate and a short timeout per request, with a stale season served when no fetch is allowed.
 - **Stalker portals get the configured device identity.** Serial number, device ID, device ID 2, signature and device
   profile of a Stalker input are now sent with `get_profile`; until now they were saved but had no effect. Empty fields are
-  not sent and not made up. The debug log tells whether the portal answered with an empty profile.
+  not sent and not made up. An alias with a MAC address of its own does not take the serial number, device IDs and
+  signature of its parent. The debug log tells whether the portal answered with an empty profile.
 - **Expiring accounts at a glance.** The dashboard has a card with the provider accounts and users that expire within
   the next days (`web_ui.expiry_days`, default 7). The messages `user.expiring` and `user.expired` tell about users once
   per date, and `messaging.expiry.daily_summary` sends one summary a day with both. `messaging.expiry.warn_days` sets how
@@ -43,6 +52,10 @@
   hand every web player on this stream goes on with the new source.
 - Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web
   UI, and count at once, also with `config_hot_reload` off.
+- Fixed: a picture whose download broke off is no longer kept in the resource cache as a cut picture.
+- Fixed: deleting a user runs every cleanup step even when one file cannot be removed, reports all failures together, and
+  still sends the deletion event. A new account with the same name clears leftover settings, watch progress, favourites and
+  teams first and is refused when a leftover cannot be cleared, so it never inherits the deleted account's data.
 - Fixed: the user list shows the connections of the plan for users without an own limit, not an unlimited sign. In the user
   form the field is empty while the limit comes from the plan. An edited plan shows in the list at once.
 - Fixed: live TV in the web player has a slim bar of its own over the picture, with pause, stop, sound, previous and next
@@ -154,6 +167,8 @@
   This helps when YouTube answers "Sign in to confirm you're not a bot". The plugin page explains how to export the file.
 - Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
   `host-v1-4`).
+- Plugin HTTP requests can carry a total timeout (`total_timeout` in the plugin SDK) beside the per-phase
+  `timeout`: the whole send, body included, ends after the given duration.
 - **Pause a job queue.** Each queue on the Jobs page can be paused and resumed, also over the API and MCP. Running jobs
   finish, waiting ones stay. A pause survives a restart, and scheduled runs that fall into it are made up once.
 - **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
