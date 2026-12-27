@@ -6,6 +6,7 @@
 //! any request is made, so an unknown code fails fast instead of 404ing later.
 
 pub mod client;
+pub mod cricket;
 pub mod mma;
 pub mod parse;
 pub mod standings;
@@ -94,8 +95,30 @@ impl Provider {
     /// configured timezone's: callers fetch the buckets around the day they mean.
     pub fn scoreboard(&self, league: &str, day: i64, tz: &Tz) -> Result<Vec<Event>, Error> {
         let route = self.route(league)?;
+        if let Some(class) = cricket::Class::of_league(&route.league) {
+            return self.cricket_scoreboard(class, league, &route.sport, day, tz);
+        }
         let payload = self.client.scoreboard(&route.sport, &route.league, day)?;
         Ok(parse_scoreboard(&payload, league, &route.sport, day, tz))
+    }
+
+    /// One day of an international cricket class, collected from every tour that
+    /// plays it. A tour that fails fails the day, so a partial day is never cached.
+    fn cricket_scoreboard(
+        &self,
+        class: cricket::Class,
+        league: &str,
+        sport: &str,
+        day: i64,
+        tz: &Tz,
+    ) -> Result<Vec<Event>, Error> {
+        let header = self.client.scoreboard_header(sport, day)?;
+        let mut events = Vec::new();
+        for tour in cricket::tours(&header, class) {
+            let payload = self.client.scoreboard(sport, &tour, day)?;
+            events.extend(cricket::events(&payload, class, league, sport, tz));
+        }
+        Ok(events)
     }
 
     /// Every team of a league. A league without team endpoints answers an empty
@@ -387,6 +410,49 @@ mod tests {
         assert_eq!(ranks.get("194"), Some(&1));
         assert_eq!(ranks.get("61"), Some(&3));
         assert_eq!(mock::http_requests()[0].url(), format!("{BASE}/football/college-football/rankings"));
+    }
+
+    #[test]
+    fn an_international_cricket_class_is_read_from_the_tours_that_play_it() {
+        mock::reset();
+        let header = format!("{BASE}/scoreboard/header?sport=cricket&dates=20261227");
+        let tour = format!("{BASE}/cricket/24198/scoreboard?dates=20261227");
+        mock::http_respond(
+            http::Method::Get,
+            &header,
+            200,
+            include_str!("../../../tests/fixtures/espn_cricket_header.json"),
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &tour,
+            200,
+            include_str!("../../../tests/fixtures/espn_scoreboard_cricket_tour.json"),
+        );
+        let events = Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc()).expect("the fake espn answers");
+        assert_eq!(events.len(), 1, "the ODI of the same tour is another class");
+        assert_eq!(events[0].home.name, "South Africa");
+        assert_eq!(events[0].away.name, "England");
+        assert_eq!(events[0].league, "cricket-test");
+        let days: Vec<&str> = events[0].sessions.iter().map(|session| session.code.as_str()).collect();
+        assert_eq!(days, ["day1", "day2", "day3", "day4", "day5"]);
+        assert_eq!(events[0].sessions[1].start_unix, events[0].start_unix + 86_400);
+        let urls: Vec<String> = mock::http_requests().iter().map(|request| request.url().to_string()).collect();
+        assert_eq!(urls, [header, tour], "a tour without a Test is never requested");
+    }
+
+    #[test]
+    fn a_failing_cricket_tour_fails_the_day() {
+        mock::reset();
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/scoreboard/header?sport=cricket&dates=20261227"),
+            200,
+            include_str!("../../../tests/fixtures/espn_cricket_header.json"),
+        );
+        mock::http_respond(http::Method::Get, &format!("{BASE}/cricket/24198/scoreboard?dates=20261227"), 404, "");
+        let result = Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc());
+        assert_eq!(result, Err(Error::Http(client::Error::Status(404))));
     }
 
     #[test]

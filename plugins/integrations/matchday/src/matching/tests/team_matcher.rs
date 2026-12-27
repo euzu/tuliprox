@@ -392,6 +392,60 @@ fn the_stated_clock_keeps_a_stream_on_its_own_game() {
 }
 
 #[test]
+fn the_stated_clock_matches_any_day_of_a_multi_day_event() {
+    let today = reference_day();
+    let mut game = rays_phillies(utc(today, 18) - 24 * 3600, "series");
+    let stream = stamped(today, 19, 0); // 18:00 UTC is 19:00 London
+    let find = |game: &Event| {
+        let outcome = run(&stream, std::slice::from_ref(game), "mlb", today, chrono_tz::UTC, Some(LONDON), None).0;
+        outcome.event.map(|event| event.id)
+    };
+    assert_eq!(find(&game), None, "a one-day event a day away is another game");
+
+    game.sessions = (0..5)
+        .map(|day| crate::model::RacingSession {
+            code: format!("day{}", day + 1),
+            start_unix: game.start_unix + day * 24 * 3600,
+            ..Default::default()
+        })
+        .collect();
+    assert_eq!(find(&game).as_deref(), Some("series"));
+}
+
+#[test]
+fn a_tour_title_before_the_matchup_is_not_the_first_team() {
+    let first_day = day(2026, 12, 26);
+    let side = |name: &str, code: &str| team(name, name, code, "cricket-test", "cricket");
+    let test = |id: &str, home, away, start| event(id, home, away, start, "cricket-test", "cricket");
+    let mut boxing_day = test("sa-eng", side("South Africa", "SA"), side("England", "ENG"), unix(first_day, 8, 0));
+    boxing_day.sessions = (0..5)
+        .map(|index| crate::model::RacingSession {
+            code: format!("day{}", index + 1),
+            start_unix: boxing_day.start_unix + index * 86_400,
+            ..Default::default()
+        })
+        .collect();
+    let melbourne = test("aus-nz", side("Australia", "AUS"), side("New Zealand", "NZ"), unix(day(2026, 12, 25), 23, 0));
+    let events = [melbourne, boxing_day];
+    let by_id = events.iter().map(|event| (event.id.clone(), event.clone())).collect();
+    let index = crate::pipeline::team_index(&by_id, &["cricket-test".to_string(), "eng.1".to_string()]);
+    let find = |stream: &str| {
+        let today = day(2026, 12, 27);
+        let outcome = run(stream, &events, "cricket-test", today, chrono_tz::UTC, None, Some(&index)).0;
+        outcome.event.map(|event| event.id).unwrap_or_default()
+    };
+    // The channel label names another sport than the match.
+    assert_eq!(
+        find("Live | New Zealand tour of Australia 2026-27 - 3rd Test - Australia vs New Zealand | all | US: SOCCER PPV 28"),
+        "aus-nz"
+    );
+    assert_eq!(
+        find("England tour of South Africa 2026-27 - 2nd Test - South Africa vs England | all | 27-12-2026 | 08:30 (GMT)"),
+        "sa-eng"
+    );
+}
+
+#[test]
 fn the_stated_zone_wins_over_the_configured_zone() {
     let today = reference_day();
     // The name states 19:00 in New York, so the game starts at 23:00 UTC. Read

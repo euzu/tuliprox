@@ -17,7 +17,9 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 - **`refresh-schedules` task**: refreshes every configured league for yesterday, today and the next `days_ahead` days
   and caches each day separately; a day that is cached and still inside its TTL is skipped. Each row in
   `data/leagues.json` names its provider (ESPN stays the default; unknown dotted codes route to ESPN soccer). For ESPN
-  leagues, the task fetches the scoreboard per day. For OpenLigaDB leagues (`https://api.openligadb.de`, no API key),
+  leagues, the task fetches the scoreboard per day. For `cricket-test`, `cricket-odi` and `cricket-t20i` (men's
+  internationals), it fetches ESPN's list of cricket tours per day, then the scoreboard of every tour that plays the
+  class. For OpenLigaDB leagues (`https://api.openligadb.de`, no API key),
   it sends one season request (`getmatchdata/<shortcut>/<season>`) per league per run, only when a window day or a
   configured team's schedule is stale (season = start year, July or later -> that year; up to two requests when the
   window crosses July 1). The same run caches the team list of every league named by a `teams` entry (from

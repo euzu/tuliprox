@@ -1,0 +1,144 @@
+{
+  "events": [
+    {
+      "id": "1525672",
+      "name": "South Africa v England",
+      "shortName": "SA v ENG",
+      "date": "2026-12-26T08:00Z",
+      "endDate": "2026-12-31T23:59Z",
+      "status": {
+        "clock": 0,
+        "displayClock": "0'",
+        "period": 3,
+        "session": "Day 2",
+        "summary": "South Africa lead by 63 runs",
+        "type": {
+          "id": "112",
+          "description": "Stumps",
+          "detail": "Live",
+          "shortDetail": "Live",
+          "state": "in"
+        }
+      },
+      "competitions": [
+        {
+          "id": "1525672",
+          "date": "2026-12-26T08:00Z",
+          "class": {
+            "internationalClassId": "1",
+            "generalClassCard": "Test"
+          },
+          "status": {
+            "clock": 0,
+            "displayClock": "0'",
+            "period": 3,
+            "session": "Day 2",
+            "featuredAthletes": [],
+            "summary": "South Africa lead by 63 runs",
+            "type": {
+              "id": "112",
+              "description": "Stumps",
+              "detail": "Live",
+              "shortDetail": "Live",
+              "state": "in"
+            }
+          },
+          "competitors": [
+            {
+              "id": "3",
+              "homeAway": "home",
+              "score": "247 & 83/2 (22 ov)",
+              "team": {
+                "id": "3",
+                "abbreviation": "SA",
+                "displayName": "South Africa",
+                "shortDisplayName": "SA"
+              }
+            },
+            {
+              "id": "1",
+              "homeAway": "away",
+              "score": "267",
+              "team": {
+                "id": "1",
+                "abbreviation": "ENG",
+                "displayName": "England",
+                "shortDisplayName": "ENG"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "1525680",
+      "name": "South Africa v England",
+      "shortName": "SA v ENG",
+      "date": "2026-12-27T11:00Z",
+      "endDate": "2026-12-28T23:59Z",
+      "status": {
+        "clock": 0,
+        "displayClock": "0'",
+        "period": 3,
+        "session": "Day 2",
+        "summary": "South Africa lead by 63 runs",
+        "type": {
+          "id": "112",
+          "description": "Stumps",
+          "detail": "Live",
+          "shortDetail": "Live",
+          "state": "in"
+        }
+      },
+      "competitions": [
+        {
+          "id": "1525680",
+          "date": "2026-12-27T11:00Z",
+          "class": {
+            "internationalClassId": "2",
+            "generalClassCard": "ODI"
+          },
+          "status": {
+            "clock": 0,
+            "displayClock": "0'",
+            "period": 3,
+            "session": "Day 2",
+            "featuredAthletes": [],
+            "summary": "South Africa lead by 63 runs",
+            "type": {
+              "id": "112",
+              "description": "Stumps",
+              "detail": "Live",
+              "shortDetail": "Live",
+              "state": "in"
+            }
+          },
+          "competitors": [
+            {
+              "id": "3",
+              "homeAway": "home",
+              "score": "247 & 83/2 (22 ov)",
+              "team": {
+                "id": "3",
+                "abbreviation": "SA",
+                "displayName": "South Africa",
+                "shortDisplayName": "SA"
+              }
+            },
+            {
+              "id": "1",
+              "homeAway": "away",
+              "score": "267",
+              "team": {
+                "id": "1",
+                "abbreviation": "ENG",
+                "displayName": "England",
+                "shortDisplayName": "ENG"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

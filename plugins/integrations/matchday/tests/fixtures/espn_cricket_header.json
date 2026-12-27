@@ -1,0 +1,66 @@
+{
+  "sports": [
+    {
+      "id": "200",
+      "slug": "cricket",
+      "leagues": [
+        {
+          "id": "24198",
+          "name": "England tour of South Africa 2026/27",
+          "events": [
+            {
+              "id": "1525672",
+              "name": "South Africa v England",
+              "class": {
+                "internationalClassId": "1",
+                "generalClassCard": "Test"
+              }
+            }
+          ]
+        },
+        {
+          "id": "24286",
+          "name": "Sri Lanka tour of India 2026/27",
+          "events": [
+            {
+              "id": "1529240",
+              "name": "India v Sri Lanka",
+              "class": {
+                "internationalClassId": "3",
+                "generalClassCard": "T20I"
+              }
+            }
+          ]
+        },
+        {
+          "id": "24559",
+          "name": "India Women tour of South Africa 2026/27",
+          "events": [
+            {
+              "id": "1530001",
+              "name": "South Africa Women v India Women",
+              "class": {
+                "internationalClassId": "10",
+                "generalClassCard": "Women T20"
+              }
+            }
+          ]
+        },
+        {
+          "id": "8044",
+          "name": "Big Bash League",
+          "events": [
+            {
+              "id": "1531001",
+              "name": "Sydney Thunder v Melbourne Renegades",
+              "class": {
+                "internationalClassId": "0",
+                "generalClassCard": "Twenty20"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

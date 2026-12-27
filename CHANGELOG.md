@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Matchday finds international cricket again.** `cricket-test`, `cricket-odi` and `cricket-t20i` answered http 404,
+  because ESPN has no league for a whole class. The task now reads the current tours and collects their matches. A Test
+  keeps its channel over all its days, and a stream that states a later day of a Test matches it.
 - **Config blocks for the custom stream response and the interner GC.** `config.yml` now holds
   `custom_stream_response:` (`enabled`, `path`, `timeout_secs`, `error_status`) and `interner_gc:`
   (`interval_secs`, `min_pool_size`) instead of the six flat keys. At the first start with automatic

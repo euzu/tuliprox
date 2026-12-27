@@ -817,7 +817,7 @@ impl<'a> TeamMatcher<'a> {
             return 0.0;
         }
         let Some(stated) = local_unix(&stream_tz, date, time) else { return 0.0 };
-        (event.start_unix - stated).abs() as f64 / 3600.0
+        anchor_distance_seconds(event, stated) as f64 / 3600.0
     }
 
     /// Scores every candidate and returns the best match, or the most specific
