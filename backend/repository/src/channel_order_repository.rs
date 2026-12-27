@@ -7,13 +7,13 @@
 //! overwritten silently; a save over it answers with an error.
 
 use super::override_repository::{
-    encode_override_file_name, read_current_file_bytes, sync_dir, OverrideNameError, OverrideRevision, PerPathLocks,
+    encode_override_file_name, read_current_file_bytes, sync_dir, OverrideNameError, OverrideRevision,
 };
 use shared::model::{
     merge_channel_order, ChannelOrderEntryDto, ChannelOrderFileDto, TargetGroupCluster, CHANNEL_ORDER_SCHEMA_VERSION,
 };
 use std::path::{Path, PathBuf};
-use tuliprox_core::utils::write_text_file_atomic;
+use tuliprox_core::utils::{write_text_file_atomic, KeyedLocks};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelOrderParseResult {
@@ -53,11 +53,11 @@ pub enum ChannelOrderWriteError {
 
 pub struct ChannelOrderRepository {
     dir: PathBuf,
-    locks: PerPathLocks,
+    locks: KeyedLocks<PathBuf>,
 }
 
 impl ChannelOrderRepository {
-    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into(), locks: PerPathLocks::default() } }
+    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into(), locks: KeyedLocks::new() } }
 
     #[must_use]
     pub fn dir(&self) -> &Path { &self.dir }

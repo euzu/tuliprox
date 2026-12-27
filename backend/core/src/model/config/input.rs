@@ -12,12 +12,13 @@ use shared::{
         AccountDisableReason, ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto,
         ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, FlussonicHlsCatchup, InputFetchMethod,
         InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerCollectionGroupDto,
-        MediaServerInputConfigDto, MediaServerLibrarySelector, NamedEpgSourceDto, PluginHook, PluginHost,
-        ProviderAccountIdentity, ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder,
-        RadioStationDto, RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType,
-        StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
-        TvChannelDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto,
-        TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
+        MediaServerCommonsValidation, MediaServerInputConfigDto, MediaServerLibrarySelector,
+        MediaServerSpecificValidation, NamedEpgSourceDto, PluginHook, PluginHost, ProviderAccountIdentity,
+        ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto,
+        RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType, StalkerAuthMode,
+        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, TvChannelDto,
+        TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto,
+        TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -1337,107 +1338,21 @@ impl ConfigInput {
         self.options.as_ref().map_or(default, |o| o.has_all_flags(flags))
     }
 
-    fn validate_media_server_commons(&self, trimmed_url: &str) -> Result<(), TuliproxError> {
-        if trimmed_url.starts_with(BATCH_SCHEME_PREFIX) || trimmed_url.starts_with(PROVIDER_SCHEME_PREFIX) {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support batch:// or provider:// URLs (input: {})",
-                self.name
-            )));
-        }
-        if self.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()) {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support aliases (input: {})",
-                self.name
-            )));
-        }
-        if self.epg.is_some() {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support EPG configuration (input: {})",
-                self.name
-            )));
-        }
-        if self.panel_api.is_some() {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support panel_api configuration (input: {})",
-                self.name
-            )));
-        }
-        // Keep in sync with shared ConfigInputDto::prepare_media_server_input
-        if self.provider_configs.as_ref().is_some_and(|providers| !providers.is_empty()) {
-            return Err(TuliproxError::ConfigInput(format!(
-                "media-server input does not support provider failover definitions (input: {})",
-                self.name
-            )));
-        }
-        Ok(())
-    }
-
-    fn validate_media_server_specific(
-        &self,
-        trimmed_url: &str,
-        media_server: &MediaServerInputConfig,
-    ) -> Result<(), TuliproxError> {
-        match self.input_type {
-            InputType::Emby | InputType::Jellyfin | InputType::Silo => {
-                if trimmed_url.is_empty() {
-                    return Err(TuliproxError::ConfigInput(format!(
-                        "url is mandatory for input type {} (input: {})",
-                        self.input_type, self.name
-                    )));
-                }
-                let has_login = self.username.as_ref().is_some_and(|u| !u.trim().is_empty())
-                    && self.password.as_ref().is_some_and(|p| !p.trim().is_empty());
-                if !media_server.has_any_emby_jellyfin_auth() && !has_login {
-                    return Err(TuliproxError::ConfigInput(format!(
-                        "media-server input type {} requires media_server token/api_key or username/password bootstrap credentials (input: {})",
-                        self.input_type, self.name
-                    )));
-                }
-            }
-            InputType::Plex => {
-                if trimmed_url.is_empty() {
-                    if !is_non_blank_optional_string(&media_server.account_token) {
-                        return Err(TuliproxError::ConfigInput(format!(
-                            "media-server input type plex without input.url requires media_server.account_token for MyPlex discovery (input: {})",
-                            self.name
-                        )));
-                    }
-                    if !media_server.has_plex_server_selector() {
-                        return Err(TuliproxError::ConfigInput(format!(
-                            "media-server input type plex requires a server selector such as media_server.server_id or media_server.server_name when input.url is omitted (input: {})",
-                            self.name
-                        )));
-                    }
-                } else if !is_non_blank_optional_string(&media_server.token) {
-                    return Err(TuliproxError::ConfigInput(format!(
-                        "media-server input type plex with input.url requires media_server.token for direct PMS access (input: {})",
-                        self.name
-                    )));
-                }
-            }
-            InputType::M3u
-            | InputType::Xtream
-            | InputType::M3uBatch
-            | InputType::XtreamBatch
-            | InputType::Stalker
-            | InputType::StalkerBatch
-            | InputType::Library
-            | InputType::MusicLibrary
-            | InputType::MusicRadio
-            | InputType::TvChannel
-            | InputType::Staged
-            | InputType::Plugin => {}
-        }
-        Ok(())
-    }
-
     fn prepare_media_server_input(&self) -> Result<(), TuliproxError> {
         if !self.input_type.is_media_server() {
             return Ok(());
         }
 
         let trimmed_url = self.url.trim();
-        self.validate_media_server_commons(trimmed_url)?;
+        MediaServerCommonsValidation {
+            trimmed_url,
+            name: &self.name,
+            has_aliases: self.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()),
+            has_epg: self.epg.is_some(),
+            has_panel_api: self.panel_api.is_some(),
+            has_provider_definitions: self.provider_configs.as_ref().is_some_and(|providers| !providers.is_empty()),
+        }
+        .validate()?;
         let Some(media_server) = self.media_server.as_ref() else {
             return Err(TuliproxError::ConfigInput(format!(
                 "media_server configuration is mandatory for input type {} (input: {})",
@@ -1462,7 +1377,18 @@ impl ConfigInput {
                 self.name
             )));
         }
-        self.validate_media_server_specific(trimmed_url, media_server)?;
+        MediaServerSpecificValidation {
+            input_type: self.input_type,
+            name: &self.name,
+            trimmed_url,
+            has_login: self.username.as_ref().is_some_and(|u| !u.trim().is_empty())
+                && self.password.as_ref().is_some_and(|p| !p.trim().is_empty()),
+            has_emby_jellyfin_auth: media_server.has_any_emby_jellyfin_auth(),
+            has_plex_account_token: is_non_blank_optional_string(&media_server.account_token),
+            has_plex_server_selector: media_server.has_plex_server_selector(),
+            has_plex_token: is_non_blank_optional_string(&media_server.token),
+        }
+        .validate()?;
 
         Ok(())
     }

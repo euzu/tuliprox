@@ -1248,7 +1248,7 @@ async fn maybe_load_series_details(
         return Ok(record.clone());
     }
 
-    let guard = app_state.series_loads.guard_for(target_name, series_id).await;
+    let guard = app_state.series_loads.guard_for(target_name, series_id);
     let _flight = guard.lock().await;
 
     let epoch_before = app_state.playlists.item_index_epoch(target_name);

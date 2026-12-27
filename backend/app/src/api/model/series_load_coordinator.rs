@@ -1,11 +1,11 @@
 use lru::LruCache;
 use std::{
-    collections::HashMap,
     num::NonZeroUsize,
-    sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::{sync::Mutex, time::Instant};
+use tuliprox_core::utils::KeyedLocks;
 
 /// How long a failed series episode fetch is remembered per target and series.
 pub(crate) const FAILED_SERIES_TTL: Duration = Duration::from_mins(10);
@@ -26,7 +26,7 @@ struct FailedSeriesEntry {
 /// Failed reads are bounded by [`MAX_FAILED_SERIES_ENTRIES`] and expire after
 /// [`FAILED_SERIES_TTL`] or when the target's playlist epoch advances.
 pub(crate) struct SeriesLoadCoordinator {
-    guards: Mutex<HashMap<SeriesKey, Weak<Mutex<()>>>>,
+    guards: KeyedLocks<SeriesKey>,
     failed: StdMutex<LruCache<SeriesKey, FailedSeriesEntry>>,
     ttl: Duration,
 }
@@ -38,24 +38,16 @@ impl Default for SeriesLoadCoordinator {
 impl SeriesLoadCoordinator {
     pub(crate) fn with_limits(max_entries: usize, ttl: Duration) -> Self {
         let capacity = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
-        Self { guards: Mutex::new(HashMap::new()), failed: StdMutex::new(LruCache::new(capacity)), ttl }
+        Self { guards: KeyedLocks::new(), failed: StdMutex::new(LruCache::new(capacity)), ttl }
     }
 
     fn lock_failed(&self) -> MutexGuard<'_, LruCache<SeriesKey, FailedSeriesEntry>> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns the single-flight lock for `(target, series_id)`, pruning finished guards.
-    pub(crate) async fn guard_for(&self, target: &str, series_id: u32) -> Arc<Mutex<()>> {
-        let key = (target.to_string(), series_id);
-        let mut guards = self.guards.lock().await;
-        guards.retain(|_, guard| guard.strong_count() > 0);
-        if let Some(guard) = guards.get(&key).and_then(Weak::upgrade) {
-            return guard;
-        }
-        let guard = Arc::new(Mutex::new(()));
-        guards.insert(key, Arc::downgrade(&guard));
-        guard
+    /// Returns the single-flight lock for `(target, series_id)`.
+    pub(crate) fn guard_for(&self, target: &str, series_id: u32) -> Arc<Mutex<()>> {
+        self.guards.lock_for(&(target.to_string(), series_id))
     }
 
     /// True when `(target, series_id)` failed recently for `epoch`. Drops expired or stale entries.
@@ -171,12 +163,12 @@ mod tests {
         assert!(!coord.is_failed("main", 2, 1));
         assert!(coord.is_failed("other", 1, 1));
 
-        let g1 = coord.guard_for("main", 301).await;
-        let g2 = coord.guard_for("main", 301).await;
+        let g1 = coord.guard_for("main", 301);
+        let g2 = coord.guard_for("main", 301);
         assert!(Arc::ptr_eq(&g1, &g2));
         drop(g1);
         drop(g2);
-        let g3 = coord.guard_for("main", 301).await;
+        let g3 = coord.guard_for("main", 301);
         assert_eq!(Arc::strong_count(&g3), 1);
     }
 }

@@ -34,6 +34,7 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+use tuliprox_core::utils::KeyedLocks;
 use tuliprox_repository::{BPlusTree, BPlusTreeQuery, BPlusTreeUpdate, FlushPolicy};
 
 /// How long a pending `Last.fm` authorization stays valid, in milliseconds.
@@ -2102,7 +2103,7 @@ pub struct SubsonicUserState {
     /// so a load of a reactivated key waits for a writer admitted
     /// under the retired entry, exactly like the delete does. A
     /// different key has its own gate and loads independently.
-    write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    write_locks: KeyedLocks<String>,
     /// Directory syncs a failed publication left unacknowledged,
     /// keyed by target path. Store level, so replacing a user
     /// entry on reload keeps the obligation.
@@ -2274,7 +2275,7 @@ impl SubsonicUserState {
             storage_dir,
             users: Mutex::new(HashMap::new()),
             retired_entries: Mutex::new(HashMap::new()),
-            write_locks: Mutex::new(HashMap::new()),
+            write_locks: KeyedLocks::new(),
             pending_dir_syncs: Arc::new(PendingDirSyncs::default()),
             accounts: Mutex::new(MusicAccounts::default()),
             now_playing: Mutex::new(Vec::new()),
@@ -2813,11 +2814,10 @@ impl SubsonicUserState {
         lock(&self.lastfm_pending).remove(token)
     }
 
-    /// The write gate of one key, created on first sight and kept
-    /// across retire and reactivation.
-    fn write_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.write_locks).entry(key.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-    }
+    /// The write gate of one key, created on first sight. The
+    /// entry keeps its `Arc`, so the gate stays the same across
+    /// retire and reactivation while the entry lives.
+    fn write_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> { self.write_locks.lock_for(key) }
 
     fn entry_for(&self, key: &str) -> Arc<UserEntry> {
         let write_lock = self.write_lock_for(key);
@@ -6859,7 +6859,7 @@ mod tests {
             storage_dir: dir.path().to_path_buf(),
             users: std::sync::Mutex::new(std::collections::HashMap::new()),
             retired_entries: std::sync::Mutex::new(std::collections::HashMap::new()),
-            write_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            write_locks: tuliprox_core::utils::KeyedLocks::new(),
             pending_dir_syncs: std::sync::Arc::new(super::PendingDirSyncs::default()),
             accounts: std::sync::Mutex::new(super::MusicAccounts::default()),
             now_playing: std::sync::Mutex::new(Vec::new()),

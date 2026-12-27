@@ -280,6 +280,7 @@ mod kind;
 mod options;
 mod prepare;
 mod provider;
+pub use self::prepare::{MediaServerCommonsValidation, MediaServerSpecificValidation};
 pub mod radio;
 mod stalker;
 pub mod tv;

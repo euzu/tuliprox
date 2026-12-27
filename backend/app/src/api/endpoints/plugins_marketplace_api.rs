@@ -32,11 +32,13 @@ use shared::model::{MarketplaceInstallDto, MarketplaceQueryDto, PluginRepository
 use std::sync::Arc;
 #[cfg(feature = "plugins")]
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{LazyLock, Mutex},
 };
 #[cfg(feature = "plugins")]
 use tuliprox_core::model::{marketplace_allow_http, validate_repository, PluginRepository};
+#[cfg(feature = "plugins")]
+use tuliprox_core::utils::KeyedLocks;
 #[cfg(feature = "plugins")]
 use tuliprox_plugins::{
     browse, fetch_package_with_progress, has_catalog, probe_source_name, remove_cache, resolve_release, source_info,
@@ -62,8 +64,7 @@ pub(super) fn marketplace_write_routes() -> Router<Arc<AppState>> {
 /// One mutex per source id, so two syncs of a source never interleave their
 /// fetch and cache write.
 #[cfg(feature = "plugins")]
-static SYNC_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SYNC_LOCKS: LazyLock<KeyedLocks<String>> = LazyLock::new(KeyedLocks::new);
 
 /// Sources whose empty cache `GET /plugins/marketplace` already tried to fill in
 /// this process: the first browse syncs once, later ones leave it to the admin.
@@ -100,10 +101,7 @@ pub(super) async fn sync_one(
     data_dir: &std::path::Path,
     source: &PluginRepository,
 ) -> Result<shared::model::PluginRepositoryInfoDto, tuliprox_plugins::MarketplaceError> {
-    let lock = {
-        let mut locks = SYNC_LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(locks.entry(source.id.clone()).or_default())
-    };
+    let lock = SYNC_LOCKS.lock_for(source.id.as_str());
     let _serialised = lock.lock().await;
     FIRST_SYNC_ATTEMPTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(source.id.clone());
     let client = app_state.http_clients.no_redirect.load_full();
