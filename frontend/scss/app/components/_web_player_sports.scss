@@ -354,6 +354,7 @@
   }
 
   &__team-name-text {
+    position: relative;
     display: flex;
     align-items: center;
     flex: 1 1 auto;
@@ -700,9 +701,15 @@
     }
 
     // On a phone the abbreviation stands directly beside the logo in place of the full name.
+    // The full name stays out of sight but readable for screen readers.
     &__team-open--has-abbr .tp__web-player-sports__team-name-full,
     &__team-name-text--has-abbr .tp__web-player-sports__team-name-full {
-      display: none;
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
 
     &__team-open--has-abbr .tp__web-player-sports__team-name-abbr,

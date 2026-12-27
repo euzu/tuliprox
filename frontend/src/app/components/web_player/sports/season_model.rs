@@ -81,8 +81,12 @@ pub enum TeamResult {
     Draw,
 }
 
-/// The result of a game for the shown team. None when its side is unknown or a score is missing.
+/// The result of a final game for the shown team. None for a game that has not
+/// ended, when its side is unknown or a score is missing.
 pub fn team_result(game: &SportsEvent, team_id: &str, team_name: &str) -> Option<TeamResult> {
+    if status_kind(&game.status) != super::model::StatusKind::Final {
+        return None;
+    }
     own_side(game, team_id, team_name)?;
     let (own, other) = own_and_other_scores(game, team_id, team_name);
     match (own, other) {
@@ -336,6 +340,20 @@ mod tests {
         none.away.as_mut().expect("a side").score = None;
         assert_eq!(team_result(&none, "espn:football:8", "Detroit Lions"), None);
         assert_eq!(own_score_text(&none, "espn:football:8", "Detroit Lions"), "");
+    }
+
+    #[test]
+    fn a_live_or_scheduled_game_has_no_result_but_keeps_its_score() {
+        let mut live = game("5", 0, 0, "live"); // Detroit (home) 31, New Orleans (away) 17.
+        assert_eq!(team_result(&live, "espn:football:8", "Detroit Lions"), None, "a live game is not decided");
+        assert_eq!(team_result(&live, "espn:football:18", "New Orleans Saints"), None);
+        assert_eq!(own_score_text(&live, "espn:football:8", "Detroit Lions"), "31 - 17", "the live score shows");
+        live.away.as_mut().expect("a side").score = Some(31);
+        assert_eq!(team_result(&live, "espn:football:8", "Detroit Lions"), None, "a live draw is not a draw result");
+
+        let scheduled = game("6", 0, 0, "scheduled");
+        assert_eq!(team_result(&scheduled, "espn:football:8", "Detroit Lions"), None, "a scheduled game has no result");
+        assert_eq!(own_score_text(&scheduled, "espn:football:8", "Detroit Lions"), "31 - 17");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::{
     super::guide_panel::format_date_time,
     card::{favourite_star, TeamLogo, TeamOpen, TeamStar},
     model::error_blocked_until,
+    season_model::retry_allowed,
     standings_model::{
         legend_entries, standings_refresh_due, stat_columns, stat_value, table_has_rank, valid_note_color, LoadGuard,
         StandingsCache, StandingsCacheEntry, StatColumn,
@@ -73,7 +74,16 @@ impl StandingsCtx {
     }
 
     /// Reads the table of one league. A background read keeps the shown table while it runs.
+    /// While a 429 wait runs, no read starts; a foreground league stays in its
+    /// loading state, so the timer reads it once the wait is over.
     fn spawn_fetch(&self, league: String, background: bool) {
+        if !retry_allowed(now_ms(), self.blocked_until.get()) {
+            if !background {
+                self.set_ui.set(StandingsUi { league: Some(league), answer: None, status: StandingsStatus::Loading });
+                self.last_loaded.set(None);
+            }
+            return;
+        }
         if !background {
             self.set_ui.set(StandingsUi {
                 league: Some(league.clone()),
@@ -184,6 +194,9 @@ pub fn StandingsView(props: &StandingsViewProps) -> Html {
         use_effect_with((active, league.clone(), visible), move |(active, league, visible)| {
             if *active {
                 if let Some(league) = league {
+                    // A league switch ends the previous league's open read, also when
+                    // the new table comes from the cache without a new read.
+                    ctx.guard.borrow_mut().invalidate_other(league);
                     match ctx.show_cached(league) {
                         Some(loaded_at) => {
                             if standings_refresh_due(now_ms(), Some(loaded_at), *visible)
@@ -234,7 +247,9 @@ pub fn StandingsView(props: &StandingsViewProps) -> Html {
         let league = effective.clone();
         Callback::from(move |()| {
             if let Some(league) = &league {
-                ctx.spawn_fetch(league.clone(), false);
+                if retry_allowed(now_ms(), ctx.blocked_until.get()) {
+                    ctx.spawn_fetch(league.clone(), false);
+                }
             }
         })
     };

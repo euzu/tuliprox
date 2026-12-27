@@ -505,7 +505,13 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                                         .await
                                     {
                                         Ok(()) => remove_selected_user(),
-                                        Err(err) => services.toastr.error(err.to_string()),
+                                        // A delete can fail after the account removal is
+                                        // committed (cleanup errors): reload the list so
+                                        // the removed account does not stay, and keep the message.
+                                        Err(err) => {
+                                            services.toastr.error(err.to_string());
+                                            services.config.get_server_config().await;
+                                        }
                                     }
                                 }
                             }

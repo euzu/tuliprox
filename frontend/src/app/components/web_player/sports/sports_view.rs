@@ -675,14 +675,9 @@ pub fn WebPlayerSports(props: &WebPlayerSportsProps) -> Html {
         let set_tab = view_tab.setter();
         Callback::from(move |tables: bool| set_tab.set(if tables { SportsTab::Tables } else { SportsTab::Games }))
     };
-    let on_tables_league = {
-        let set_league = selected_league.setter();
-        Callback::from(move |code: Option<String>| {
-            if let Some(code) = code {
-                set_league.set(Some(code));
-            }
-        })
-    };
+    // A league chosen in Tables loads its games like a Games chip does, so
+    // going back to Games never waits on a stale answer of another league.
+    let on_tables_league = on_league_click.clone();
     let on_back = {
         let set_playing = playing.setter();
         Callback::from(move |()| set_playing.set(None))

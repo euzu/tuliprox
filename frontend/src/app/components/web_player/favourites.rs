@@ -59,6 +59,8 @@ pub(crate) struct ToggleModel<K> {
     pending: HashMap<K, PendingToggle>,
     initial_load_active: bool,
     touched_during_load: HashSet<K>,
+    // Keys a completed write settled during the load: newer than the arriving list.
+    confirmed_during_load: HashSet<K>,
 }
 
 impl<K: Clone + Eq + std::hash::Hash> PartialEq for ToggleModel<K> {
@@ -68,6 +70,7 @@ impl<K: Clone + Eq + std::hash::Hash> PartialEq for ToggleModel<K> {
             && self.pending == other.pending
             && self.initial_load_active == other.initial_load_active
             && self.touched_during_load == other.touched_during_load
+            && self.confirmed_during_load == other.confirmed_during_load
     }
 }
 
@@ -85,6 +88,7 @@ impl<K: Clone + Eq + std::hash::Hash> ToggleModel<K> {
             pending: HashMap::new(),
             initial_load_active: true,
             touched_during_load: HashSet::new(),
+            confirmed_during_load: HashSet::new(),
         }
     }
 
@@ -115,6 +119,9 @@ impl<K: Clone + Eq + std::hash::Hash> ToggleModel<K> {
 
     /// Finalizes a succeeded request and returns the newest differing wish, if any.
     pub fn finish_success(&mut self, key: &K, target: bool) -> FinishOutcome {
+        if self.initial_load_active {
+            self.confirmed_during_load.insert(key.clone());
+        }
         if target {
             self.confirmed.insert(key.clone());
         } else {
@@ -161,8 +168,9 @@ impl<K: Clone + Eq + std::hash::Hash> ToggleModel<K> {
             if self.touched_during_load.contains(&key) {
                 // A click still waiting for its answer keeps the loaded state as the
                 // baseline its refusal rolls back to; the display stays optimistic.
-                // A click already settled during the load is newer than this list.
-                if self.pending.contains_key(&key) {
+                // A write already completed during the load is newer than this list
+                // and keeps its confirmed state as the baseline.
+                if self.pending.contains_key(&key) && !self.confirmed_during_load.contains(&key) {
                     self.confirmed.insert(key);
                 }
                 continue;
@@ -178,6 +186,7 @@ impl<K: Clone + Eq + std::hash::Hash> ToggleModel<K> {
     pub fn finish_initial_load(&mut self) {
         self.initial_load_active = false;
         self.touched_during_load.clear();
+        self.confirmed_during_load.clear();
     }
 }
 
@@ -825,6 +834,25 @@ mod tests {
         assert_eq!(model.toggle(&key), Some(true));
         model.finish_error(&key);
         assert!(!model.is_favourite(&key), "the refusal restores the completed removal");
+    }
+
+    #[test]
+    fn a_completed_removal_during_load_wins_over_a_list_arriving_behind_a_new_write() {
+        let mut model: ToggleModel<String> = ToggleModel::new();
+        let key = "espn:football:12".to_string();
+
+        assert_eq!(model.toggle(&key), Some(true));
+        assert_eq!(model.finish_success(&key, true), FinishOutcome::Settled { displayed_changed: false });
+        assert_eq!(model.toggle(&key), Some(false));
+        assert_eq!(model.finish_success(&key, false), FinishOutcome::Settled { displayed_changed: false });
+        assert_eq!(model.toggle(&key), Some(true), "a new write is pending behind the load");
+
+        // The delayed list still names the key, but the completed removal is newer.
+        assert_eq!(model.apply_server_keys([key.clone()]), Vec::<String>::new());
+        model.finish_initial_load();
+
+        assert_eq!(model.finish_error(&key), ErrorOutcome { displayed_changed: true, show_toast: true });
+        assert!(!model.is_favourite(&key), "the refusal restores the completed removal, not the arriving list");
     }
 
     #[test]

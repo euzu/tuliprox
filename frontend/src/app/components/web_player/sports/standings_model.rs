@@ -178,6 +178,13 @@ impl<K: Clone + PartialEq> LoadGuard<K> {
 
     /// Makes every open answer stale.
     pub fn invalidate(&mut self) { self.generation = self.generation.wrapping_add(1).max(1); }
+
+    /// Makes an open answer of another key stale; an open load of `key` stays current.
+    pub fn invalidate_other(&mut self, key: &K) {
+        if self.key.as_ref() != Some(key) {
+            self.invalidate();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -366,5 +373,16 @@ mod tests {
         assert!(!season_guard.is_current(season, &("espn:football:9".to_string(), "nfl".to_string())));
         season_guard.invalidate();
         assert!(!season_guard.is_current(season, &("espn:football:8".to_string(), "nfl".to_string())));
+    }
+
+    #[test]
+    fn invalidating_for_another_key_keeps_the_open_load_of_the_same_key() {
+        let mut guard: LoadGuard<String> = LoadGuard::default();
+        let nba = guard.begin("nba".to_string());
+        guard.invalidate_other(&"nfl".to_string());
+        assert!(!guard.is_current(nba, &"nba".to_string()), "switching the league makes its open load stale");
+        let nfl = guard.begin("nfl".to_string());
+        guard.invalidate_other(&"nfl".to_string());
+        assert!(guard.is_current(nfl, &"nfl".to_string()), "a same-league rerun keeps its open load");
     }
 }
