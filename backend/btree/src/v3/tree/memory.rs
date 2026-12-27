@@ -83,7 +83,7 @@ where
         let (stored, _) = Self::store_stream_exclusive_with_directory_sync(
             filepath,
             self.metadata.clone(),
-            self.entries.iter(),
+            self.entries.iter().map(Ok),
             &mut NoLeafIndex,
             sync_published_directory,
             &mut ignored_published,
@@ -114,7 +114,7 @@ where
             let stored = Self::store_stream_exclusive_with_directory_sync(
                 filepath,
                 metadata,
-                entries,
+                entries.into_iter().map(Ok),
                 &mut NoLeafIndex,
                 sync_parent_directory,
                 &mut published,
@@ -159,7 +159,7 @@ where
             let stored = Self::store_stream_exclusive_with_directory_sync(
                 filepath,
                 metadata,
-                iter,
+                iter.map(Ok),
                 &mut collector,
                 sync_parent_directory,
                 &mut published,
@@ -186,7 +186,9 @@ where
         }
     }
 
-    fn store_stream_exclusive_with_directory_sync<KB, VB, I, C>(
+    /// Builds the tree from `entries` next to `filepath` and renames it into place. `entries` is
+    /// dropped before the rename, so it may read from the database it replaces.
+    pub(super) fn store_stream_exclusive_with_directory_sync<KB, VB, I, C>(
         filepath: &Path,
         metadata: BPlusTreeMetadata,
         entries: I,
@@ -197,7 +199,7 @@ where
     where
         KB: Borrow<K>,
         VB: Borrow<V>,
-        I: IntoIterator<Item = (KB, VB)>,
+        I: IntoIterator<Item = io::Result<(KB, VB)>>,
         C: LeafIndexCollector<K, V>,
     {
         let temp_path = temporary_path(filepath)?;

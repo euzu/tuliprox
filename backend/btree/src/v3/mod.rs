@@ -10,8 +10,8 @@ pub use publish::{publish_staged_database, BPlusTreeStagingArtifacts};
 pub(crate) use tree::{publish_database, temporary_path};
 #[allow(unused_imports)]
 pub use tree::{
-    BPlusTree, BPlusTreeDiskIterator, BPlusTreeDiskIteratorOwned, BPlusTreeKeyIterator, BPlusTreeQuery,
-    BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy,
+    BPlusTree, BPlusTreeBulkWriter, BPlusTreeDiskIterator, BPlusTreeDiskIteratorOwned, BPlusTreeKeyIterator,
+    BPlusTreeQuery, BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy,
 };
 pub use wal::{
     committed_cleanup_pending, is_wal_recovery_error, recover_pending_wal, sync_parent_directory,
