@@ -59,8 +59,9 @@ Open `http://<your-host>:8901` afterward. Without a configuration the server sho
 *Easy* is offered as long as there is not more than one Xtream, M3U or Stalker source without aliases, one
 target and one player user.
 
-The wizard does not set up regular updates. Add a [schedule](configuration/config.md) or set `update_on_boot` so that the
-playlist stays current.
+*Easy* mode also adds a daily playlist update at a random time between 3 and 6 o'clock server time; the last step
+shows it. You can change it in the settings. *Expert* mode adds only the
+[schedules](configuration/config.md#4-schedules-schedules) you enter.
 
 ### First configuration steps
 

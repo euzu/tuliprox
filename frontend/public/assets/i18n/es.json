@@ -4373,6 +4373,7 @@
       "GENERATE_PASSWORD": "Generar una contraseña nueva",
       "SERVER_ADDRESS": "Dirección del servidor",
       "PLAYER_DATA": "Datos del reproductor",
+      "DAILY_UPDATE": "Actualización diaria de la lista (hora del servidor)",
       "XTREAM_ACCESS": "Acceso Xtream",
       "M3U_ADDRESS": "Dirección M3U",
       "OPEN_WEB_UI": "Abrir la interfaz web"

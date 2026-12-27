@@ -1,14 +1,16 @@
 use super::{
-    setup_easy::{player_data, player_data_from_config, web_address_after_setup, PlayerData, WebAddress},
+    setup_easy::{
+        player_data, player_data_from_config, web_address_after_setup, DailyUpdateTime, PlayerData, WebAddress,
+    },
     setup_helpers::{
-        format_setup_error_message, move_to_previous_step, page_location, prepare_setup_config, setup_api_proxy_dto,
-        validate_credentials,
+        build_setup_app_config, format_setup_error_message, move_to_previous_step, page_location, prepare_setup_config,
+        setup_api_proxy_dto, validate_credentials,
     },
     ModeSwitchButton,
 };
 use crate::{
     app::{
-        components::{Card, SetupContext, SetupStep, TextButton},
+        components::{Card, SetupContext, SetupMode, SetupStep, TextButton},
         ConfigContext,
     },
     hooks::{use_clipboard_copy, use_service_context},
@@ -17,6 +19,7 @@ use crate::{
 };
 use gloo_timers::future::TimeoutFuture;
 use log::warn;
+use shared::model::SourcesConfigDto;
 use yew::{platform::spawn_local, prelude::*};
 
 const LABEL_SETUP_FINISH: &str = "SETUP.LABEL.FINISH_SETUP";
@@ -100,6 +103,13 @@ pub fn FinishStep() -> Html {
         })
     };
 
+    let update_time = use_state(DailyUpdateTime::random);
+    let has_schedule = {
+        let config = build_setup_app_config(&config_ctx, &setup_ctx.config_forms, SourcesConfigDto::default()).config;
+        config.schedules.is_some_and(|schedules| !schedules.is_empty())
+    };
+    let daily_update = (*setup_ctx.mode == SetupMode::Easy && !has_schedule).then_some(*update_time);
+
     let handle_submit = {
         let setup_ctx = setup_ctx.clone();
         let config_ctx = config_ctx.clone();
@@ -121,7 +131,7 @@ pub fn FinishStep() -> Html {
                 return;
             }
 
-            let app_config = match prepare_setup_config(&config_ctx, &setup_ctx, &services, true, true) {
+            let mut app_config = match prepare_setup_config(&config_ctx, &setup_ctx, &services, true, true) {
                 Ok(app_config) => app_config,
                 Err(message) => {
                     services.toastr.error(message.clone());
@@ -129,6 +139,10 @@ pub fn FinishStep() -> Html {
                     return;
                 }
             };
+
+            if let Some(time) = daily_update {
+                time.add_to(&mut app_config.config.schedules);
+            }
 
             let location = page_location();
             let configured_path =
@@ -267,6 +281,12 @@ pub fn FinishStep() -> Html {
                             <strong>{format!("{}: ", translate.t(LABEL_SETUP_API_USERS))}</strong>
                             {setup_ctx.api_users.iter().map(|target_user| target_user.credentials.len()).sum::<usize>()}
                         </div>
+                        if let Some(time) = daily_update {
+                            <div class="tp__setup__daily-update">
+                                <strong>{format!("{}: ", translate.t("SETUP.LABEL.DAILY_UPDATE"))}</strong>
+                                {time.label()}
+                            </div>
+                        }
                         {
                             if let Some(err) = setup_ctx.submit_error.as_ref() {
                                 html! {

@@ -225,10 +225,14 @@ async function easyMode(root) {
     await page.shot('easy-3-player');
     await page.click('setup_easy_player_next');
     await page.shot('easy-4-finish');
+    const updateTime = await page.run(`document.querySelector('.tp__setup__daily-update').lastChild.textContent.trim()`);
     await page.click('setup_finish_submit');
 
     await until('the normal server runs', () => page.run(`!!document.querySelector('[name="setup_finish_open_web_ui"]')`), 60);
     await page.shot('easy-5-done');
+    const [hour, minute] = updateTime.split(':').map(Number);
+    const saved = fs.readFileSync(path.join(server.config, 'config.yml'), 'utf8');
+    check(saved.includes(`0 ${minute} ${hour} * * * *`), 'the shown daily update is saved');
     const values = await page.run(`[...document.querySelectorAll('.tp__setup__player-value')].map((e) => e.textContent)`);
     check(values.length === 5, `five values for the player, got ${values.length}`);
     check(values[0] === server.url && values[1] === player && values[2] === password, 'the login of the player is shown');

@@ -4381,6 +4381,7 @@
       "GENERATE_PASSWORD": "Yeni parola oluştur",
       "SERVER_ADDRESS": "Sunucu adresi",
       "PLAYER_DATA": "Oynatıcı verileri",
+      "DAILY_UPDATE": "Günlük oynatma listesi güncellemesi (sunucu saati)",
       "XTREAM_ACCESS": "Xtream erişimi",
       "M3U_ADDRESS": "M3U adresi",
       "OPEN_WEB_UI": "Web arayüzünü aç"

@@ -4381,6 +4381,7 @@
       "GENERATE_PASSWORD": "Générer un nouveau mot de passe",
       "SERVER_ADDRESS": "Adresse du serveur",
       "PLAYER_DATA": "Données du lecteur",
+      "DAILY_UPDATE": "Mise à jour quotidienne de la playlist (heure du serveur)",
       "XTREAM_ACCESS": "Accès Xtream",
       "M3U_ADDRESS": "Adresse M3U",
       "OPEN_WEB_UI": "Ouvrir l'interface web"

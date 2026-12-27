@@ -4373,6 +4373,7 @@
       "GENERATE_PASSWORD": "Сгенерировать новый пароль",
       "SERVER_ADDRESS": "Адрес сервера",
       "PLAYER_DATA": "Данные плеера",
+      "DAILY_UPDATE": "Ежедневное обновление плейлиста (время сервера)",
       "XTREAM_ACCESS": "Доступ Xtream",
       "M3U_ADDRESS": "Адрес M3U",
       "OPEN_WEB_UI": "Открыть веб-интерфейс"

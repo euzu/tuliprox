@@ -2,8 +2,9 @@ use super::setup_helpers::PageLocation;
 use shared::{
     model::{
         ApiProxyConfigDto, ApiProxyServerInfoDto, AppConfigDto, ConfigInputDto, ConfigSourceDto, ConfigTargetDto,
-        EpgConfigDto, EpgSourceDto, InputType, M3uTargetOutputDto, ProxyUserCredentialsDto, SourcesConfigDto,
-        StalkerDeviceProfileDto, StalkerInputConfigDto, TargetOutputDto, TargetUserDto, XtreamTargetOutputDto,
+        EpgConfigDto, EpgSourceDto, InputType, M3uTargetOutputDto, ProxyUserCredentialsDto, ScheduleConfigDto,
+        ScheduleTaskType, SourcesConfigDto, StalkerDeviceProfileDto, StalkerInputConfigDto, TargetOutputDto,
+        TargetUserDto, XtreamTargetOutputDto,
     },
     utils::{percent_encode_unreserved, Internable},
 };
@@ -275,6 +276,31 @@ pub fn is_valid_address(value: &str) -> bool {
 pub fn is_valid_mac_address(value: &str) -> bool {
     let cleaned: String = value.chars().filter(|c| !matches!(c, ':' | '-' | '.')).collect();
     cleaned.len() == 12 && cleaned.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The time of the daily playlist update that Easy mode sets up, in server time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DailyUpdateTime {
+    hour: u8,
+    minute: u8,
+}
+
+impl DailyUpdateTime {
+    /// A random time from 03:00 to 05:59, so that installations do not ask the providers all at once.
+    pub fn random() -> Self { Self { hour: fastrand::u8(3..6), minute: fastrand::u8(0..60) } }
+
+    pub fn label(self) -> String { format!("{:02}:{:02}", self.hour, self.minute) }
+
+    /// Adds the update unless the configuration has a schedule already.
+    pub fn add_to(self, schedules: &mut Option<Vec<ScheduleConfigDto>>) {
+        if schedules.as_ref().is_none_or(Vec::is_empty) {
+            *schedules = Some(vec![ScheduleConfigDto {
+                schedule: format!("0 {} {} * * * *", self.minute, self.hour),
+                task_type: ScheduleTaskType::PlaylistUpdate,
+                ..ScheduleConfigDto::default()
+            }]);
+        }
+    }
 }
 
 /// The server address form of the player step: protocol, host and port as text.
@@ -964,6 +990,28 @@ mod tests {
         assert_eq!(server_base_url("http", "[2001:db8::1]", None, None), "http://[2001:db8::1]");
         assert_eq!(web_ui_url("http:", "2001:db8::1", 8901, "/"), "http://[2001:db8::1]:8901/");
         assert!(!ServerAddressForm::from_location_parts("http", "nas", "0").is_valid());
+    }
+
+    #[test]
+    fn the_daily_update_is_added_only_without_a_schedule() {
+        let time = DailyUpdateTime { hour: 4, minute: 7 };
+        assert_eq!(time.label(), "04:07");
+        for mut schedules in [None, Some(Vec::new())] {
+            time.add_to(&mut schedules);
+            let added = schedules.expect("a schedule is added");
+            assert_eq!(added.len(), 1);
+            assert_eq!(added[0].schedule, "0 7 4 * * * *");
+            assert_eq!(added[0].task_type, ScheduleTaskType::PlaylistUpdate);
+            assert_eq!(added[0].targets, None);
+        }
+        let own = Some(vec![ScheduleConfigDto { schedule: "0 0 8 * * * *".to_string(), ..Default::default() }]);
+        let mut schedules = own.clone();
+        time.add_to(&mut schedules);
+        assert_eq!(schedules, own);
+        for _ in 0..500 {
+            let time = DailyUpdateTime::random();
+            assert!((3..6).contains(&time.hour) && time.minute < 60);
+        }
     }
 
     #[test]

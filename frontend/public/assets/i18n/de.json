@@ -4381,6 +4381,7 @@
       "GENERATE_PASSWORD": "Neues Passwort erzeugen",
       "SERVER_ADDRESS": "Serveradresse",
       "PLAYER_DATA": "Player-Daten",
+      "DAILY_UPDATE": "Tägliche Playlist-Aktualisierung (Serverzeit)",
       "XTREAM_ACCESS": "Xtream-Zugang",
       "M3U_ADDRESS": "M3U-Adresse",
       "OPEN_WEB_UI": "Weboberfläche öffnen"
