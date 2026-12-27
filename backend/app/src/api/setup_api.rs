@@ -626,6 +626,20 @@ impl SetupPersistAction<'_> {
     }
 }
 
+/// Opens the setup again when an attempt ends without success, also when the client leaves or the save panics.
+struct SetupAttempt<'a> {
+    completed: &'a AtomicBool,
+    succeeded: bool,
+}
+
+impl Drop for SetupAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.completed.store(false, Ordering::Release);
+        }
+    }
+}
+
 async fn setup_complete(
     State(state): State<Arc<SetupModeState>>,
     axum::extract::Json(req): axum::extract::Json<SetupCompleteRequestDto>,
@@ -635,14 +649,14 @@ async fn setup_complete(
             .into_response();
     }
 
+    let mut attempt = SetupAttempt { completed: &state.completed, succeeded: false };
     let response = setup_complete_inner(state.clone(), req).await;
     if response.status().is_success() {
+        attempt.succeeded = true;
         let mut shutdown_tx = state.shutdown_tx.lock().await;
         if let Some(tx) = shutdown_tx.take() {
             let _ = tx.send(());
         }
-    } else {
-        state.completed.store(false, Ordering::Release);
     }
     response
 }
@@ -978,17 +992,24 @@ pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -
 
 #[cfg(test)]
 mod tests {
-    use super::{api_proxy_or_default, setup_router, SetupModeState};
     #[cfg(unix)]
-    use super::{setup_complete_inner, SetupCompleteRequestDto, SetupWebUserCredentialDto};
+    use super::setup_complete_inner;
+    use super::{
+        api_proxy_or_default, setup_complete, setup_router, SetupCompleteRequestDto, SetupModeState,
+        SetupWebUserCredentialDto,
+    };
     use axum::{
         body::{to_bytes, Body},
+        extract::State,
         http::{Request, StatusCode},
     };
     use shared::model::{ApiProxyConfigDto, AppConfigDto, TargetUserDto};
     use std::{
         path::PathBuf,
-        sync::{atomic::AtomicBool, Arc},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
     };
     #[cfg(unix)]
     use tokio::sync::oneshot;
@@ -1120,6 +1141,37 @@ mod tests {
 
         assert_eq!(error_message, "Permission denied while accessing requested resource");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_can_be_repeated_after_the_client_left() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let state = Arc::new(SetupModeState {
+            draft: Arc::new(RwLock::new(AppConfigDto::default())),
+            home_path: temp_dir.path().to_string_lossy().to_string(),
+            output_dir: temp_dir.path().to_path_buf(),
+            config_file_path: temp_dir.path().join("config.yml"),
+            source_file_path: temp_dir.path().join("source.yml"),
+            api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
+            user_file_path: temp_dir.path().join("user.txt"),
+            web_dir: temp_dir.path().to_path_buf(),
+            missing_files: Arc::new(vec![]),
+            completed: AtomicBool::new(false),
+            shutdown_tx: Mutex::new(None),
+        });
+        let req = SetupCompleteRequestDto {
+            app_config: AppConfigDto::default(),
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        };
+        let mut request = Box::pin(setup_complete(State(Arc::clone(&state)), axum::extract::Json(req)));
+        assert!(futures::poll!(request.as_mut()).is_pending(), "the save waits for the disk");
+        assert!(state.completed.load(Ordering::Acquire), "a running save keeps others out");
+        drop(request);
+        assert!(!state.completed.load(Ordering::Acquire), "a save that was given up must not block the next one");
         Ok(())
     }
 

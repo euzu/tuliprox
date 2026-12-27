@@ -566,7 +566,7 @@ impl MetadataUpdateManager {
         let mut pending_inputs: BTreeSet<Arc<str>> = BTreeSet::new();
         let mut pending_total = 0_usize;
         let mut oldest_enqueued_at: Option<i64> = None;
-        for worker_ref in &self.workers {
+        for worker_ref in self.workers.iter() {
             let mut named = false;
             for entry in worker_ref.pending_tasks.iter() {
                 if !named {
@@ -612,7 +612,7 @@ impl MetadataUpdateManager {
     /// because it needs async storage lookups.
     fn collect_queue_candidates(&self, filter: &QueueFilter, regex: Option<&Regex>) -> Vec<QueueCandidate> {
         let mut candidates = Vec::new();
-        for worker_ref in &self.workers {
+        for worker_ref in self.workers.iter() {
             let input_name = worker_ref.key();
             if filter.input_name.as_deref().is_some_and(|wanted| wanted != input_name.as_ref()) {
                 continue;

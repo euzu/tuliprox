@@ -1776,3 +1776,29 @@ async fn pause_during_update_wait_parks_task_without_running_it() {
     assert!(pending.contains_key(&key), "parked task stays pending");
     assert!(scheduled_requeues.is_empty(), "parked task gets no retry schedule");
 }
+
+#[tokio::test]
+async fn worker_that_panics_leaves_the_list_and_a_newer_one_stays() {
+    let workers = Arc::new(DashMap::new());
+    let context = |worker_id| InputWorkerContext {
+        worker_id,
+        sender: mpsc::channel(1).0,
+        pending_tasks: Arc::new(DashMap::new()),
+        pending_task_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let input: Arc<str> = Arc::from("input");
+    for (listed, expected) in [(7, 0), (8, 1)] {
+        workers.insert(Arc::clone(&input), context(listed));
+        let registration = crate::manager::task_queue::WorkerRegistration {
+            workers: Arc::clone(&workers),
+            input_name: Arc::clone(&input),
+            worker_id: 7,
+        };
+        let task = tokio::spawn(async move {
+            let _registration = registration;
+            panic!("worker failed");
+        });
+        assert!(task.await.is_err_and(|err| err.is_panic()));
+        assert_eq!(workers.len(), expected, "listed worker {listed}");
+    }
+}
