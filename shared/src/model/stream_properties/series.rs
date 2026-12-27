@@ -189,9 +189,13 @@ impl SeriesStreamDetailProperties {
     /// `None` so downstream code can short-circuit; `episodes` is kept as-is.
     pub fn new(
         year: Option<u32>,
-        seasons: Vec<SeriesStreamDetailSeasonProperties>,
-        episodes: Option<Vec<SeriesStreamDetailEpisodeProperties>>,
+        mut seasons: Vec<SeriesStreamDetailSeasonProperties>,
+        mut episodes: Option<Vec<SeriesStreamDetailEpisodeProperties>>,
     ) -> Self {
+        seasons.shrink_to_fit();
+        if let Some(episodes) = &mut episodes {
+            episodes.shrink_to_fit();
+        }
         Self { year, seasons: if seasons.is_empty() { None } else { Some(seasons) }, episodes }
     }
 }

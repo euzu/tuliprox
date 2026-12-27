@@ -570,7 +570,7 @@ pub async fn persist_input_xtream_playlist_with_empty_replacements(
             storage_path,
             false,
             |item| ProviderId::new(item.provider_id),
-            vec![(cluster, col.iter().map(Into::into).collect::<Vec<XtreamPlaylistItem>>())],
+            vec![(cluster, col.iter().collect::<Vec<&PlaylistItem>>())],
             replace_empty_clusters,
             None,
         )

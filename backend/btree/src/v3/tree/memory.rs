@@ -309,7 +309,7 @@ where
         Self::publish_sorted_index_entries(filepath, database_id, generation, expected_entries, &mut entries)
     }
 
-    fn publish_sorted_index_entries<SortKey: Ord + Serialize>(
+    pub(super) fn publish_sorted_index_entries<SortKey: Ord + Serialize>(
         filepath: &Path,
         database_id: [u8; 16],
         generation: u64,

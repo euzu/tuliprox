@@ -129,7 +129,40 @@ impl StreamProperties {
         }
     }
 
+    /// Releases spare capacity in the vectors this record owns.
+    pub fn shrink_vecs(&mut self) {
+        match self {
+            StreamProperties::Live(live) => {
+                if let Some(catchup) = &mut live.catchup {
+                    catchup.extra_attributes.shrink_to_fit();
+                }
+            }
+            StreamProperties::Video(video) => {
+                if let Some(details) = &mut video.details {
+                    if let Some(backdrop) = &mut details.backdrop_path {
+                        backdrop.shrink_to_fit();
+                    }
+                }
+            }
+            StreamProperties::Series(series) => {
+                if let Some(backdrop) = &mut series.backdrop_path {
+                    backdrop.shrink_to_fit();
+                }
+                if let Some(details) = &mut series.details {
+                    if let Some(seasons) = &mut details.seasons {
+                        seasons.shrink_to_fit();
+                    }
+                    if let Some(episodes) = &mut details.episodes {
+                        episodes.shrink_to_fit();
+                    }
+                }
+            }
+            StreamProperties::Episode(_) => {}
+        }
+    }
+
     pub fn prepare(&mut self) {
+        self.shrink_vecs();
         match self {
             StreamProperties::Live(live) => {
                 live.epg_channel_id = live
