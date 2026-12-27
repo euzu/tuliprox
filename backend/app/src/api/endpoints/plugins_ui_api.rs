@@ -105,27 +105,22 @@ fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
 
 /// A `200` or `304` carrying the six frame headers; `body` is `None` for `304`.
 #[cfg(feature = "plugins")]
-fn frame_response(
-    status: StatusCode,
-    etag: &str,
-    content_type: Option<&str>,
-    length: Option<u64>,
-    body: Body,
-) -> Response {
+fn frame_response(status: StatusCode, etag: &str, content_type: &str, length: Option<u64>, body: Body) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     for (name, value) in PluginSystem::frame_headers(etag) {
         headers.insert(name, value);
     }
-    if let Some(mime) = content_type {
-        if let Ok(value) = header::HeaderValue::from_str(mime) {
+    if status != StatusCode::NOT_MODIFIED {
+        if let Ok(value) = header::HeaderValue::from_str(content_type) {
             headers.insert(header::CONTENT_TYPE, value);
         }
-        // Web fonts inside an opaque-origin sandbox (`sandbox allow-scripts`) are fetched in CORS mode.
-        if mime.starts_with("font/") {
-            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
-        }
+    }
+    // Web fonts inside an opaque-origin sandbox (`sandbox allow-scripts`) are fetched in CORS mode. The
+    // browser checks the header of a `304` too.
+    if content_type.starts_with("font/") {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
     }
     if let Some(length) = length {
         headers.insert(header::CONTENT_LENGTH, header::HeaderValue::from(length));
@@ -164,9 +159,9 @@ fn ui_js_etag() -> &'static str {
 #[cfg(feature = "plugins")]
 fn embedded_response(headers: &HeaderMap, etag: &str, content_type: &str, body: &'static str) -> Response {
     if not_modified(headers, etag) {
-        return frame_response(StatusCode::NOT_MODIFIED, etag, None, None, Body::empty());
+        return frame_response(StatusCode::NOT_MODIFIED, etag, content_type, None, Body::empty());
     }
-    frame_response(StatusCode::OK, etag, Some(content_type), Some(body.len() as u64), Body::from(body))
+    frame_response(StatusCode::OK, etag, content_type, Some(body.len() as u64), Body::from(body))
 }
 
 #[cfg(feature = "plugins")]
@@ -217,13 +212,10 @@ async fn get_font(State(app_state): State<Arc<AppState>>, headers: HeaderMap) ->
         .map_or(0, |elapsed| elapsed.as_millis());
     let etag = format!("\"font-{modified}-{}\"", meta.len());
     if not_modified(&headers, &etag) {
-        // The browser checks the origin of a revalidated font too.
-        let mut response = frame_response(StatusCode::NOT_MODIFIED, &etag, None, None, Body::empty());
-        response.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static("*"));
-        return response;
+        return frame_response(StatusCode::NOT_MODIFIED, &etag, "font/woff", None, Body::empty());
     }
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-    frame_response(StatusCode::OK, &etag, Some("font/woff"), Some(meta.len()), body)
+    frame_response(StatusCode::OK, &etag, "font/woff", Some(meta.len()), body)
 }
 
 #[cfg(feature = "plugins")]
@@ -260,10 +252,10 @@ async fn get_frame_file(
     }
     let etag = asset.etag(&meta);
     if not_modified(&headers, &etag) {
-        return frame_response(StatusCode::NOT_MODIFIED, &etag, None, None, Body::empty());
+        return frame_response(StatusCode::NOT_MODIFIED, &etag, asset.mime, None, Body::empty());
     }
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-    frame_response(StatusCode::OK, &etag, Some(asset.mime), Some(meta.len()), body)
+    frame_response(StatusCode::OK, &etag, asset.mime, Some(meta.len()), body)
 }
 
 #[cfg(all(test, feature = "plugins"))]
@@ -405,10 +397,13 @@ mod tests {
 
     #[test]
     fn font_frame_responses_allow_opaque_origin_cors() {
-        let font = frame_response(StatusCode::OK, "\"e\"", Some("font/woff"), Some(4), Body::empty());
+        let font = frame_response(StatusCode::OK, "\"e\"", "font/woff", Some(4), Body::empty());
         assert_eq!(font.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("*"));
 
-        let html = frame_response(StatusCode::OK, "\"e\"", Some("text/html; charset=utf-8"), Some(4), Body::empty());
+        let revalidated = frame_response(StatusCode::NOT_MODIFIED, "\"e\"", "font/woff2", None, Body::empty());
+        assert_eq!(revalidated.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(!revalidated.headers().contains_key(header::CONTENT_TYPE));
+        let html = frame_response(StatusCode::OK, "\"e\"", "text/html; charset=utf-8", Some(4), Body::empty());
         assert!(!html.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 

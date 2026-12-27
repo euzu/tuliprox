@@ -168,8 +168,6 @@
   });
 
   class TpCheckbox extends HTMLElement {
-    static formAssociated = true;
-    formResetCallback() { this.checked = this.hasAttribute('checked'); }
     static get observedAttributes() { return ['label', 'checked', 'disabled', 'aria-label', 'name']; }
     constructor() { super(); this._input = null; this._labelEl = null; this._textEl = null; this._checked = null; }
     get checked() { return this._input ? this._input.checked : this._checked === null ? this.hasAttribute('checked') : this._checked; }
@@ -179,7 +177,7 @@
     }
     attributeChangedCallback(name, oldValue, newValue) {
       if (!this._input) return;
-      if (name === 'checked') { this._input.checked = newValue !== null; this._syncClass(); }
+      if (name === 'checked') { this._input.defaultChecked = newValue !== null; this._input.checked = newValue !== null; this._syncClass(); }
       else if (name === 'disabled') this._input.disabled = newValue !== null;
       else if (name === 'label') { this._textEl.textContent = this.label; this._textEl.hidden = !this.label; }
       else if (name === 'name' || name === 'aria-label') copyAttr(this, this._input, name);
@@ -189,6 +187,7 @@
       var label = el('label', 'tp__checkbox');
       var input = el('input', 'tp__checkbox__input');
       input.type = 'checkbox';
+      input.defaultChecked = this.hasAttribute('checked');
       input.checked = this.checked;
       input.disabled = this.hasAttribute('disabled');
       copyAttr(this, input, 'name');
@@ -213,6 +212,16 @@
   }
   props(TpCheckbox, { label: strProp('label'), disabled: boolProp('disabled', function () { if (this._input) this._input.disabled = this.hasAttribute('disabled'); }) });
 
+  // A form reset sets the inner checkbox after the event, without a change event.
+  document.addEventListener('reset', (event) => {
+    setTimeout(() => {
+      Array.prototype.forEach.call(event.target.elements || [], (control) => {
+        var host = control.closest('tp-checkbox');
+        if (host && host._syncClass) host._syncClass();
+      });
+    }, 0);
+  }, true);
+
   function syncField(host, root, labelEl, errorEl, control, base) {
     var required = host.hasAttribute('required');
     var hasError = host.hasAttribute('error');
@@ -236,8 +245,6 @@
   }
 
   class TpInput extends HTMLElement {
-    static formAssociated = true;
-    formResetCallback() { this.value = this.getAttribute('value'); }
     static get observedAttributes() { return ['label', 'type', 'placeholder', 'error', 'required', 'disabled', 'icon', 'value', 'name', 'aria-label', 'min', 'max', 'step', 'maxlength', 'readonly']; }
     constructor() {
       super();
@@ -251,8 +258,10 @@
       if (this._input) this._input.value = this._value;
     }
     attributeChangedCallback(name, oldValue, newValue) {
-      if (name === 'value') this._value = newValue === null ? '' : newValue;
-      if (this._input) this._sync();
+      if (name === 'value') {
+        if (this._input) this._input.defaultValue = newValue === null ? '' : newValue;
+        this.value = newValue;
+      } else if (this._input) this._sync();
     }
     connectedCallback() {
       if (this._input) return;
@@ -264,7 +273,6 @@
       var input = el('input');
       input.id = this._inputId;
       input.autocomplete = 'off';
-      input.addEventListener('input', () => { this._value = input.value; });
       this._wrapper.appendChild(input);
       this._errorEl = el('span', 'tp__input-error', '');
       this._errorEl.id = this._inputId + '-error';
@@ -276,8 +284,9 @@
       clear(this);
       this.appendChild(this._root);
       this._input = input;
-      if (this.hasAttribute('value')) this._value = this.getAttribute('value');
       this._sync();
+      input.defaultValue = this.getAttribute('value') || '';
+      input.value = this._value;
     }
     _sync() {
       var label = syncField(this, this._root, this._labelEl, this._errorEl, this._input, 'tp__input');
@@ -285,7 +294,6 @@
       var input = this._input;
       var type = this.getAttribute('type') || 'text';
       if (input.type !== type) input.type = type;
-      if (input.value !== this._value) input.value = this._value;
       input.placeholder = this.getAttribute('placeholder') || '';
       ['name', 'min', 'max', 'step', 'maxlength', 'readonly'].forEach((name) => copyAttr(this, input, name));
       if (this._iconEl) { this._iconEl.remove(); this._iconEl = null; }
@@ -435,7 +443,7 @@
       var header = el('div', 'tp__popup-menu__header');
       this._search = el('input');
       this._search.type = 'search';
-      this._search.addEventListener('input', (event) => { event.stopPropagation(); this._renderList(this._search.value); });
+      this._search.addEventListener('input', (event) => { event.stopPropagation(); this._renderList(this._search.value); this._place(); });
       this._search.addEventListener('change', (event) => event.stopPropagation());
       header.appendChild(this._search);
       header.hidden = true;
@@ -470,6 +478,7 @@
     _sync() {
       var label = syncField(this, this._root, this._labelEl, this._errorEl, this._combo, 'tp__select');
       this._combo.disabled = this.hasAttribute('disabled');
+      if (this._combo.disabled) this._close(false);
       clear(this._combo);
       this._combo.appendChild(svgIcon(this.getAttribute('icon') || 'Popup'));
       // The name is the label and the shown value; without a label the button names itself.
@@ -597,7 +606,7 @@
       event.preventDefault();
       var down = event.key === 'ArrowDown';
       if (!this._open) this._openPopup(true);
-      if (document.activeElement && this._list.contains(document.activeElement)) return;
+      if (this._popup.contains(document.activeElement)) return;
       var buttons = this._buttons();
       if (!buttons.length) return;
       var at = this._selIndex(buttons);
@@ -620,6 +629,8 @@
       var current = buttons.indexOf(document.activeElement);
       if (event.key === 'ArrowDown') { event.preventDefault(); this._focusAt(current < 0 ? 0 : current + 1); }
       else if (event.key === 'ArrowUp') { event.preventDefault(); this._focusAt(current < 0 ? buttons.length - 1 : current - 1); }
+      // In the search field they move the caret.
+      else if (event.target === this._search) return;
       else if (event.key === 'Home') { event.preventDefault(); this._focusAt(0); }
       else if (event.key === 'End') { event.preventDefault(); this._focusAt(buttons.length - 1); }
     }

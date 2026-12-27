@@ -196,8 +196,12 @@ async function runDetails(page) {
   await page.run(`(() => { window.__searchEvents = [];
     for (const type of ['input', 'change']) document.querySelector('#kit-select-search')
       .addEventListener(type, () => window.__searchEvents.push(type)); })()`);
-  await click('#kit-select-search .tp__select-wrapper');
+  await page.run(`document.querySelector('#kit-select-search').focus()`);
+  await page.key('ArrowDown');
   await page.type('gam');
+  await page.key('Home');
+  check(await page.run(`document.activeElement === document.querySelector('#kit-select-search input')`),
+    'the search field keeps the focus');
   await page.key('ArrowDown');
   await page.key('Enter');
   const search = await page.run(`({ events: window.__searchEvents.join(), value: document.querySelector('#kit-select-search').value })`);
@@ -232,12 +236,33 @@ async function runDetails(page) {
       tabs.append(panel);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
+    box.setAttribute('name', 'box');
     box.checked = false;
+    input.setAttribute('name', 'text');
+    input.setAttribute('value', 'start');
+    input.value = 'typed';
+    input.setAttribute('error', 'x');
+    const typed = form.elements.text.value;
     form.reset();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const reset = [typed, form.elements.text.value, form.elements.box.checked,
+      box.firstChild.classList.contains('tp__checkbox--checked')].join();
+    box.removeAttribute('name');
+    input.removeAttribute('name');
+    const early = document.createElement('tp-input');
+    early.setAttribute('value', 'a');
+    early.value = 'b';
+    form.append(early);
+    const kept = early.value;
+    early.remove();
+    select.querySelector('[role="combobox"]').click();
+    select.disabled = true;
+    const closed = select.querySelector('.tp__popup-menu').classList.contains('hidden');
+    select.disabled = false;
     window.tuliproxUi.registerIcon('Late', { path: 'M0 0h24v24H0z' });
     input.setAttribute('label', 'x');
     input.focus();
-    const result = { tab: tabs.selected, box: box.checked, icons: input.querySelectorAll('svg').length,
+    const result = { reset, kept, closed, tab: tabs.selected, box: box.checked, icons: input.querySelectorAll('svg').length,
       path: !!input.querySelector('svg path'), focus: document.activeElement === input.querySelector('input'),
       empty: [...new FormData(form)].join('|'), missing: form.checkValidity() };
     select.value = 'one';
@@ -245,7 +270,7 @@ async function runDetails(page) {
     form.remove();
     return result;
   })()`);
-  check(JSON.stringify(made) === JSON.stringify({ tab: 'b', box: true, icons: 1, path: true, focus: true,
+  check(JSON.stringify(made) === JSON.stringify({ reset: 'typed,start,true,true', kept: 'b', closed: true, tab: 'b', box: true, icons: 1, path: true, focus: true,
     empty: 'pick,', missing: false, valid: true }), `elements made by a script: ${JSON.stringify(made)}`);
 
   const plain = await page.run(`(() => {
