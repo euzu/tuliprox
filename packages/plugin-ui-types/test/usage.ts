@@ -216,3 +216,112 @@ export const pluginUi: PluginUiDto = {
 // Global augmentation: window.tuliprox is typed as Tuliprox.
 export const globalTuliprox: Tuliprox | undefined =
   typeof window === "undefined" ? undefined : window.tuliprox;
+
+// The UI kit: window.tuliproxUi and every tp-* element.
+import type {
+  BuiltinIconName,
+  ButtonVariant,
+  PluginIconName,
+  PluginSelectOption,
+  PluginSelectOptionInput,
+  TpButtonElement,
+  TpCardElement,
+  TpCheckboxElement,
+  TpDialogElement,
+  TpIconButtonElement,
+  TpInputElement,
+  TpSelectElement,
+  TpTableElement,
+  TpTabsElement,
+  TuliproxUi,
+} from "../index";
+
+export const globalTuliproxUi: TuliproxUi | undefined =
+  typeof window === "undefined" ? undefined : window.tuliproxUi;
+
+export function uiKit(ui: TuliproxUi): void {
+  ui.registerIcon("Ball", { path: "M2 12a10 10 0 1 0 20 0 10 10 0 0 0-20 0Z" });
+  ui.registerIcon("Wide", { viewBox: "0 0 32 24", path: "M0 0h32v24H0Z" });
+
+  const icon: PluginIconName = "Search";
+  const builtin: BuiltinIconName = "Delete";
+  const variant: ButtonVariant = "primary";
+
+  const button = document.createElement("tp-button");
+  button.label = "Save";
+  button.icon = icon;
+  button.variant = variant;
+  button.disabled = false;
+  button.addEventListener("click", () => undefined);
+
+  const iconButton = document.createElement("tp-icon-button");
+  iconButton.icon = builtin;
+  iconButton.label = "Delete the entry";
+  iconButton.variant = "";
+  iconButton.disabled = true;
+
+  const checkbox = document.createElement("tp-checkbox");
+  checkbox.checked = true;
+  checkbox.disabled = false;
+  checkbox.label = "Enabled";
+  checkbox.addEventListener("change", () => {
+    const on: boolean = checkbox.checked;
+    console.debug(on);
+  });
+
+  const input = document.createElement("tp-input");
+  input.value = "abc";
+  input.disabled = false;
+  input.required = true;
+  input.label = "Name";
+  input.setAttribute("error", "Required");
+  input.setAttribute("placeholder", "Type here");
+  const inputValue: string = input.value;
+
+  const select = document.createElement("tp-select");
+  const option: PluginSelectOption = { value: "a", label: "Alpha", disabled: false };
+  const entries: PluginSelectOptionInput[] = ["plain", 7, option, { label: "No value" }];
+  select.options = entries;
+  select.options = null;
+  select.value = "a";
+  select.disabled = false;
+  select.required = true;
+  select.label = "League";
+  select.addEventListener("change", () => {
+    const picked: string = select.value;
+    console.debug(picked);
+  });
+
+  const table = document.createElement("tp-table");
+  const card = document.createElement("tp-card");
+  void table;
+  void card;
+
+  const tabs = document.createElement("tp-tabs");
+  tabs.selected = "report";
+  tabs.addEventListener("tabchange", (event) => {
+    const id: string = event.detail.id;
+    console.debug(id, tabs.selected);
+  });
+
+  const dialog = document.createElement("tp-dialog");
+  dialog.label = "Details";
+  dialog.open = true;
+  dialog.showModal();
+  dialog.close();
+  dialog.open = false;
+
+  console.debug(button.label, iconButton.label, inputValue);
+}
+
+export const typedElements: [
+  TpButtonElement,
+  TpIconButtonElement,
+  TpCheckboxElement,
+  TpInputElement,
+  TpSelectElement,
+  TpTableElement,
+  TpCardElement,
+  TpTabsElement,
+  TpDialogElement,
+] | null = null;

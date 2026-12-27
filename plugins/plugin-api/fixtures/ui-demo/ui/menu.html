@@ -2,7 +2,9 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ui-demo menu</title>
+<link rel="stylesheet" href="_sdk/ui.css">
 <link rel="stylesheet" href="demo.css">
 </head>
 <body>
@@ -22,7 +24,76 @@
 <pre id="rpc-out"></pre>
 <h2>security probe</h2>
 <pre id="probe-out"></pre>
+<h2>UI kit (_sdk/ui.css and _sdk/ui.js)</h2>
+<form id="kit-form">
+<div class="row">
+<tp-button id="kit-button" icon="Save" variant="primary">Beispielbenutzeroberflaechen-Schaltflaeche speichern</tp-button>
+<tp-button id="kit-button-secondary" icon="Refresh" variant="secondary" label="Aktualisieren"></tp-button>
+<tp-button id="kit-button-disabled" icon="Pause" label="Gesperrt" disabled></tp-button>
+<tp-button id="kit-button-icon-custom" icon="Ball" label="Eigener Button mit eigenem Symbol"></tp-button>
+<tp-icon-button id="kit-icon-button-delete" icon="Delete" label="Beispielbenutzeroberflaechen-Eintrag loeschen"></tp-icon-button>
+<tp-icon-button id="kit-icon-button-edit" icon="Edit" label="Bearbeiten" disabled></tp-icon-button>
+</div>
+<div class="row">
+<tp-input id="kit-input" name="kit-text" label="Beispielbenutzeroberflaechen-Texteingabefeld" placeholder="Text eingeben" icon="Search"></tp-input>
+<tp-input id="kit-input-error" name="kit-text-error" label="Fehlerhafte Veranstaltungsuebersicht" error="Dieser Eintrag ist leider ungueltig" required value="ungueltig"></tp-input>
+<tp-input id="kit-input-disabled" label="Deaktiviert" placeholder="Nicht aenderbar" disabled></tp-input>
+<tp-input id="kit-input-xss" label="&lt;img src=x onerror=alert(1)&gt; als Text" placeholder="Text"></tp-input>
+</div>
+<div class="row">
+<tp-checkbox id="kit-checkbox" name="kit-check" label="Beispielbenutzeroberflaechen-Kontrollkaestchen" checked></tp-checkbox>
+<tp-checkbox id="kit-checkbox-off" label="Optional"></tp-checkbox>
+<tp-checkbox id="kit-checkbox-disabled" label="Gesperrt" checked disabled></tp-checkbox>
+</div>
+<div class="row">
+<tp-select id="kit-select" name="kit-league" label="Beispielbenutzeroberflaechen-Auswahlliste" icon="Popup">
+<option value="bundesliga">Bundesliga</option>
+<option value="premier">&lt;img src=x onerror=alert(1)&gt; Liga</option>
+<option value="seriea" selected>Serie A</option>
+<option value="laliga" disabled>La Liga (nicht waehlbar)</option>
+</tp-select>
+<tp-select id="kit-select-search" label="Durchsuchbare Auswahlliste mit vielen Eintraegen fuer die Veranstaltungsuebersicht" searchable>
+<option value="alpha">Alpha</option>
+<option value="beta">Beta</option>
+<option value="gamma">Gamma</option>
+</tp-select>
+<tp-select id="kit-select-disabled" label="Deaktiviert" disabled>
+<option value="one">Eintrag eins</option>
+</tp-select>
+<tp-select id="kit-select-prop" label="Auswahlliste per Eigenschaft"></tp-select>
+</div>
+<tp-tabs id="kit-tabs" selected="channels">
+<section data-tab="report" data-label="Beispielbericht" data-icon="Star"><p>Berichtspanel mit langem deutschen Text fuer die Veranstaltungsuebersicht.</p></section>
+<section data-tab="channels" data-label="Kanaele"><p>Kanalpanel</p></section>
+<section data-tab="events" data-label="Ereignisse" data-icon="Calendar"><p>Ereignispanel</p></section>
+</tp-tabs>
+<p id="kit-tabs-out"></p>
+<tp-table id="kit-table">
+<table>
+<thead><tr><th>Beispielspalte</th><th>Zweite Spalte</th></tr></thead>
+<tbody>
+<tr><td>Eins</td><td>Zwei</td></tr>
+<tr><td>Drei</td><td>Vier</td></tr>
+</tbody>
+</table>
+</tp-table>
+<tp-card id="kit-card">
+<p>Karteninhalt mit langem deutschen Beispieltext fuer die Veranstaltungsuebersichtskalender-Ansicht.</p>
+</tp-card>
+<div class="row">
+<tp-button id="kit-dialog-open" icon="Edit">Beispielbenutzeroberflaechen-Dialog oeffnen</tp-button>
+</div>
+<tp-dialog id="kit-dialog" label="Beispielbenutzeroberflaechen-Dialog">
+<h2>Dialogtitel</h2>
+<p>Dialoginhalt. Schliessen mit Escape oder mit der Schaltflaeche.</p>
+<tp-button id="kit-dialog-close" variant="primary">Schliessen</tp-button>
+</tp-dialog>
+<tp-button id="kit-form-submit" type="submit" variant="primary" label="Formular absenden"></tp-button>
+</form>
+<output id="kit-form-out"></output>
 <script src="_sdk/bridge.js"></script>
+<script src="_sdk/ui.js"></script>
 <script src="demo.js"></script>
+<script src="kit.js"></script>
 </body>
 </html>
