@@ -88,7 +88,11 @@ pub(crate) async fn run_item_stream<T, O>(
             output = &mut consumer => return output,
         }
     }
-    tx.finish().await;
+    // The consumer may not have started yet, so a full channel must not keep it from being polled.
+    tokio::select! {
+        () = tx.finish() => {}
+        output = &mut consumer => return output,
+    }
     consumer.await
 }
 
@@ -129,6 +133,25 @@ mod tests {
         let (received, sizes) = outcome.expect("consumer task should finish").expect("stream should end normally");
         assert_eq!(received, Vec::<u32>::new());
         assert_eq!(sizes, Vec::<usize>::new());
+    }
+
+    #[tokio::test]
+    async fn consumer_that_starts_on_its_first_poll_never_blocks_the_end_mark() {
+        // The feeder polls its two sides in random order, so a single run could pass by luck.
+        for _ in 0..400 {
+            let total = super::ITEM_STREAM_CHANNEL_CAPACITY * ITEM_STREAM_BATCH_ITEMS;
+            let items: Vec<u32> = (0..u32::try_from(total).expect("total fits in u32")).collect();
+            let (tx, rx) = item_stream_channel();
+            let consumer = async move { tokio::task::spawn_blocking(move || collect_items(rx)).await };
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_item_stream(tx, item_batches(items.clone().into_iter()), Box::pin(consumer)),
+            )
+            .await
+            .expect("the feeder must not wait for a consumer it never polls");
+            let (received, _) = outcome.expect("consumer task should finish").expect("stream should end normally");
+            assert_eq!(received, items);
+        }
     }
 
     #[test]

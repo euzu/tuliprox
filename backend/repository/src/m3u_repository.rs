@@ -348,9 +348,13 @@ struct M3uTextWriter {
 impl M3uTextWriter {
     fn new_atomic(filename: &Path) -> Result<Self, TuliproxError> {
         let tmp_path = temp_m3u_filename(filename);
-        let mut main = M3uTextSink::create(&tmp_path, false)?;
-        main.write_header()?;
-        Ok(Self { main: Some(main), provider: None, atomic: Some((tmp_path, filename.to_path_buf())) })
+        let main = M3uTextSink::create(&tmp_path, false)?;
+        // The writer owns the temporary file from here on and removes it on every error.
+        let mut writer = Self { main: Some(main), provider: None, atomic: Some((tmp_path, filename.to_path_buf())) };
+        if let Some(main) = &mut writer.main {
+            main.write_header()?;
+        }
+        Ok(writer)
     }
 
     fn new_staged(
@@ -412,10 +416,11 @@ impl M3uTextWriter {
                     .map_err(|err| cant_write_result!(RepositoryM3u, "provider export owner", owner_path, err))?;
             }
         }
-        if let Some((tmp_path, filename)) = self.atomic.take() {
-            std::fs::rename(&tmp_path, &filename).map_err(|err| {
+        if let Some((tmp_path, filename)) = &self.atomic {
+            std::fs::rename(tmp_path, filename).map_err(|err| {
                 TuliproxError::RepositoryM3u(format!("Failed to replace {} - {err}", filename.display()))
             })?;
+            self.atomic = None;
         }
         Ok(())
     }
@@ -729,7 +734,7 @@ fn run_m3u_ordinary_consumer(
             }
         }
     }
-    if plan.warn_signed_skip && skipped > 0 {
+    if plan.warn_signed_skip && skipped > 0 && text.is_some() {
         warn!("Signed redirect input(s): {skipped} item(s) left out of the static M3U file");
     }
     let M3uTextPlan { mode, .. } = plan;
