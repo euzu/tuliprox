@@ -21,6 +21,7 @@ use chrono_tz::Tz;
 pub use client::Client;
 use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
+use tuliprox_plugin_sdk::prelude::clock;
 
 /// The provider id stored on every entity this module produces.
 pub const PROVIDER: &str = "espn";
@@ -41,6 +42,8 @@ pub enum Error {
     UnknownLeague(String),
     /// The request or its JSON failed.
     Http(client::Error),
+    /// The run had no time left for the remaining cricket tours.
+    Deadline,
 }
 
 impl std::fmt::Display for Error {
@@ -50,6 +53,7 @@ impl std::fmt::Display for Error {
                 write!(f, "unknown league `{code}`: it has no ESPN path in the built-in league table")
             }
             Self::Http(err) => err.fmt(f),
+            Self::Deadline => write!(f, "no time left in this run for the remaining cricket tours"),
         }
     }
 }
@@ -93,17 +97,19 @@ impl Provider {
     ///
     /// The bucket is the provider's own calendar day, which is not necessarily the
     /// configured timezone's: callers fetch the buckets around the day they mean.
-    pub fn scoreboard(&self, league: &str, day: i64, tz: &Tz) -> Result<Vec<Event>, Error> {
+    /// A cricket class takes several requests and starts none at or after `deadline`.
+    pub fn scoreboard(&self, league: &str, day: i64, tz: &Tz, deadline: i64) -> Result<Vec<Event>, Error> {
         let route = self.route(league)?;
         if let Some(class) = cricket::Class::of_league(&route.league) {
-            return self.cricket_scoreboard(class, league, &route.sport, day, tz);
+            return self.cricket_scoreboard(class, league, &route.sport, day, tz, deadline);
         }
         let payload = self.client.scoreboard(&route.sport, &route.league, day)?;
         Ok(parse_scoreboard(&payload, league, &route.sport, day, tz))
     }
 
     /// One day of an international cricket class, collected from every tour that
-    /// plays it. A tour that fails fails the day, so a partial day is never cached.
+    /// plays it. A tour that fails, or that `deadline` leaves no time for, fails the
+    /// day, so a partial day is never cached.
     fn cricket_scoreboard(
         &self,
         class: cricket::Class,
@@ -111,10 +117,14 @@ impl Provider {
         sport: &str,
         day: i64,
         tz: &Tz,
+        deadline: i64,
     ) -> Result<Vec<Event>, Error> {
         let header = self.client.scoreboard_header(sport, day)?;
         let mut events = Vec::new();
         for tour in cricket::tours(&header, class) {
+            if clock::now_unix() >= deadline {
+                return Err(Error::Deadline);
+            }
             let payload = self.client.scoreboard(sport, &tour, day)?;
             events.extend(cricket::events(&payload, class, league, sport, tz));
         }
@@ -290,7 +300,7 @@ mod tests {
             SCOREBOARD_NFL,
         );
         let provider = Provider::new(BASE);
-        let events = provider.scoreboard("nfl", 20231108, &utc()).expect("the fake espn answers");
+        let events = provider.scoreboard("nfl", 20231108, &utc(), i64::MAX).expect("the fake espn answers");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status.state, StatusState::Final);
         assert_eq!(mock::http_requests()[0].url(), format!("{BASE}/football/nfl/scoreboard?dates=20231108"));
@@ -301,7 +311,7 @@ mod tests {
         mock::reset();
         mock::http_respond(http::Method::Get, &format!("{BASE}/soccer/eng.2/scoreboard?dates=20261129"), 200, "{}");
         let provider = Provider::new(BASE);
-        assert!(provider.scoreboard("eng.2", 20261129, &utc()).expect("the fake espn answers").is_empty());
+        assert!(provider.scoreboard("eng.2", 20261129, &utc(), i64::MAX).expect("the fake espn answers").is_empty());
         assert_eq!(mock::http_requests()[0].url(), format!("{BASE}/soccer/eng.2/scoreboard?dates=20261129"));
     }
 
@@ -334,7 +344,10 @@ mod tests {
     fn an_unknown_league_fails_before_any_request() {
         mock::reset();
         let provider = Provider::new(BASE);
-        assert_eq!(provider.scoreboard("epl", 20261129, &utc()), Err(Error::UnknownLeague("epl".to_string())));
+        assert_eq!(
+            provider.scoreboard("epl", 20261129, &utc(), i64::MAX),
+            Err(Error::UnknownLeague("epl".to_string()))
+        );
         assert_eq!(provider.teams("epl"), Err(Error::UnknownLeague("epl".to_string())));
         assert!(mock::http_requests().is_empty());
         let message: String = provider.teams("epl").unwrap_err().into();
@@ -429,7 +442,8 @@ mod tests {
             200,
             include_str!("../../../tests/fixtures/espn_scoreboard_cricket_tour.json"),
         );
-        let events = Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc()).expect("the fake espn answers");
+        let events =
+            Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc(), i64::MAX).expect("the fake espn answers");
         assert_eq!(events.len(), 1, "the ODI of the same tour is another class");
         assert_eq!(events[0].home.name, "South Africa");
         assert_eq!(events[0].away.name, "England");
@@ -451,8 +465,23 @@ mod tests {
             include_str!("../../../tests/fixtures/espn_cricket_header.json"),
         );
         mock::http_respond(http::Method::Get, &format!("{BASE}/cricket/24198/scoreboard?dates=20261227"), 404, "");
-        let result = Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc());
+        let result = Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc(), i64::MAX);
         assert_eq!(result, Err(Error::Http(client::Error::Status(404))));
+    }
+
+    #[test]
+    fn no_cricket_tour_is_requested_at_the_deadline() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/scoreboard/header?sport=cricket&dates=20261227"),
+            200,
+            include_str!("../../../tests/fixtures/espn_cricket_header.json"),
+        );
+        let result = Provider::new(BASE).scoreboard("cricket-test", 20261227, &utc(), 1_000);
+        assert_eq!(result, Err(Error::Deadline));
+        assert_eq!(mock::http_requests().len(), 1, "only the header");
     }
 
     #[test]
@@ -540,15 +569,15 @@ mod tests {
         );
         let provider = Provider::new(BASE);
 
-        let ufc = provider.scoreboard("ufc", 20241208, &utc()).expect("the fake espn answers");
+        let ufc = provider.scoreboard("ufc", 20241208, &utc(), i64::MAX).expect("the fake espn answers");
         assert_eq!(ufc.len(), 1);
         assert_eq!(ufc[0].id, "600049178");
 
-        let f1 = provider.scoreboard("f1", 20241208, &utc()).expect("the fake espn answers");
+        let f1 = provider.scoreboard("f1", 20241208, &utc(), i64::MAX).expect("the fake espn answers");
         assert_eq!(f1.len(), 1);
         assert_eq!(f1[0].id, "600041201");
 
-        let atp = provider.scoreboard("atp", 20241103, &utc()).expect("the fake espn answers");
+        let atp = provider.scoreboard("atp", 20241103, &utc(), i64::MAX).expect("the fake espn answers");
         assert_eq!(atp.len(), 2);
         assert_eq!(atp[0].name, "Paris Masters: Jannik Sinner vs Alexander Zverev");
     }

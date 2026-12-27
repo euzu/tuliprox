@@ -351,7 +351,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             let fetched = if card {
                 fetch_event_card(&client, &route, code, day, &tz)
             } else {
-                provider.scoreboard(code, day, &tz)
+                provider.scoreboard(code, day, &tz, deadline)
             };
             match fetched {
                 Ok(events) => store_day_cached(
@@ -364,6 +364,10 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
                     &mut stored_events,
                     &mut failures,
                 ),
+                Err(espn::Error::Deadline) => {
+                    stopped_early = true;
+                    break 'leagues;
+                }
                 Err(err) => {
                     if let Some(until) = err.backoff_until() {
                         info!("espn asked to slow down; the run fetches nothing before {until}");

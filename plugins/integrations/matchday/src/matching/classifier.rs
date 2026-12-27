@@ -1707,14 +1707,15 @@ fn apply_custom_datetime_regex(
 }
 
 /// The sport a tour title with a match format states ("England tour of South
-/// Africa - 2nd Test"). Rugby tours play Tests too.
+/// Africa - 2nd Test"). Rugby tours play Tests too. The title ends at a pipe, so
+/// a format in the channel label after it is not read.
 fn detect_tour_sport_hint(text: &str) -> Option<Hint> {
     static LIMITED_OVERS: OnceLock<Option<Regex>> = OnceLock::new();
     static TEST: OnceLock<Option<Regex>> = OnceLock::new();
-    if is_match(&LIMITED_OVERS, r"\btour of\b.*\b(?:ODI|T20I?)s?\b", text) {
+    if is_match(&LIMITED_OVERS, r"\btour of\b[^|]*\b(?:ODI|T20I?)s?\b", text) {
         return Some(Hint::One("cricket".to_string()));
     }
-    is_match(&TEST, r"\btour of\b.*\bTest\b", text)
+    is_match(&TEST, r"\btour of\b[^|]*\bTest\b", text)
         .then(|| Hint::Many(vec!["cricket".to_string(), "rugby".to_string()]))
 }
 

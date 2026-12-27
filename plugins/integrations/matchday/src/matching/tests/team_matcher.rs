@@ -16,6 +16,7 @@ use crate::{
             abbrev_equals, code_cased_tokens, exact_sides, leading_pipe_segment, match_event_name, Candidate,
             TeamMatchContext, TeamMatchSettings, TeamMatcher,
         },
+        Hint,
     },
     model::Event,
 };
@@ -442,6 +443,20 @@ fn a_tour_title_before_the_matchup_is_not_the_first_team() {
     assert_eq!(
         find("England tour of South Africa 2026-27 - 2nd Test - South Africa vs England | all | 27-12-2026 | 08:30 (GMT)"),
         "sa-eng"
+    );
+}
+
+#[test]
+fn a_format_in_the_channel_label_is_not_the_format_of_the_tour() {
+    let hint = |stream: &str| classified(stream, day(2026, 12, 27)).sport_hint;
+    let cricket_or_rugby = Some(Hint::Many(vec!["cricket".to_string(), "rugby".to_string()]));
+    assert_eq!(
+        hint("England tour of Australia 2027 - 1st Test - Australia vs England | T20 CHANNEL 4"),
+        cricket_or_rugby
+    );
+    assert_eq!(
+        hint("Sri Lanka tour of India 2026 - 3rd T20I - India vs Sri Lanka | US: SOCCER PPV 28"),
+        Some(Hint::One("cricket".to_string()))
     );
 }
 
