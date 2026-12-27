@@ -249,6 +249,19 @@ async function runDetails(page) {
       box.firstChild.classList.contains('tp__checkbox--checked')].join();
     box.removeAttribute('name');
     input.removeAttribute('name');
+    const lateBox = document.createElement('tp-checkbox');
+    lateBox.checked = false;
+    lateBox.setAttribute('checked', '');
+    const field = document.createElement('tp-input');
+    field.setAttribute('name', 'elements');
+    form.append(lateBox, field);
+    const attribute = lateBox.checked;
+    lateBox.checked = false;
+    form.reset();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const shadowed = lateBox.firstChild.classList.contains('tp__checkbox--checked');
+    lateBox.remove();
+    field.remove();
     const early = document.createElement('tp-input');
     early.setAttribute('value', 'a');
     early.value = 'b';
@@ -262,7 +275,7 @@ async function runDetails(page) {
     window.tuliproxUi.registerIcon('Late', { path: 'M0 0h24v24H0z' });
     input.setAttribute('label', 'x');
     input.focus();
-    const result = { reset, kept, closed, tab: tabs.selected, box: box.checked, icons: input.querySelectorAll('svg').length,
+    const result = { attribute, shadowed, reset, kept, closed, tab: tabs.selected, box: box.checked, icons: input.querySelectorAll('svg').length,
       path: !!input.querySelector('svg path'), focus: document.activeElement === input.querySelector('input'),
       empty: [...new FormData(form)].join('|'), missing: form.checkValidity() };
     select.value = 'one';
@@ -270,7 +283,7 @@ async function runDetails(page) {
     form.remove();
     return result;
   })()`);
-  check(JSON.stringify(made) === JSON.stringify({ reset: 'typed,start,true,true', kept: 'b', closed: true, tab: 'b', box: true, icons: 1, path: true, focus: true,
+  check(JSON.stringify(made) === JSON.stringify({ attribute: true, shadowed: true, reset: 'typed,start,true,true', kept: 'b', closed: true, tab: 'b', box: true, icons: 1, path: true, focus: true,
     empty: 'pick,', missing: false, valid: true }), `elements made by a script: ${JSON.stringify(made)}`);
 
   const plain = await page.run(`(() => {

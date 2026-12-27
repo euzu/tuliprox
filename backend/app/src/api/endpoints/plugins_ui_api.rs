@@ -571,6 +571,18 @@ mod tests {
         );
     }
 
+    /// The kit narrows these rules with SCSS variables; the web UI needs them for all its elements.
+    #[test]
+    fn the_web_ui_keeps_its_plain_element_rules() {
+        let options = grass::Options::default().load_path(repo_path("frontend/scss"));
+        let css = grass::from_string("@use \"default\"; @use \"app/components/input\";", &options).unwrap();
+        for selector in ["textarea, input", "h1", "ul", "li", ":not(input[type=text])"] {
+            let rule = format!("\n{selector} {{\n");
+            assert!(css.contains(&rule), "the web UI has no rule for {selector}");
+            assert!(!UI_CSS.contains(&rule), "the kit changes every {selector} of a page");
+        }
+    }
+
     #[test]
     fn plugin_ui_css_uses_only_theme_tokens_and_own_variables() {
         let used = scan_used_vars(UI_CSS);

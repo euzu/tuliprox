@@ -1,7 +1,7 @@
 @use '../../size';
 
 // Pages of plugins limit the field rules to the fields of the components.
-$field-selector: "textarea,\ninput" !default;
+$field-selector: "textarea, input" !default;
 
 .tp__input {
   display: flex;

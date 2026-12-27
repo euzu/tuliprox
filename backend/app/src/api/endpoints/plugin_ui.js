@@ -176,9 +176,13 @@
       if (this._input) { this._input.checked = Boolean(v); this._syncClass(); }
     }
     attributeChangedCallback(name, oldValue, newValue) {
+      if (name === 'checked') {
+        if (this._input) this._input.defaultChecked = newValue !== null;
+        this.checked = newValue !== null;
+        return;
+      }
       if (!this._input) return;
-      if (name === 'checked') { this._input.defaultChecked = newValue !== null; this._input.checked = newValue !== null; this._syncClass(); }
-      else if (name === 'disabled') this._input.disabled = newValue !== null;
+      if (name === 'disabled') this._input.disabled = newValue !== null;
       else if (name === 'label') { this._textEl.textContent = this.label; this._textEl.hidden = !this.label; }
       else if (name === 'name' || name === 'aria-label') copyAttr(this, this._input, name);
     }
@@ -215,9 +219,9 @@
   // A form reset sets the inner checkbox after the event, without a change event.
   document.addEventListener('reset', (event) => {
     setTimeout(() => {
-      Array.prototype.forEach.call(event.target.elements || [], (control) => {
-        var host = control.closest('tp-checkbox');
-        if (host && host._syncClass) host._syncClass();
+      // Not form.elements: a field with that name would hide it.
+      document.querySelectorAll('tp-checkbox').forEach((host) => {
+        if (host._input && host._input.form === event.target) host._syncClass();
       });
     }, 0);
   }, true);
