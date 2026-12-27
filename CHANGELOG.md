@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The setup wizard shows up again.** On a new installation the page stayed empty, because the setup server did not
+  deliver the scripts folder of the web UI. Affected are builds since 2026-12-24.
 - **Explorer next to EPG in the sidebar.** *Explorer* and *Metadata queue* changed places, so *Explorer* and *EPG* are
   neighbours.
 - **Plugin runtime update.** wasmtime moves to 50.0.5, which closes several security holes in the plugin sandbox, among
