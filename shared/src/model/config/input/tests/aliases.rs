@@ -380,3 +380,22 @@ fn prepare_rejects_empty_main_url_with_main_credentials_even_with_aliases() {
     };
     assert!(!dto.is_inline_batch(), "a partly filled main mask is not an inline batch");
 }
+
+#[test]
+fn auto_epg_url_of_an_m3u_playlist_is_next_to_get_php() {
+    let guide = |url: &str| {
+        let dto = ConfigInputDto { name: "demo_all".into(), url: url.to_string(), ..ConfigInputDto::default() };
+        dto.generate_auto_epg_url().unwrap()
+    };
+    let expected = "http://provider.example:8080/xmltv.php?username=u&password=p";
+    assert_eq!(
+        guide("http://provider.example:8080/get.php?username=u&password=p&type=m3u_plus&output=mpegts"),
+        expected
+    );
+    assert_eq!(guide("http://provider.example:8080/get.php/?username=u&password=p"), expected);
+    assert_eq!(guide("http://provider.example:8080/?username=u&password=p"), expected);
+    assert_eq!(
+        guide("http://provider.example/tv/get.php?username=u&password=p"),
+        "http://provider.example/tv/xmltv.php?username=u&password=p"
+    );
+}
