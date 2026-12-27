@@ -201,6 +201,17 @@ fn run_mode(mode: &str, settings: &Value) -> String {
             Ok(status) => status.to_string(),
             Err(code) => format!("err:{code}"),
         },
+        "http-total" => {
+            let total_ms = settings.get("total_ms").and_then(Value::as_u64).unwrap_or(1000);
+            match tuliprox_plugin_sdk::http::Request::get(text(settings, "url"))
+                .timeout(std::time::Duration::from_secs(5))
+                .total_timeout(std::time::Duration::from_millis(total_ms))
+                .send()
+            {
+                Ok(response) => format!("ok:{}", response.status()),
+                Err(err) => format!("err:{err}"),
+            }
+        }
         "image" => match host::cache_image(text(settings, "url")) {
             Ok(_) => "ok".to_string(),
             Err(_) => "err".to_string(),

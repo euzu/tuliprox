@@ -167,6 +167,8 @@
   This helps when YouTube answers "Sign in to confirm you're not a bot". The plugin page explains how to export the file.
 - Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
   `host-v1-4`).
+- Plugin HTTP requests can carry a total timeout (`total_timeout` in the plugin SDK) beside the per-phase
+  `timeout`: the whole send, body included, ends after the given duration.
 - **Pause a job queue.** Each queue on the Jobs page can be paused and resumed, also over the API and MCP. Running jobs
   finish, waiting ones stay. A pause survives a restart, and scheduled runs that fall into it are made up once.
 - **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this

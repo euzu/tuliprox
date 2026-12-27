@@ -83,12 +83,13 @@ pub struct Request {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     timeout: Option<Duration>,
+    total_timeout: Option<Duration>,
 }
 
 impl Request {
     #[must_use]
     pub fn new(method: Method, url: impl Into<String>) -> Self {
-        Self { method, url: url.into(), headers: Vec::new(), body: Vec::new(), timeout: None }
+        Self { method, url: url.into(), headers: Vec::new(), body: Vec::new(), timeout: None, total_timeout: None }
     }
     #[must_use]
     pub fn get(url: impl Into<String>) -> Self { Self::new(Method::Get, url) }
@@ -130,6 +131,13 @@ impl Request {
         self
     }
 
+    /// Whole-request timeout: the send and the body read end after this duration.
+    #[must_use]
+    pub const fn total_timeout(mut self, timeout: Duration) -> Self {
+        self.total_timeout = Some(timeout);
+        self
+    }
+
     #[must_use]
     pub const fn method(&self) -> Method { self.method }
     #[must_use]
@@ -140,6 +148,8 @@ impl Request {
     pub fn body_bytes(&self) -> &[u8] { &self.body }
     #[must_use]
     pub const fn timeout_value(&self) -> Option<Duration> { self.timeout }
+    #[must_use]
+    pub const fn total_timeout_value(&self) -> Option<Duration> { self.total_timeout }
 
     /// Sends the request and reads the whole body.
     pub fn send(self) -> Result<Response, Error> { transport(&self) }
@@ -197,11 +207,12 @@ impl Response {
     }
 }
 
-/// Defaults (headers, timeout) applied to every request it builds.
+/// Defaults (headers, timeout, total timeout) applied to every request it builds.
 #[derive(Debug, Clone, Default)]
 pub struct Client {
     headers: Vec<(String, String)>,
     timeout: Option<Duration>,
+    total_timeout: Option<Duration>,
 }
 
 impl Client {
@@ -221,10 +232,17 @@ impl Client {
     }
 
     #[must_use]
+    pub const fn total_timeout(mut self, timeout: Duration) -> Self {
+        self.total_timeout = Some(timeout);
+        self
+    }
+
+    #[must_use]
     pub fn request(&self, method: Method, url: impl Into<String>) -> Request {
         let mut request = Request::new(method, url);
         request.headers.clone_from(&self.headers);
         request.timeout = self.timeout;
+        request.total_timeout = self.total_timeout;
         request
     }
     #[must_use]
@@ -268,16 +286,28 @@ fn transport(request: &Request) -> Result<Response, Error> {
             client.set_first_byte_timeout(timeout);
             client.set_between_bytes_timeout(timeout);
         }
-        let response = client.send(wasi_request).await.map_err(|err| Error::Transport(err.to_string()))?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
-            .collect();
-        let mut body = response.into_body();
-        let bytes = body.bytes_contents().await.map_err(|err| Error::Transport(err.to_string()))?;
-        Ok(Response::new(status, headers, bytes.to_vec()))
+        let exchange = async {
+            let response = client.send(wasi_request).await.map_err(|err| Error::Transport(err.to_string()))?;
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
+                .collect();
+            let mut body = response.into_body();
+            let bytes = body.bytes_contents().await.map_err(|err| Error::Transport(err.to_string()))?;
+            Ok(Response::new(status, headers, bytes.to_vec()))
+        };
+        match request.total_timeout {
+            Some(total) => {
+                use wstd::future::FutureExt as _;
+                exchange
+                    .timeout(wstd::task::sleep(total.into()))
+                    .await
+                    .map_err(|_| Error::Transport(format!("total timeout after {total:?}")))?
+            }
+            None => exchange.await,
+        }
     })
 }
 
@@ -307,6 +337,25 @@ mod tests {
         assert_eq!(sent[0].timeout_value(), Some(Duration::from_secs(5)));
         assert!(sent[0].headers().contains(&("x-api-key".to_string(), "k".to_string())));
         assert!(sent[0].headers().contains(&("authorization".to_string(), "Bearer t0ken".to_string())));
+    }
+
+    #[test]
+    fn a_total_timeout_is_recorded_beside_the_per_phase_timeout() {
+        mock::reset();
+        mock::http_respond(Method::Get, "https://api.example/v1/teams", 200, "{}");
+        mock::http_respond(Method::Get, "https://api.example/v1/teams", 200, "{}");
+        Client::new()
+            .timeout(Duration::from_secs(5))
+            .total_timeout(Duration::from_secs(2))
+            .get("https://api.example/v1/teams")
+            .send()
+            .unwrap();
+        Request::get("https://api.example/v1/teams").total_timeout(Duration::from_secs(3)).send().unwrap();
+        let sent = mock::http_requests();
+        assert_eq!(sent[0].timeout_value(), Some(Duration::from_secs(5)));
+        assert_eq!(sent[0].total_timeout_value(), Some(Duration::from_secs(2)));
+        assert_eq!(sent[1].timeout_value(), None);
+        assert_eq!(sent[1].total_timeout_value(), Some(Duration::from_secs(3)));
     }
 
     #[test]

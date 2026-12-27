@@ -59,8 +59,10 @@ The SDK wraps these functions. The names below are those of `plugins/plugin-sdk/
   and `get_json_fresh`.
 - `images::cache(url)` and `images::cache_with_headers(url, headers)`, `clock::now_unix()` and `config::raw()`.
 - `http` with `Request` builders (`get`, `post`, `put`, `delete`, `header`, `bearer`, `body`, `json`, `timeout`,
-  `send`), a `Client` with defaults, `Response` with `status`, `header`, `text`, `json` and `error_for_status`, and
-  free functions `get` and `get_json`. It is built on `wstd` 0.6.8 and runs with `block_on` inside synchronous exports.
+  `total_timeout`, `send`), a `Client` with defaults, `Response` with `status`, `header`, `text`, `json` and
+  `error_for_status`, and free functions `get` and `get_json`. It is built on `wstd` 0.6.8 and runs with
+  `block_on` inside synchronous exports. `timeout` bounds connect, first byte and between bytes, each on its own;
+  `total_timeout` bounds the whole send, body included.
 
 The `kv` TTL helpers store an expiry in front of the value, using `now-unix`. Read a value written with `set_ttl`
 with `get_fresh` (or the JSON twin), not with `get`.
