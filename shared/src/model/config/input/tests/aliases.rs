@@ -398,4 +398,8 @@ fn auto_epg_url_of_an_m3u_playlist_is_next_to_get_php() {
         guide("http://provider.example/tv/get.php?username=u&password=p"),
         "http://provider.example/tv/xmltv.php?username=u&password=p"
     );
+    // a host with that name is not a path
+    let expected = "http://get.php/xmltv.php?username=u&password=p";
+    assert_eq!(guide("http://get.php?username=u&password=p"), expected);
+    assert_eq!(guide("http://get.php/get.php?username=u&password=p"), expected);
 }
