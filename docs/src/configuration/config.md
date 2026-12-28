@@ -787,13 +787,13 @@ schedules:
     epg_sources: [ "guide" ]
 ```
 
-| Parameter     | Type   | Default          | Description                                                                                                                                                                   |
-| :------------ | :----- | :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule`    | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                                                                |
-| `type`        | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                                                                     |
-| `targets`     | List   | -                | *(Optional, only for PlaylistUpdate and EpgUpdate)* List of target names to restrict the task to. If omitted, all enabled targets are used.                                   |
-| `epg_sources` | List   | -                | *(Optional, only for EpgUpdate)* Names from [`epg_sources`](source.md#named-epg-sources-epg_sources) in `source.yml` to download. If omitted, all EPG sources are downloaded. |
-| `replace_target_contents` | Bool | `false` | *(Optional, `PlaylistUpdate` only)* Replace all outputs of each run target; empties disabled-only targets. |
+| Parameter                 | Type   | Default          | Description                                                                                                                                                                   |
+| :------------------------ | :----- | :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule`                | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                                                                |
+| `type`                    | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                                                                     |
+| `targets`                 | List   | -                | *(Optional, only for PlaylistUpdate and EpgUpdate)* List of target names to restrict the task to. If omitted, all enabled targets are used.                                   |
+| `epg_sources`             | List   | -                | *(Optional, only for EpgUpdate)* Names from [`epg_sources`](source.md#named-epg-sources-epg_sources) in `source.yml` to download. If omitted, all EPG sources are downloaded. |
+| `replace_target_contents` | Bool   | `false`          | *(Optional, `PlaylistUpdate` only)* Replace all outputs of each run target; empties disabled-only targets.                                                                    |
 
 ### Task Types
 
