@@ -350,6 +350,12 @@ fn shares_network(resolved: &Value, wanted: &Value) -> bool {
     networks(resolved).iter().any(|network| wanted.iter().any(|other| same_entry(network, other)))
 }
 
+/// Whether two entries of `sources` read the same inputs.
+fn same_inputs(resolved: &Value, wanted: &Value) -> bool {
+    let inputs = resolved.get("inputs").and_then(Value::as_array).filter(|inputs| !inputs.is_empty());
+    inputs.is_some() && inputs == wanted.get("inputs").and_then(Value::as_array)
+}
+
 /// Whether two entries of `sources` hold a target of the same name. They have no name of their own, and the ids of
 /// their targets follow the position.
 fn shares_target(resolved: &Value, wanted: &Value) -> bool {
@@ -382,10 +388,32 @@ fn identity_key_for(raw: &[Value], resolved: &[Value], wanted: &[Value]) -> Opti
     ["name", "id"].into_iter().find(|key| [raw, resolved, wanted].iter().all(|list| identities_are_unique(list, key)))
 }
 
+/// Pairs the open entries that are related to exactly one open entry of the other side.
+fn pair_related(
+    resolved: &[Value],
+    wanted: &[Value],
+    used: &mut [bool],
+    pairs: &mut [Option<usize>],
+    related: fn(&Value, &Value) -> bool,
+) {
+    let open_wanted: Vec<usize> = (0..wanted.len()).filter(|index| pairs[*index].is_none()).collect();
+    let open_resolved: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();
+    for &wanted_index in &open_wanted {
+        let mut candidates = open_resolved.iter().filter(|index| related(&resolved[**index], &wanted[wanted_index]));
+        let (Some(&resolved_index), None) = (candidates.next(), candidates.next()) else { continue };
+        let rivals = open_wanted.iter().filter(|index| related(&resolved[resolved_index], &wanted[**index]));
+        if rivals.count() == 1 {
+            used[resolved_index] = true;
+            pairs[wanted_index] = Some(resolved_index);
+        }
+    }
+}
+
 /// Restores the references of a list into `target`. Entries pair up by their
-/// identity first, then one to one by equal value, then by a common network
-/// or target name when it is the only candidate on both sides, so a new rule
-/// next to a changed one takes nothing. Entries left over pair up in their order when
+/// identity first, then one to one by equal value, then by a common network,
+/// the same inputs or a common target name, in this order and only when it is
+/// the single candidate on both sides, so a new rule next to a changed one
+/// takes nothing. Entries left over pair up in their order when
 /// both sides hold the same number, so a changed entry still recurses and
 /// each leaf decides; a different count can hold an added or removed entry.
 /// A pair with equal values takes the raw spelling; a changed pair only
@@ -433,24 +461,8 @@ fn keep_env_list(
             }
         }
     }
-    let open_wanted: Vec<usize> = (0..wanted.len()).filter(|index| pairs[*index].is_none()).collect();
-    let open_resolved: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();
-    let related = |resolved_index: usize, wanted_index: usize| {
-        let (resolved, wanted) = (&resolved[resolved_index], &wanted[wanted_index]);
-        shares_network(resolved, wanted) || shares_target(resolved, wanted)
-    };
-    for &wanted_index in &open_wanted {
-        let mut candidates = open_resolved.iter().filter(|index| related(**index, wanted_index));
-        let (Some(&resolved_index), None) = (candidates.next(), candidates.next()) else { continue };
-        let rivals = open_wanted.iter().filter(|index| related(resolved_index, **index));
-        if rivals.count() == 1 {
-            if let Some(slot) = used.get_mut(resolved_index) {
-                *slot = true;
-            }
-            if let Some(pair) = pairs.get_mut(wanted_index) {
-                *pair = Some(resolved_index);
-            }
-        }
+    for related in [shares_network, same_inputs, shares_target] {
+        pair_related(resolved, wanted, &mut used, &mut pairs, related);
     }
     let open_wanted: Vec<usize> = (0..wanted.len()).filter(|index| pairs[*index].is_none()).collect();
     let open_resolved: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();

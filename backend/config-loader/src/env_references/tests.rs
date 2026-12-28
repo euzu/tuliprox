@@ -654,3 +654,25 @@ async fn swapped_sources_with_the_same_key_value_keep_their_own_reference() {
     assert_eq!(first, "${env:SAME_TRAKT_B}", "{text}");
     assert_eq!(second, "${env:SAME_TRAKT_A}", "{text}");
 }
+
+#[tokio::test]
+async fn exchanged_target_names_leave_the_references_with_their_inputs() {
+    std::env::set_var("NAMES_TRAKT_A", "trakt-a-secret");
+    std::env::set_var("NAMES_TRAKT_B", "trakt-b-secret");
+    let yaml = two_trakt_sources_yaml("${env:NAMES_TRAKT_A}", "${env:NAMES_TRAKT_B}");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "source.yml", &yaml).await;
+    let mut wanted = resolved_trakt_sources(&yaml);
+    wanted.sources[0].targets[0].name = "second".to_string();
+    wanted.sources[1].targets[0].name = "first".to_string();
+    crate::save_sources_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted, None)
+        .await
+        .expect("save");
+    let text = tokio::fs::read_to_string(&file).await.expect("saved file");
+    let saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
+    let key = |index: usize| &saved["sources"][index]["targets"][0]["curation"]["trakt"]["api"]["api_key"];
+    assert_eq!(key(0), "${env:NAMES_TRAKT_A}", "{text}");
+    assert_eq!(key(1), "${env:NAMES_TRAKT_B}", "{text}");
+    std::env::remove_var("NAMES_TRAKT_A");
+    std::env::remove_var("NAMES_TRAKT_B");
+}
