@@ -25,6 +25,9 @@ use tuliprox_core::{
 };
 use tuliprox_repository::get_input_storage_path;
 
+/// Count of a worker that ended because it was idle and takes no more tasks.
+pub(super) const PENDING_TASKS_CLOSED: usize = usize::MAX;
+
 /// Takes a worker off the list when its task ends, also when it panics: a queue nobody reads must not stay listed.
 /// A newer worker of the same input is left alone.
 pub(super) struct WorkerRegistration {
@@ -490,17 +493,12 @@ impl MetadataUpdateManager {
         }
 
         // Lock-free admission with CAS: reserve one queue slot only if capacity allows.
-        if pending_task_count
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
-                if current < max_queue_size {
-                    Some(current + 1)
-                } else {
-                    None
-                }
-            })
-            .is_err()
-        {
-            return SubmitTaskResult::QueueFull;
+        match pending_task_count.try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            (current != PENDING_TASKS_CLOSED && current < max_queue_size).then(|| current + 1)
+        }) {
+            Ok(_) => {}
+            Err(PENDING_TASKS_CLOSED) => return SubmitTaskResult::ChannelClosed,
+            Err(_) => return SubmitTaskResult::QueueFull,
         }
 
         loop {
@@ -539,6 +537,12 @@ impl MetadataUpdateManager {
             return SubmitTaskResult::ChannelClosed;
         }
         SubmitTaskResult::QueuedOrMerged
+    }
+
+    /// Closes the queue of an idle worker in one step. Fails when a task was admitted in the meantime; after a
+    /// success every later task is refused and goes to a new worker, so none is lost between the two.
+    pub(super) fn close_pending_task_count(pending_task_count: &AtomicUsize) -> bool {
+        pending_task_count.compare_exchange(0, PENDING_TASKS_CLOSED, Ordering::AcqRel, Ordering::Relaxed).is_ok()
     }
 
     #[inline]

@@ -30,14 +30,18 @@ use shared::{
         permission::{Permission, PermissionSet},
         resolve_scan_directory_names_lenient, ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto,
         ConfigType, EventMessage, InputFetchMethod, LibraryDirectoryInfoDto, PlansConfigDto, PlaylistUpdateScopeDto,
-        ReverseProxyConfigDto, SourcesConfigDto, XtreamLoginRequest,
+        SourcesConfigDto, XtreamLoginRequest,
     },
     utils::{
         parse_provider_scheme_url_parts, HEADER_CONFIG_API_PROXY_REVISION, HEADER_CONFIG_MAIN_REVISION,
         HEADER_CONFIG_SOURCES_REVISION, HEADER_IF_MATCH, HEADER_PLAYLIST_SCOPE_REVISION, PROVIDER_SCHEME_PREFIX,
     },
 };
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 pub(in crate::api::endpoints) fn file_revision_from_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -740,29 +744,56 @@ fn restore_subsonic_secrets_from_written(incoming: &mut ConfigDto, written: &Con
         }
     }
 }
-
-/// Resolves the references of the fields that save checks strictly
-/// (`rewrite_secret`, the proxy urls and `trusted_proxies`), for the copy
-/// that is checked on save. The saved config keeps the references.
-fn resolve_checked_field_refs(cfg: &mut ConfigDto) {
+/// Visits the text of every checked field that holds a reference, with the name of the field.
+fn for_each_checked_field_ref(cfg: &mut ConfigDto, mut visit: impl FnMut(&'static str, &mut String)) {
+    let mut visit = |field: &'static str, text: &mut String| {
+        if text.contains("${env:") {
+            visit(field, text);
+        }
+    };
     if let Some(reverse_proxy) = cfg.reverse_proxy.as_mut() {
-        reverse_proxy.rewrite_secret = tuliprox_core::utils::resolve_env_var(&reverse_proxy.rewrite_secret);
-        if let Some(trusted) = reverse_proxy.trusted_proxies.as_mut() {
-            for entry in trusted {
-                *entry = tuliprox_core::utils::resolve_env_var(entry);
-            }
+        visit("reverse_proxy.rewrite_secret", &mut reverse_proxy.rewrite_secret);
+        for entry in reverse_proxy.trusted_proxies.iter_mut().flatten() {
+            visit("reverse_proxy.trusted_proxies", entry);
         }
     }
     if let Some(proxy) = cfg.proxy.as_mut() {
-        proxy.url = tuliprox_core::utils::resolve_env_var(&proxy.url);
+        visit("proxy.url", &mut proxy.url);
     }
-    if let Some(proxies) = cfg.proxies.as_mut() {
-        for proxy in proxies {
-            if let Some(url) = proxy.url.as_mut() {
-                *url = tuliprox_core::utils::resolve_env_var(url);
-            }
+    for url in cfg.proxies.iter_mut().flatten().filter_map(|proxy| proxy.url.as_mut()) {
+        visit("proxies.url", url);
+    }
+}
+
+/// Resolves the references of the fields that are checked on a save.
+fn resolve_checked_field_refs(cfg: &mut ConfigDto) {
+    for_each_checked_field_ref(cfg, |_, text| *text = tuliprox_core::utils::resolve_env_var(text));
+}
+
+fn restore_trusted_proxy_refs(written_entries: &[String]) -> Option<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut restored = Vec::new();
+    for written_entry in written_entries {
+        if written_entry.contains("${env:") && tuliprox_core::utils::resolve_env_var(written_entry).trim().is_empty() {
+            restored.push(written_entry.clone());
+            continue;
         }
+        let resolved = tuliprox_core::utils::resolve_env_var(written_entry);
+        let Some(canonical) = shared::model::canonical_trusted_proxy(resolved.trim()) else {
+            continue;
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let preferred_ref = written_entries.iter().find(|candidate| {
+            candidate.contains("${env:")
+                && shared::model::canonical_trusted_proxy(tuliprox_core::utils::resolve_env_var(candidate).trim())
+                    .as_deref()
+                    == Some(canonical.as_str())
+        });
+        restored.push(preferred_ref.cloned().unwrap_or(canonical));
     }
+    (!restored.is_empty()).then_some(restored)
 }
 
 /// Puts the reference text of the checked fields back into the prepared
@@ -775,31 +806,8 @@ fn restore_checked_field_refs(prepared: &mut ConfigDto, written: &ConfigDto) {
         if written_proxy.rewrite_secret.contains("${env:") {
             prepared_proxy.rewrite_secret.clone_from(&written_proxy.rewrite_secret);
         }
-        if let (Some(entries), Some(written_entries)) =
-            (prepared_proxy.trusted_proxies.as_mut(), written_proxy.trusted_proxies.as_ref())
-        {
-            if entries.len() == written_entries.len() {
-                for (entry, written_entry) in entries.iter_mut().zip(written_entries) {
-                    if written_entry.contains("${env:") {
-                        entry.clone_from(written_entry);
-                    }
-                }
-            } else {
-                for entry in entries.iter_mut() {
-                    let Some(want) = shared::model::canonical_trusted_proxy(entry.trim()) else { continue };
-                    let found = written_entries
-                        .iter()
-                        .filter(|candidate| candidate.contains("${env:"))
-                        .chain(written_entries.iter())
-                        .find(|candidate| {
-                            shared::model::canonical_trusted_proxy(&tuliprox_core::utils::resolve_env_var(candidate))
-                                .is_some_and(|canonical| canonical == want)
-                        });
-                    if let Some(written_entry) = found {
-                        entry.clone_from(written_entry);
-                    }
-                }
-            }
+        if let Some(written_entries) = written_proxy.trusted_proxies.as_ref() {
+            prepared_proxy.trusted_proxies = restore_trusted_proxy_refs(written_entries);
         }
     }
     if let (Some(prepared_proxy), Some(written_proxy)) = (prepared.proxy.as_mut(), written.proxy.as_ref()) {
@@ -818,45 +826,35 @@ fn restore_checked_field_refs(prepared: &mut ConfigDto, written: &ConfigDto) {
     }
 }
 
-/// The first checked part with a reference that fails when prepared alone.
-fn checked_ref_field(cfg: &ConfigDto) -> Option<&'static str> {
-    let mut parts: Vec<(&'static str, ConfigDto)> = Vec::new();
-    let mut push_reverse = |name: &'static str, checked: ReverseProxyConfigDto| {
-        parts.push((name, ConfigDto { reverse_proxy: Some(checked), ..Default::default() }));
+/// The answer for a config that fails its preparation. With a valid value in place of every reference the error is
+/// about something the user typed and can be shown. Otherwise a reference is wrong and only its field is named.
+fn prepare_error_answer(cfg: &ConfigDto) -> String {
+    let valid_text = |field: &str| match field {
+        "reverse_proxy.rewrite_secret" => "00112233445566778899aabbccddeeff".to_string(),
+        "reverse_proxy.trusted_proxies" => "127.0.0.1".to_string(),
+        _ => "http://127.0.0.1:8080".to_string(),
     };
-    if let Some(reverse) = cfg.reverse_proxy.as_ref() {
-        if reverse.rewrite_secret.contains("${env:") {
-            let checked = ReverseProxyConfigDto {
-                resource_rewrite_disabled: reverse.resource_rewrite_disabled,
-                rewrite_secret: tuliprox_core::utils::resolve_env_var(&reverse.rewrite_secret),
-                ..Default::default()
-            };
-            push_reverse("reverse_proxy.rewrite_secret", checked);
-        }
-        if let Some(trusted) = reverse.trusted_proxies.as_ref() {
-            for entry in trusted.iter().filter(|entry| entry.contains("${env:")) {
-                let checked = ReverseProxyConfigDto {
-                    rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
-                    trusted_proxies: Some(vec![tuliprox_core::utils::resolve_env_var(entry)]),
-                    ..Default::default()
-                };
-                push_reverse("reverse_proxy.trusted_proxies", checked);
-            }
-        }
+    let mut typed = cfg.clone();
+    let mut fields = Vec::new();
+    for_each_checked_field_ref(&mut typed, |field, text| {
+        *text = valid_text(field);
+        fields.push(field);
+    });
+    if let Err(err) = typed.prepare(false) {
+        return err.to_string();
     }
-    if let Some(proxy) = cfg.proxy.as_ref().filter(|proxy| proxy.url.contains("${env:")) {
-        let mut proxy = proxy.clone();
-        proxy.url = tuliprox_core::utils::resolve_env_var(&proxy.url);
-        parts.push(("proxy.url", ConfigDto { proxy: Some(proxy), ..Default::default() }));
-    }
-    if let Some(proxies) = cfg.proxies.as_ref() {
-        for named in proxies.iter().filter(|proxy| proxy.url.as_deref().is_some_and(|url| url.contains("${env:"))) {
-            let mut named = named.clone();
-            named.url = named.url.as_deref().map(tuliprox_core::utils::resolve_env_var);
-            parts.push(("proxies.url", ConfigDto { proxies: Some(vec![named]), ..Default::default() }));
+    for (wrong, name) in fields.iter().enumerate() {
+        let mut candidate = cfg.clone();
+        let mut index = 0;
+        for_each_checked_field_ref(&mut candidate, |field, text| {
+            *text = if index == wrong { tuliprox_core::utils::resolve_env_var(text) } else { valid_text(field) };
+            index += 1;
+        });
+        if candidate.prepare(false).is_err() {
+            return format!("The value behind the reference in {name} is not valid");
         }
     }
-    parts.iter_mut().find_map(|(name, part)| part.prepare(false).is_err().then_some(*name))
+    "The values behind the references are not valid together".to_string()
 }
 
 fn is_env_reference(text: &str) -> bool {
@@ -1221,10 +1219,8 @@ async fn save_config_main(
     // saved copy keeps the references.
     let mut validation_cfg = cfg.clone();
     resolve_checked_field_refs(&mut validation_cfg);
-    if let Err(err) = validation_cfg.prepare(false) {
-        let error_text = err.to_string();
-        let answer = checked_ref_field(&cfg)
-            .map_or(error_text, |field| format!("The value behind the reference in {field} is not valid"));
+    if validation_cfg.prepare(false).is_err() {
+        let answer = prepare_error_answer(&cfg);
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": answer}))).into_response();
     }
     restore_checked_field_refs(&mut validation_cfg, &cfg);
@@ -6039,6 +6035,149 @@ mod tests {
             Some(vec!["${env:CANON_TRUSTED_PROXY}".to_string()])
         );
         std::env::remove_var("CANON_TRUSTED_PROXY");
+    }
+
+    #[test]
+    fn restore_checked_field_refs_keeps_empty_trusted_proxy_reference() {
+        use shared::model::ReverseProxyConfigDto;
+        std::env::set_var("EMPTY_TRUSTED_PROXY_ONLY", "");
+        std::env::set_var("EMPTY_TRUSTED_PROXY_MIX", "");
+
+        let mut prepared_only = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto { trusted_proxies: None, ..Default::default() }),
+            ..Default::default()
+        };
+        let written_only = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                trusted_proxies: Some(vec!["${env:EMPTY_TRUSTED_PROXY_ONLY}".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::restore_checked_field_refs(&mut prepared_only, &written_only);
+        assert_eq!(
+            prepared_only.reverse_proxy.expect("reverse proxy").trusted_proxies,
+            Some(vec!["${env:EMPTY_TRUSTED_PROXY_ONLY}".to_string()])
+        );
+
+        let mut prepared_mix = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                trusted_proxies: Some(vec!["10.0.0.2/32".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let written_mix = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                trusted_proxies: Some(vec!["10.0.0.2".to_string(), "${env:EMPTY_TRUSTED_PROXY_MIX}".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::restore_checked_field_refs(&mut prepared_mix, &written_mix);
+        assert_eq!(
+            prepared_mix.reverse_proxy.expect("reverse proxy").trusted_proxies,
+            Some(vec!["10.0.0.2/32".to_string(), "${env:EMPTY_TRUSTED_PROXY_MIX}".to_string()])
+        );
+        std::env::remove_var("EMPTY_TRUSTED_PROXY_ONLY");
+        std::env::remove_var("EMPTY_TRUSTED_PROXY_MIX");
+    }
+
+    #[tokio::test]
+    async fn save_config_keeps_trusted_proxies_when_reference_resolves_to_empty() {
+        std::env::set_var("EMPTY_TRUSTED_SAVE_ONLY", "");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["trusted_proxies"] = serde_json::json!(["${env:EMPTY_TRUSTED_SAVE_ONLY}"]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(text.contains("${env:EMPTY_TRUSTED_SAVE_ONLY}"), "empty trusted proxy ref dropped: {text}");
+
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["trusted_proxies"] =
+                serde_json::json!(["10.0.0.2", "${env:EMPTY_TRUSTED_SAVE_ONLY}"]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(text.contains("${env:EMPTY_TRUSTED_SAVE_ONLY}"), "empty ref beside literal dropped: {text}");
+        assert!(text.contains("10.0.0.2/32"), "valid literal missing: {text}");
+        std::env::remove_var("EMPTY_TRUSTED_SAVE_ONLY");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_with_valid_proxy_url_ref_does_not_blame_url_for_other_fields() {
+        std::env::set_var("GOOD_PROXY_URL_CREDS", "http://proxy.example:8080");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["proxy"] = serde_json::json!({"url": "${env:GOOD_PROXY_URL_CREDS}", "username": "alice"});
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Proxy credentials missing"), "expected credential error: {body}");
+        assert!(!body.contains("proxy.url"), "valid url ref blamed: {body}");
+
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["proxies"] = serde_json::json!([{"name": "", "url": "${env:GOOD_PROXY_URL_CREDS}"}]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Proxy name missing"), "expected proxy name error: {body}");
+        assert!(!body.contains("proxies.url"), "valid url ref blamed: {body}");
+
+        std::env::remove_var("GOOD_PROXY_URL_CREDS");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_names_a_wrong_literal_before_a_wrong_reference_and_no_resolved_value() {
+        std::env::set_var("BAD_LATER_PROXY_URL", "ftp://secret-user:secret-pass@bad-proxy.corp:2121");
+        std::env::set_var("BAD_TRUSTED_CIDR", "not-an-ip");
+        std::env::set_var("BAD_REWRITE_FIRST", "too-short-secret");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+
+        // Earlier literal sleep_timer_mins fails before later invalid proxy.url reference.
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["sleep_timer_mins"] = serde_json::json!(0);
+            config["proxy"] = serde_json::json!({"url": "${env:BAD_LATER_PROXY_URL}"});
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("sleep_timer_mins"), "first failing literal field missing: {body}");
+        assert!(!body.contains("proxy.url"), "later ref field blamed: {body}");
+        assert!(!body.contains("bad-proxy.corp"), "resolved value leaked: {body}");
+
+        // Earlier literal trusted_proxies entry fails before later invalid reference with same text.
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["trusted_proxies"] = serde_json::json!(["not-an-ip", "${env:BAD_TRUSTED_CIDR}"]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("Invalid reverse_proxy.trusted_proxies entry 'not-an-ip'"),
+            "literal entry error missing: {body}"
+        );
+        assert!(!body.contains("The value behind the reference"), "later ref entry blamed: {body}");
+
+        // A wrong literal is named before a wrong reference, wherever it stands.
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["rewrite_secret"] = serde_json::json!("${env:BAD_REWRITE_FIRST}");
+            config["proxy"] = serde_json::json!({"url": "not-a-url"});
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Invalid proxy URL"), "wrong literal missing: {body}");
+        assert!(!body.contains("too-short-secret"), "resolved value leaked: {body}");
+
+        for name in ["BAD_LATER_PROXY_URL", "BAD_TRUSTED_CIDR", "BAD_REWRITE_FIRST"] {
+            std::env::remove_var(name);
+        }
     }
 
     #[tokio::test]

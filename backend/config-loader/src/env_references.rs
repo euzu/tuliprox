@@ -119,11 +119,48 @@ fn block_style(text: &str) -> Option<String> {
     Some(style)
 }
 
+/// Whether the file holds this block scalar: its header and right below it the same lines, at any indent.
+fn block_style_in_file(style: &str, file: &str) -> bool {
+    let mut style_lines = style.split('\n');
+    let Some(header) = style_lines.next() else { return false };
+    let expected_body: Vec<&str> =
+        style_lines.map(|line| if line.is_empty() { "" } else { line.strip_prefix("  ").unwrap_or(line) }).collect();
+    let file_lines: Vec<&str> = file.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+    for (index, line) in file_lines.iter().enumerate() {
+        let trimmed = line.trim_end();
+        if trimmed != header && !trimmed.ends_with(&format!(" {header}")) {
+            continue;
+        }
+        let Some(candidate) = file_lines.get(index + 1..index + 1 + expected_body.len()) else { continue };
+        let mut block_indent: Option<usize> = None;
+        let matches_body = expected_body.iter().zip(candidate).all(|(want, actual)| {
+            if want.is_empty() {
+                actual.trim().is_empty()
+            } else {
+                let indent = if let Some(indent) = block_indent {
+                    indent
+                } else {
+                    let spaces = actual.len() - actual.trim_start_matches(' ').len();
+                    if spaces == 0 {
+                        return false;
+                    }
+                    block_indent = Some(spaces);
+                    spaces
+                };
+                actual.get(..indent).is_some_and(|prefix| prefix.bytes().all(|byte| byte == b' '))
+                    && actual.get(indent..) == Some(*want)
+            }
+        });
+        if matches_body {
+            return true;
+        }
+    }
+    false
+}
+
 fn style_in_file(style: &str, file: &str) -> bool {
     if style.starts_with('|') {
-        let has_header = file.contains("|\n") || file.contains("|-\n") || file.contains("|+\n");
-        return has_header
-            && style.lines().all(|line| line.is_empty() || line.starts_with('|') || file.contains(line.trim()));
+        return block_style_in_file(style, file);
     }
     file.contains(style)
 }
@@ -165,6 +202,22 @@ pub(crate) fn mark_remaining_user_refs(value: &mut Value) {
     }
 }
 
+/// Counts leading indentation up to the YAML key, including sequence `- ` markers.
+fn block_indent_len(prefix: &str) -> usize {
+    let bytes = prefix.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b' ' {
+            pos += 1;
+        } else if bytes.get(pos..pos + 2) == Some(b"- ") {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
 /// Puts the collected scalar texts back in place of their tokens. A block
 /// scalar takes the indent of the line that holds its token.
 pub(crate) fn replace_env_scalars(text: &str, scalars: &[String]) -> String {
@@ -174,7 +227,7 @@ pub(crate) fn replace_env_scalars(text: &str, scalars: &[String]) -> String {
         if scalar.starts_with('|') {
             let Some(at) = text.find(&token) else { continue };
             let line_start = text[..at].rfind('\n').map_or(0, |pos| pos + 1);
-            let indent: String = text[line_start..at].chars().take_while(|ch| *ch == ' ').collect();
+            let indent = " ".repeat(block_indent_len(&text[line_start..at]));
             let mut replacement = String::new();
             // Split keeps the empty segment after a trailing newline, so a
             // `|+` block keeps its last blank line.
@@ -409,6 +462,43 @@ fn pair_related(
     }
 }
 
+/// Takes the references of `moved` for the values that changed against the own entry, whose literals and references
+/// stay as they are.
+fn take_moved_references(target: &mut Value, moved: &Value, own: Option<&Value>, wanted: Option<&Value>) {
+    if own.is_some() && own == wanted {
+        return;
+    }
+    match (target, moved) {
+        (Value::Object(target), Value::Object(moved)) => {
+            for (key, target) in target {
+                let Some(moved) = moved.get(key) else { continue };
+                let own = own.and_then(|value| value.get(key));
+                take_moved_references(target, moved, own, wanted.and_then(|value| value.get(key)));
+            }
+        }
+        (Value::Array(target), Value::Array(moved)) if target.len() == moved.len() => {
+            let own = own.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            let wanted = wanted.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            // Outputs have no name, but at most one of each type.
+            let by_type = || [own, wanted].iter().all(|list| identities_are_unique(list, "type")).then_some("type");
+            let key = identity_key_for(own, own, wanted).or_else(by_type);
+            for (index, (target, moved)) in target.iter_mut().zip(moved).enumerate() {
+                let wanted = wanted.get(index);
+                let own = match key.zip(wanted) {
+                    Some((key, wanted)) => own.iter().find(|own| own.get(key) == wanted.get(key)),
+                    None => own.get(index),
+                };
+                take_moved_references(target, moved, own, wanted);
+            }
+        }
+        (target, moved) => {
+            if has_env_reference(moved) && !has_env_reference(target) {
+                target.clone_from(moved);
+            }
+        }
+    }
+}
+
 /// Restores the references of a list into `target`. Entries pair up by their
 /// identity first, then one to one by equal value, then by a common network,
 /// the same inputs or a common target name, in this order and only when it is
@@ -486,21 +576,32 @@ fn keep_env_list(
             }
         } else {
             path.push("*".to_string());
-            // Parts of a source can move to any other source, so all of them are searched. Its own entry comes
-            // last, so its reference wins when both hold the same value.
-            let is_source = wanted_item.get("targets").is_some();
-            let others = (0..resolved.len()).filter(|index| is_source && *index != resolved_index);
-            for index in others.chain([resolved_index]) {
-                let Some(raw_item) = raw.get(index) else { continue };
-                keep_env_references_inner(
-                    target_item,
-                    raw_item,
-                    Some(&resolved[index]),
-                    Some(wanted_item),
-                    &[],
-                    path,
-                    renames,
-                );
+            // Parts of a source can move to any other source, so all of them are searched for the values that its
+            // own entry does not hold.
+            let mut moved = wanted_item.get("targets").map(|_| target_item.clone());
+            keep_env_references_inner(
+                target_item,
+                raw_item,
+                Some(resolved_item),
+                Some(wanted_item),
+                &[],
+                path,
+                renames,
+            );
+            if let Some(moved) = moved.as_mut() {
+                for index in (0..resolved.len()).filter(|index| *index != resolved_index) {
+                    let Some(raw_item) = raw.get(index) else { continue };
+                    keep_env_references_inner(
+                        moved,
+                        raw_item,
+                        Some(&resolved[index]),
+                        Some(wanted_item),
+                        &[],
+                        path,
+                        renames,
+                    );
+                }
+                take_moved_references(target_item, moved, Some(resolved_item), Some(wanted_item));
             }
             path.pop();
         }

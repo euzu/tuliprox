@@ -763,3 +763,44 @@ fn losing_a_copy_of_a_failover_group_is_no_loss() {
     assert_eq!(groups[0].channels.len(), 1);
     assert_eq!(tracker.summary().total, 0);
 }
+
+#[tokio::test]
+async fn loss_report_order_matches_below_and_above_filter_chunk_limit() {
+    let target = target_with(Some(r#"Name != "DropByFilter""#), vec![]);
+    let bouquet_dto =
+        shared::model::PlaylistClusterBouquetDto { live: Some(vec!["G1".to_string()]), vod: None, series: None };
+    let bouquet = tuliprox_core::model::TargetBouquetFilter::from_dto(
+        shared::model::TargetBouquetDto::whitelist(bouquet_dto),
+        Arc::default(),
+    )
+    .expect("bouquet parses");
+
+    let build_groups = |total: usize| {
+        let mut g1 = Vec::with_capacity(total - 1);
+        g1.push(catchup_item("DropByFilter", "G1"));
+        for idx in 1..(total - 1) {
+            g1.push(catchup_item(&format!("Keep{idx}"), "G1"));
+        }
+        vec![
+            PlaylistGroup { id: 1, title: "G1".intern(), xtream_cluster: XtreamCluster::Live, channels: g1 },
+            PlaylistGroup {
+                id: 2,
+                title: "Blocked".intern(),
+                xtream_cluster: XtreamCluster::Live,
+                channels: vec![catchup_item("DropByBouquet", "Blocked")],
+            },
+        ]
+    };
+
+    let (_, under_limit) = run_pipe(build_groups(4096), &target, Some(&bouquet)).await;
+    let (_, over_limit) = run_pipe(build_groups(4097), &target, Some(&bouquet)).await;
+
+    assert_eq!(
+        under_limit.losses,
+        vec![
+            loss("DropByBouquet", "Blocked", "bouquet", "bouquet_rejected"),
+            loss("DropByFilter", "G1", "filter", "removed_by_filter"),
+        ]
+    );
+    assert_eq!(over_limit.losses, under_limit.losses);
+}

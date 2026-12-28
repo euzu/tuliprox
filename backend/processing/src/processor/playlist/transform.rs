@@ -330,17 +330,53 @@ impl CatchupLossTracker {
     }
 
     pub(crate) fn record_loss_fields(&mut self, name: &str, group: &str, input: &str, stage: &str, reason: &str) {
+        self.count_loss(stage, reason);
+        if self.losses.len() < CATCHUP_LOSS_LIST_LIMIT {
+            self.losses.push(Self::loss_row(name, group, input, stage, reason));
+        }
+    }
+
+    fn count_loss(&mut self, stage: &str, reason: &str) {
         self.survivors = self.survivors.saturating_sub(1);
         self.total_losses += 1;
         *self.by_reason.entry(format!("{stage}:{reason}")).or_default() += 1;
-        if self.losses.len() < CATCHUP_LOSS_LIST_LIMIT {
-            self.losses.push(CatchupLossRow {
-                name: name.to_string(),
-                group: group.to_string(),
-                input: input.to_string(),
-                stage: stage.to_string(),
-                reason: reason.to_string(),
-            });
+    }
+
+    fn loss_row(name: &str, group: &str, input: &str, stage: &str, reason: &str) -> CatchupLossRow {
+        CatchupLossRow {
+            name: name.to_string(),
+            group: group.to_string(),
+            input: input.to_string(),
+            stage: stage.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+
+    fn record_deferred_loss_item(
+        &mut self,
+        deferred: &mut Vec<CatchupLossRow>,
+        item: &PlaylistItem,
+        stage: &str,
+        reason: &str,
+    ) {
+        self.count_loss(stage, reason);
+        if deferred.len() < CATCHUP_LOSS_LIST_LIMIT {
+            deferred.push(Self::loss_row(
+                &item.header.name,
+                &item.header.group,
+                &item.header.input_name,
+                stage,
+                reason,
+            ));
+        }
+    }
+
+    fn append_deferred_loss_rows(&mut self, deferred: Vec<CatchupLossRow>) {
+        for row in deferred {
+            if self.losses.len() >= CATCHUP_LOSS_LIST_LIMIT {
+                break;
+            }
+            self.losses.push(row);
         }
     }
 
@@ -750,6 +786,7 @@ fn filter_items<D: PluginCallDecisions>(
     target: &ConfigTarget,
     decisions: &D,
     mut catchup_loss: Option<&mut CatchupLossTracker>,
+    mut deferred_losses: Option<&mut Vec<CatchupLossRow>>,
     outcome: &mut FilterOutcome,
 ) {
     let mut index = 0;
@@ -761,7 +798,11 @@ fn filter_items<D: PluginCallDecisions>(
         if !keep {
             if let Some(tracker) = catchup_loss.as_deref_mut() {
                 if tracker.counts(item) {
-                    tracker.record_loss_item(item, "filter", "removed_by_filter");
+                    if let Some(deferred) = deferred_losses.as_deref_mut() {
+                        tracker.record_deferred_loss_item(deferred, item, "filter", "removed_by_filter");
+                    } else {
+                        tracker.record_loss_item(item, "filter", "removed_by_filter");
+                    }
                 }
             }
         }
@@ -825,7 +866,7 @@ impl<'a> TransformBuffer<'a> {
         if let Some(prefiltered) = self.prefiltered.take() {
             outcome = prefiltered;
         } else {
-            filter_items(&mut self.items, target, decisions, self.catchup_loss.as_deref_mut(), &mut outcome);
+            filter_items(&mut self.items, target, decisions, self.catchup_loss.as_deref_mut(), None, &mut outcome);
         }
         self.normalize_filter_grouping();
         outcome
@@ -1470,6 +1511,7 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
 
     let mut had_catchup_before_overrides = had_catchup_before_overrides.into_iter();
     let mut prefiltered = filter_while_reading.then(FilterOutcome::default);
+    let mut deferred_filter_losses = Vec::new();
     let mut items: Vec<PlaylistItem> = Vec::new();
     loop {
         chunk.retain_mut(|item| {
@@ -1527,7 +1569,14 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
         imdb.ensure_open(&chunk).await;
         imdb.apply(&mut chunk);
         if let Some(outcome) = prefiltered.as_mut() {
-            filter_items(&mut chunk, target, &NoPluginCalls, catchup_loss.as_deref_mut(), outcome);
+            filter_items(
+                &mut chunk,
+                target,
+                &NoPluginCalls,
+                catchup_loss.as_deref_mut(),
+                Some(&mut deferred_filter_losses),
+                outcome,
+            );
         }
         if items.is_empty() {
             items = chunk;
@@ -1541,6 +1590,9 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
         total_items += chunk.len();
     }
     drop(source_items);
+    if let Some(tracker) = catchup_loss.as_deref_mut() {
+        tracker.append_deferred_loss_rows(deferred_filter_losses);
+    }
 
     if applied_count > 0 || ambiguous_count > 0 {
         debug!(

@@ -363,7 +363,7 @@ async fn main() {
         info!("Build time: {bts}");
     }
 
-    let setup_completed = args.server && run_setup_if_needed(&config_paths, args.log_level.as_deref()).await;
+    let setup_completed = args.server && run_setup_if_needed(&mut config_paths, args.log_level.as_deref()).await;
 
     // The Plugin Manager needs the `plugins:` section; the server adds a minimal one when it is missing.
     #[cfg(feature = "plugins")]
@@ -463,21 +463,43 @@ async fn print_info(app_config: &AppConfig, loaded_env: Option<&Path>) {
     config_loader::runtime_config_report::log_runtime_config_report(app_config).await;
 }
 
-fn get_file_paths(args: &Args) -> ConfigPaths {
-    let resolve_storage_path = |home_path: &str, storage_dir: Option<&str>| {
-        let path = storage_dir.map(str::trim).filter(|value| !value.is_empty()).map(PathBuf::from).map_or_else(
-            || utils::get_default_path_for_home(Path::new(home_path), DEFAULT_STORAGE_DIR),
-            |configured_path| {
-                if configured_path.is_relative() {
-                    PathBuf::from(home_path).join(configured_path)
-                } else {
-                    configured_path
-                }
-            },
-        );
-        utils::resolve_directory_path(path.to_string_lossy().as_ref())
-    };
+fn resolve_storage_path(home_path: &str, storage_dir: Option<&str>) -> String {
+    let path = storage_dir.map(str::trim).filter(|value| !value.is_empty()).map(PathBuf::from).map_or_else(
+        || utils::get_default_path_for_home(Path::new(home_path), DEFAULT_STORAGE_DIR),
+        |configured_path| {
+            if configured_path.is_relative() {
+                PathBuf::from(home_path).join(configured_path)
+            } else {
+                configured_path
+            }
+        },
+    );
+    utils::resolve_directory_path(path.to_string_lossy().as_ref())
+}
 
+fn storage_path_from_config_file(home_path: &str, config_file: &str) -> Result<String, shared::error::TuliproxError> {
+    if Path::new(config_file).exists() {
+        let cfg = crate::config_loader::read_config_file_with_options(
+            config_file,
+            crate::config_loader::ReadConfigOptions { resolve_env: true, include_computed: false },
+        )?;
+        Ok(resolve_storage_path(home_path, cfg.storage_dir.as_deref()))
+    } else {
+        Ok(resolve_storage_path(home_path, None))
+    }
+}
+
+fn refresh_storage_path(config_paths: &mut ConfigPaths) {
+    match storage_path_from_config_file(&config_paths.home_path, &config_paths.config_file_path) {
+        Ok(storage_path) => config_paths.storage_path = storage_path,
+        Err(err) => {
+            eprintln!("Can't read config file {} while resolving storage path: {err}", config_paths.config_file_path);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn get_file_paths(args: &Args) -> ConfigPaths {
     let home_path = args
         .home
         .as_ref()
@@ -520,19 +542,12 @@ fn get_file_paths(args: &Args) -> ConfigPaths {
     // kept as given (env resolved): `resolve_failover_path` scopes it to the config dir and needs the trailing
     // separator to tell a directory from a file
     let failover_file = args.failover_file.as_ref().map(|p| resolve_env_var(p));
-    let storage_path = if Path::new(&config_file).exists() {
-        match crate::config_loader::read_config_file_with_options(
-            &config_file,
-            crate::config_loader::ReadConfigOptions { resolve_env: true, include_computed: false },
-        ) {
-            Ok(cfg) => resolve_storage_path(&home_path, cfg.storage_dir.as_deref()),
-            Err(err) => {
-                eprintln!("Can't read config file {config_file} while resolving storage path: {err}");
-                std::process::exit(1);
-            }
+    let storage_path = match storage_path_from_config_file(&home_path, &config_file) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("Can't read config file {config_file} while resolving storage path: {err}");
+            std::process::exit(1);
         }
-    } else {
-        resolve_storage_path(&home_path, None)
     };
 
     ConfigPaths {
@@ -552,7 +567,7 @@ fn get_file_paths(args: &Args) -> ConfigPaths {
 }
 
 /// Runs the setup server when a required config file is missing. Returns whether a setup was completed.
-async fn run_setup_if_needed(config_paths: &ConfigPaths, log_level: Option<&str>) -> bool {
+async fn run_setup_if_needed(config_paths: &mut ConfigPaths, log_level: Option<&str>) -> bool {
     let missing_files = missing_required_setup_files(config_paths);
     if missing_files.is_empty() {
         return false;
@@ -566,6 +581,7 @@ async fn run_setup_if_needed(config_paths: &ConfigPaths, log_level: Option<&str>
         exit!("Setup completed but required config files are still missing ({}).", still_missing.join(", "));
     }
     info!("Setup completed. Continuing with normal startup.");
+    refresh_storage_path(config_paths);
     // The logger and the migrations ran before the config file existed, so both see it only now.
     init_logger(log_level, config_paths.config_file_path.as_str());
     run_startup_migrations(config_paths);
@@ -739,5 +755,35 @@ mod tests {
         assert!(Args::try_parse_from(["tuliprox", "--user-db-check", "db", "--input", "f"]).is_err());
 
         assert!(Args::try_parse_from(["tuliprox", "--user-db-output", "f"]).is_err());
+    }
+
+    #[test]
+    fn refresh_storage_path_uses_saved_storage_dir_after_setup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_string_lossy().into_owned();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        let config_file = config_dir.join("config.yml");
+        let args = Args::try_parse_from([
+            "tuliprox",
+            "-H",
+            &home,
+            "-p",
+            config_dir.to_str().expect("utf8"),
+            "-c",
+            config_file.to_str().expect("utf8"),
+        ])
+        .expect("args");
+        let mut config_paths = get_file_paths(&args);
+        let default_storage = utils::resolve_directory_path(
+            utils::get_default_path_for_home(Path::new(&home), DEFAULT_STORAGE_DIR).to_string_lossy().as_ref(),
+        );
+        assert_eq!(config_paths.storage_path, default_storage);
+
+        std::fs::write(&config_file, "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: custom_data\n")
+            .expect("write config");
+        refresh_storage_path(&mut config_paths);
+        let expected_storage = utils::resolve_directory_path(dir.path().join("custom_data").to_string_lossy().as_ref());
+        assert_eq!(config_paths.storage_path, expected_storage);
     }
 }

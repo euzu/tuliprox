@@ -479,5 +479,8 @@ async fn user_shifted_timeshift_start_inside_the_limit_is_not_refused() {
         call(&app_state, Some((user, target)), ApiStreamContext::Timeshift, "100.ts", &action_path, false).await;
     let location = response.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     assert_eq!(response.status(), StatusCode::FOUND, "location={location}");
-    assert!(location.contains("video-"), "location={location}");
+    let shifted_start =
+        chrono::NaiveDateTime::parse_from_str(&start, "%Y-%m-%d:%H-%M").expect("start format").and_utc()
+            + chrono::Duration::hours(2);
+    assert_eq!(location, format!("http://provider.example/channel/video-{}-3600.m3u8", shifted_start.timestamp()));
 }

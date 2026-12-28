@@ -28,7 +28,7 @@ use shared::{
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tuliprox_session::{
     failover_group::{CircuitView, FailureClass, SelectionMode},
-    ManagedProviderHandle,
+    ManagedProviderHandle, PlaybackLifecycle,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -646,8 +646,9 @@ async fn preacquired_handle_opens_past_maintenance_without_a_second_slot() {
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
 }
 
-#[tokio::test]
-async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_count() {
+async fn spawn_stalling_origin(
+    initial_response: Option<&'static [u8]>,
+) -> (SocketAddr, Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -664,6 +665,11 @@ async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_cou
                     Ok(count) => request.extend_from_slice(&chunk[..count]),
                 }
             }
+            if let Some(head) = initial_response {
+                if socket.write_all(head).await.is_err() {
+                    return;
+                }
+            }
             accepted_clone.notify_one();
             let mut sink = [0_u8; 1024];
             loop {
@@ -675,8 +681,26 @@ async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_cou
             let _ = socket.shutdown().await;
         }
     });
+    (origin_addr, accepted, server_task)
+}
+
+async fn wait_for_session_removed(app_state: &AppState, username: &str, token: &str) {
+    for _ in 0..100 {
+        if app_state.active_users.user_connections(username).await == 0
+            && app_state.active_users.get_user_session(username, token).await.is_none()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_count() {
+    let (origin_addr, accepted, server_task) = spawn_stalling_origin(None).await;
 
     let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+    enable_user_limits(&app_state);
     let task_state = Arc::clone(&app_state);
     let task = tokio::spawn(async move {
         let input = task_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input");
@@ -700,19 +724,264 @@ async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_cou
 
     tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await.expect("the open reached the origin");
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 1, "the open holds its slot");
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (0, 1), "the open holds its user reservation");
+    assert!(app_state.active_users.get_user_session("abort-user", "abort-token").await.is_some());
     task.abort();
     assert!(task.await.is_err(), "the aborted open must not produce an outcome");
 
     wait_for_provider_zero(&app_state).await;
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
-    for _ in 0..100 {
-        if app_state.active_users.user_connections("abort-user").await == 0 {
+    wait_for_session_removed(&app_state, "abort-user", "abort-token").await;
+    assert_eq!(app_state.active_users.user_connections("abort-user").await, 0);
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (0, 0));
+    assert!(app_state.active_users.get_user_session("abort-user", "abort-token").await.is_none());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn abort_group_stream_after_bind_group_member_and_before_registration_frees_slot_and_user_count() {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n\r\n#EXTM3U\n";
+    let (origin_addr, _accepted, server_task) = spawn_stalling_origin(Some(head)).await;
+
+    let env = GroupPlaybackEnv::builder(&["solis"]).build().await;
+    enable_user_limits(&env.app_state);
+    let mut sources = (**env.app_state.app_config.sources.load()).clone();
+    let mut solis = (*sources.inputs[0]).clone();
+    solis.url = format!("http://{origin_addr}");
+    sources.inputs[0] = Arc::new(solis);
+    env.app_state.app_config.sources.store(Arc::new(sources));
+
+    let mut group_record = (*env.group_record).clone();
+    let member_url = format!("http://{origin_addr}/live/viewer/secret/101.ts");
+    group_record.members[0].url = Arc::from(member_url.as_str());
+    group_record.members[0].item_type = PlaylistItemType::Catchup;
+    let group_record = Arc::new(group_record);
+
+    let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer user");
+    let token = "abort-group-token";
+    let task_state = Arc::clone(&env.app_state);
+    let task_group = Arc::clone(&group_record);
+    let task_target = Arc::clone(&env.target);
+    let task_user = user.clone();
+    let task = tokio::spawn(async move {
+        let fingerprint = create_test_fingerprint("127.0.0.1:55317".parse().expect("addr"));
+        let mut channel = create_test_live_channel("http://127.0.0.1/live/viewer/secret/101.ts");
+        channel.target_id = task_target.id;
+        channel.virtual_id = task_group.group_vid.get();
+        channel.group_virtual_id = Some(task_group.group_vid.get());
+        channel.item_type = PlaylistItemType::Catchup;
+        char_call(
+            &fingerprint,
+            &task_state,
+            token,
+            channel,
+            PlaybackSource::Group {
+                group: task_group,
+                mode: SelectionMode::Live,
+                prefer: None,
+                member_requested: false,
+            },
+            &task_target,
+            &task_user,
+        )
+        .run()
+        .await
+    });
+
+    let mut bound = false;
+    for _ in 0..200 {
+        if env
+            .app_state
+            .active_users
+            .get_user_session(&user.username, token)
+            .await
+            .is_some_and(|session| session.member_binding.is_some())
+        {
+            bound = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(app_state.active_users.user_connections("abort-user").await, 0);
+    assert!(bound, "bind_group_member must have updated the session before abort");
+    assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 1);
+    assert_eq!(env.app_state.active_users.playback_resource_counts().await, (0, 1));
+
+    task.abort();
+    assert!(task.await.is_err(), "the aborted group open must not produce an outcome");
+
+    wait_for_provider_zero(&env.app_state).await;
+    assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 0);
+    wait_for_session_removed(&env.app_state, &user.username, token).await;
+    assert_eq!(env.app_state.active_users.user_connections(&user.username).await, 0);
+    assert_eq!(env.app_state.active_users.playback_resource_counts().await, (0, 0));
+    assert!(env.app_state.active_users.get_user_session(&user.username, token).await.is_none());
     server_task.abort();
+}
+
+#[tokio::test]
+async fn abort_adopted_session_after_replacement_to_same_version_keeps_new_session() {
+    let (origin_addr, accepted, server_task) = spawn_stalling_origin(None).await;
+
+    let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+    enable_user_limits(&app_state);
+    let input = app_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input");
+    let target = plain_target();
+    let user = make_user("adopt-user", 1);
+    let addr: SocketAddr = "127.0.0.1:55318".parse().expect("addr");
+    let fingerprint = create_test_fingerprint(addr);
+    let token = "adopt-token";
+    let stream_url = format!("http://{origin_addr}/live/user1/pass1/42.ts");
+    let placeholder_params = || crate::api::model::CreateUserSessionParams {
+        user: &user,
+        session_token: token,
+        virtual_id: 42,
+        provider: "provider_1",
+        stream_url: &stream_url,
+        addr: &addr,
+        client_ip: "127.0.0.1",
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        socket_bound: false,
+    };
+
+    let (initial_version, initial_identity, initial_created) =
+        app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params(), None, false).await;
+    assert!(initial_created);
+    assert_eq!(initial_version, 1);
+
+    let channel = create_test_live_channel(&stream_url);
+    {
+        let mut open = std::pin::pin!(char_call(
+            &fingerprint,
+            &app_state,
+            token,
+            channel,
+            PlaybackSource::Single { input: &input, stream_url: &stream_url },
+            &target,
+            &user,
+        )
+        .run());
+        tokio::select! {
+            _ = &mut open => panic!("origin should keep waiting for headers"),
+            res = tokio::time::timeout(Duration::from_secs(5), accepted.notified()) => {
+                res.expect("the open reached the origin");
+            }
+        }
+    }
+
+    let adopted = app_state.active_users.get_user_session(&user.username, token).await.expect("adopted session");
+    let adopted_identity = adopted.identity();
+    let adopted_version = adopted.transition_version;
+    assert_eq!(adopted_identity, initial_identity);
+    assert_eq!(adopted_version, 2);
+
+    // End the adopted session and create a new one with the same token at the same version
+    // before yielding to the spawned cleanup task.
+    assert!(app_state.active_users.terminate_session(&user.username, token).await);
+    let (_, new_identity, created) =
+        app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params(), None, true).await;
+    assert!(created);
+    let new_version = app_state
+        .active_users
+        .mark_grace_active_with_transition_version(&user.username, token)
+        .await
+        .expect("mark grace active");
+    assert_ne!(new_identity, adopted_identity);
+    assert_eq!(new_version, adopted_version);
+
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    wait_for_provider_zero(&app_state).await;
+
+    let surviving = app_state.active_users.get_user_session(&user.username, token).await.expect("new session stays");
+    assert_eq!(surviving.identity(), new_identity);
+    assert_eq!(surviving.transition_version, adopted_version);
+    assert_eq!(app_state.active_users.user_connections(&user.username).await, 1);
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (0, 1));
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn successful_open_keeps_session_and_count_after_spawned_tasks_run() {
+    // Direct stream.
+    let body = ts_fixture();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let (origin_addr, origin_task) = spawn_legacy_hls_test_origin(head, body).await;
+    let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+    enable_user_limits(&app_state);
+    let input = app_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input");
+    let target = plain_target();
+    let user = make_user("direct-ok-user", 1);
+    let fingerprint = create_test_fingerprint("127.0.0.1:55319".parse().expect("addr"));
+    let stream_url = format!("http://{origin_addr}/live/user1/pass1/42.ts");
+    let channel = create_test_live_channel(&stream_url);
+
+    let direct_outcome = char_call(
+        &fingerprint,
+        &app_state,
+        "direct-ok-token",
+        channel,
+        PlaybackSource::Single { input: &input, stream_url: &stream_url },
+        &target,
+        &user,
+    )
+    .run()
+    .await;
+    assert_eq!(direct_outcome.response.status(), StatusCode::OK);
+    assert_eq!(direct_outcome.failure_class, None);
+    let _ = tokio::time::timeout(Duration::from_secs(5), origin_task).await.expect("origin answered");
+
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app_state.active_users.user_connections(&user.username).await, 1);
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (1, 1));
+    assert!(app_state.active_users.get_user_session(&user.username, "direct-ok-token").await.is_some());
+    drop(direct_outcome);
+    wait_for_provider_zero(&app_state).await;
+
+    // Catch-up HLS handoff.
+    let manifest =
+        b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n".to_vec();
+    let env = GroupPlaybackEnv::builder(&["solis"])
+        .origin_body("solis", "application/vnd.apple.mpegurl", manifest)
+        .build()
+        .await;
+    enable_user_limits(&env.app_state);
+    let hls_user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer user");
+    let solis_input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("solis input");
+    let hls_url = format!("http://{}/live/viewer/secret/101.ts", env.origins["solis"].addr);
+    let mut hls_channel = create_test_live_channel(&hls_url);
+    hls_channel.target_id = env.target.id;
+    hls_channel.input_name = Arc::clone(&solis_input.name);
+    hls_channel.item_type = PlaylistItemType::Catchup;
+    let hls_fingerprint = create_test_fingerprint("127.0.0.1:55320".parse().expect("addr"));
+
+    let hls_outcome = char_call(
+        &hls_fingerprint,
+        &env.app_state,
+        "catchup-hls-ok-token",
+        hls_channel,
+        PlaybackSource::Single { input: &solis_input, stream_url: &hls_url },
+        &env.target,
+        &hls_user,
+    )
+    .run()
+    .await;
+    assert_eq!(hls_outcome.response.status(), StatusCode::OK);
+    assert_eq!(hls_outcome.failure_class, None);
+
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(env.app_state.active_users.user_connections(&hls_user.username).await, 0);
+    assert_eq!(env.app_state.active_users.playback_resource_counts().await, (0, 1));
+    assert!(env.app_state.active_users.get_user_session(&hls_user.username, "catchup-hls-ok-token").await.is_some());
+    assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 0);
 }
 
 #[tokio::test]
@@ -797,4 +1066,315 @@ async fn range_header_reaches_the_provider_open() {
     drop(outcome);
     wait_for_provider_zero(&env.app_state).await;
     assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 0);
+}
+
+async fn wait_for_accepts(accepts: &std::sync::atomic::AtomicUsize, expected: usize) {
+    for _ in 0..5000 {
+        if accepts.load(std::sync::atomic::Ordering::Acquire) >= expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("origin accepts did not reach {expected}");
+}
+
+async fn wait_for_cleanup<F, Fut>(mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..5000 {
+        if condition().await {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("cleanup condition did not settle");
+}
+
+#[tokio::test]
+async fn abort_of_adopted_preserved_vod_range_keeps_the_session() {
+    let (origin_addr, accepted, server_task) = spawn_stalling_origin(None).await;
+    let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+    enable_user_limits(&app_state);
+    let user = make_user("vod-preserved-user", 1);
+    let addr: SocketAddr = "127.0.0.1:55321".parse().expect("addr");
+    let fingerprint = create_test_fingerprint(addr);
+    let token = "vod-preserved-token";
+    let stream_url = format!("http://{origin_addr}/movie/user/pass/42.ts");
+    let mut channel = create_test_live_channel(&stream_url);
+    channel.item_type = PlaylistItemType::Video;
+    channel.cluster = shared::model::XtreamCluster::Video;
+
+    app_state.active_users.add_connection(&addr).await;
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: token,
+            virtual_id: channel.virtual_id,
+            provider: "provider_1",
+            stream_url: &stream_url,
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let bound = app_state
+        .active_users
+        .update_connection(tuliprox_session::ActiveUserConnectionParams {
+            uid: 7701,
+            meter_uid: 0,
+            username: &user.username,
+            max_connections: user.max_connections,
+            soft_connections: 0,
+            connection_kind: ConnectionKind::Normal,
+            priority: user.priority,
+            soft_priority: user.soft_priority,
+            fingerprint: &fingerprint,
+            provider: Arc::from("provider_1"),
+            stream_channel: &channel,
+            user_agent: std::borrow::Cow::Borrowed("ua"),
+            session_token: Some(token),
+            history: tuliprox_session::HistoryDecision::default(),
+        })
+        .await;
+    assert!(bound.is_some(), "the first range registers its stream");
+    let _ = app_state.active_users.release_stream(&addr).await;
+    app_state
+        .active_users
+        .media_started_flag(&user.username, token)
+        .await
+        .expect("preserved session")
+        .store(true, std::sync::atomic::Ordering::Release);
+    let preserved = app_state.active_users.get_user_session(&user.username, token).await.expect("preserved session");
+    assert_eq!(preserved.lifecycle, PlaybackLifecycle::Preserved);
+    assert_eq!(app_state.active_users.user_connections(&user.username).await, 0);
+    let preserved_version = preserved.transition_version;
+
+    let input = app_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input");
+    let target = plain_target();
+    let task_state = Arc::clone(&app_state);
+    let task_input = Arc::clone(&input);
+    let task_url = stream_url.clone();
+    let task = tokio::spawn(async move {
+        let user = make_user("vod-preserved-user", 1);
+        let fingerprint = create_test_fingerprint(addr);
+        let mut channel = create_test_live_channel(&task_url);
+        channel.item_type = PlaylistItemType::Video;
+        channel.cluster = shared::model::XtreamCluster::Video;
+        let mut call = char_call(
+            &fingerprint,
+            &task_state,
+            token,
+            channel,
+            PlaybackSource::Single { input: &task_input, stream_url: &task_url },
+            &target,
+            &user,
+        );
+        call.req_headers.insert("range", "bytes=100-199".parse().expect("range value"));
+        call.run().await
+    });
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await.expect("the open reached the origin");
+    task.abort();
+    assert!(task.await.is_err(), "the aborted range must not produce an outcome");
+
+    let app_ref = &app_state;
+    wait_for_cleanup(|| async move {
+        app_ref
+            .active_users
+            .get_user_session("vod-preserved-user", token)
+            .await
+            .is_some_and(|session| session.transition_version == preserved_version + 2)
+    })
+    .await;
+    let kept =
+        app_state.active_users.get_user_session(&user.username, token).await.expect("the preserved session stays");
+    assert_eq!(kept.lifecycle, PlaybackLifecycle::Preserved);
+    assert!(kept.media_started.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(kept.provider.as_ref(), "provider_1");
+    assert_eq!(app_state.active_users.user_connections(&user.username).await, 0);
+    server_task.abort();
+}
+
+async fn spawn_retry_origin(
+    head: Vec<u8>,
+    body: Vec<u8>,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let origin_addr = listener.local_addr().expect("origin addr");
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task_accepts = Arc::clone(&accepts);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let count = task_accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            let head = head.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 1024];
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                if count > 1 {
+                    if socket.write_all(&head).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.write_all(&body).await;
+                }
+                let mut sink = [0_u8; 1024];
+                loop {
+                    match socket.read(&mut sink).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    (origin_addr, accepts, server_task)
+}
+
+#[tokio::test]
+async fn cancel_then_immediate_retry_same_token_registers_its_stream() {
+    let body = ts_fixture();
+    let head_text = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    for without_limits in [false, true] {
+        let (origin_addr, accepts, server_task) = spawn_retry_origin(head_text.as_bytes().to_vec(), body.clone()).await;
+        let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+        enable_user_limits(&app_state);
+        let input =
+            Arc::clone(&app_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input"));
+        let target = plain_target();
+        let stream_url = format!("http://{origin_addr}/live/user1/pass1/42.ts");
+        let token = if without_limits { "retry-nolimits-token" } else { "retry-grace-token" };
+        let username = if without_limits { "retry-nolimits-user" } else { "retry-grace-user" };
+
+        let first_state = Arc::clone(&app_state);
+        let first_input = Arc::clone(&input);
+        let first_target = Arc::clone(&target);
+        let first_url = stream_url.clone();
+        let first = tokio::spawn(async move {
+            let user = make_user(username, 1);
+            let fingerprint = create_test_fingerprint("127.0.0.1:55322".parse().expect("addr"));
+            let channel = create_test_live_channel(&first_url);
+            let mut call = char_call(
+                &fingerprint,
+                &first_state,
+                token,
+                channel,
+                PlaybackSource::Single { input: &first_input, stream_url: &first_url },
+                &first_target,
+                &user,
+            );
+            call.connection_permission = UserConnectionPermission::GracePeriod;
+            call.grace_mode = Some(GraceMode::Instant);
+            call.run().await
+        });
+        wait_for_accepts(&accepts, 1).await;
+        assert_eq!(app_state.active_users.user_connections(username).await, 1, "grace reservation counted");
+        first.abort();
+        if without_limits {
+            let mut config = (**app_state.app_config.config.load()).clone();
+            config.user_access_control = false;
+            app_state.app_config.config.store(Arc::new(config));
+        }
+        let second_state = Arc::clone(&app_state);
+        let second_input = Arc::clone(&input);
+        let second_target = Arc::clone(&target);
+        let second_url = stream_url.clone();
+        let second = tokio::spawn(async move {
+            let user = make_user(username, 1);
+            let fingerprint = create_test_fingerprint("127.0.0.1:55323".parse().expect("addr"));
+            let channel = create_test_live_channel(&second_url);
+            char_call(
+                &fingerprint,
+                &second_state,
+                token,
+                channel,
+                PlaybackSource::Single { input: &second_input, stream_url: &second_url },
+                &second_target,
+                &user,
+            )
+            .run()
+            .await
+        });
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), second).await.expect("retry finishes").expect("retry task");
+        assert!(first.await.is_err(), "the cancelled first attempt has no outcome");
+        assert_eq!(outcome.response.status(), StatusCode::OK, "without_limits={without_limits}");
+        assert_eq!(outcome.failure_class, None, "without_limits={without_limits}");
+        assert_eq!(app_state.active_users.user_connections(username).await, 1, "without_limits={without_limits}");
+        // The no-limits retry registers its stream without a session row.
+        assert_eq!(
+            app_state.active_users.playback_resource_counts().await,
+            (1, usize::from(!without_limits)),
+            "without_limits={without_limits}"
+        );
+        drop(outcome);
+        let app_ref = &app_state;
+        wait_for_cleanup(|| async move { app_ref.active_provider.get_provider_connections_count() == 0 }).await;
+        server_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn abort_of_counted_grace_reservation_frees_the_user_count() {
+    let (origin_addr, accepted, server_task) = spawn_stalling_origin(None).await;
+    let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+    enable_user_limits(&app_state);
+    let input = Arc::clone(&app_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input"));
+    let target = plain_target();
+    let task_state = Arc::clone(&app_state);
+    let task_input = Arc::clone(&input);
+    let stream_url = format!("http://{origin_addr}/live/user1/pass1/42.ts");
+    let task_url = stream_url.clone();
+    let task = tokio::spawn(async move {
+        let user = make_user("counted-abort-user", 1);
+        let fingerprint = create_test_fingerprint("127.0.0.1:55324".parse().expect("addr"));
+        let channel = create_test_live_channel(&task_url);
+        let mut call = char_call(
+            &fingerprint,
+            &task_state,
+            "counted-abort-token",
+            channel,
+            PlaybackSource::Single { input: &task_input, stream_url: &task_url },
+            &target,
+            &user,
+        );
+        call.connection_permission = UserConnectionPermission::GracePeriod;
+        call.grace_mode = Some(GraceMode::Instant);
+        call.run().await
+    });
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await.expect("the open reached the origin");
+    assert_eq!(app_state.active_users.user_connections("counted-abort-user").await, 1);
+    let counted = app_state
+        .active_users
+        .get_user_session("counted-abort-user", "counted-abort-token")
+        .await
+        .expect("counted session");
+    assert_eq!(counted.lifecycle, PlaybackLifecycle::GraceActive);
+
+    task.abort();
+    assert!(task.await.is_err(), "the aborted open must not produce an outcome");
+    let app_ref = &app_state;
+    wait_for_cleanup(|| async move {
+        app_ref.active_users.user_connections("counted-abort-user").await == 0
+            && app_ref.active_users.get_user_session("counted-abort-user", "counted-abort-token").await.is_none()
+    })
+    .await;
+    assert_eq!(app_state.active_users.user_connections("counted-abort-user").await, 0);
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (0, 0));
+    server_task.abort();
 }

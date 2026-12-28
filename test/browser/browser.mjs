@@ -15,13 +15,28 @@ export async function until(what, probe, seconds = 30) {
   const end = Date.now() + seconds * 1000;
   let last;
   while (Date.now() < end) {
+    const remaining = Math.max(1, end - Date.now());
+    let timedOut = false;
+    let timer;
     try {
-      const value = await probe();
+      const value = await Promise.race([
+        Promise.resolve().then(probe),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`timed out: ${what}${last ? ` (${last.message})` : ''}`));
+          }, remaining);
+        }),
+      ]);
       if (value) return value;
     } catch (error) {
+      if (timedOut) throw error;
       last = error;
+    } finally {
+      clearTimeout(timer);
     }
-    await sleep(200);
+    const wait = Math.min(200, Math.max(0, end - Date.now()));
+    if (wait > 0) await sleep(wait);
   }
   throw new Error(`timed out: ${what}${last ? ` (${last.message})` : ''}`);
 }
@@ -62,38 +77,59 @@ export async function openBrowser(root, url, options = {}) {
       `--user-data-dir=${path.join(root, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'],
     { stdio: 'ignore', env: { ...process.env, LANGUAGE: 'en_US' } },
   );
-  child.on('error', (error) => console.error(error.message));
-  const target = await until('the browser starts', async () =>
-    (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((entry) => entry.type === 'page'));
-  const socket = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    socket.onopen = resolve;
-    socket.onerror = () => reject(new Error('no connection to the browser'));
+  let spawnError;
+  child.on('error', (error) => {
+    spawnError = error;
+    console.error(error.message);
   });
-  let id = 0;
+  let socket;
   const waiting = new Map();
-  const errors = [];
-  const consoleLog = [];
-  socket.onmessage = (message) => {
-    const data = JSON.parse(message.data);
-    if (data.method === 'Runtime.exceptionThrown') errors.push(data.params.exceptionDetails.text);
-    if (data.method === 'Runtime.consoleAPICalled') {
-      consoleLog.push(data.params.args.map((arg) => arg.value ?? arg.description ?? '').join(' '));
-    }
-    if (data.method === 'Log.entryAdded') consoleLog.push(data.params.entry.text);
-    waiting.get(data.id)?.(data.result ?? {});
-    waiting.delete(data.id);
+  const rejectWaiting = (reason) => {
+    for (const entry of waiting.values()) entry.reject(new Error(reason));
+    waiting.clear();
   };
-  const send = (method, params = {}) =>
-    new Promise((resolve) => {
-      waiting.set(++id, resolve);
-      socket.send(JSON.stringify({ id, method, params }));
+  try {
+    const target = await until('the browser starts', async () => {
+      check(child.exitCode === null && child.signalCode === null && !spawnError, 'the browser ended');
+      return (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((entry) => entry.type === 'page');
     });
-  const run = async (expression) => {
-    const answer = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    check(!answer.exceptionDetails, `script failed: ${expression}`);
-    return answer.result?.value;
-  };
+    socket = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      socket.onopen = resolve;
+      socket.onerror = () => reject(new Error('no connection to the browser'));
+    });
+    let id = 0;
+    const errors = [];
+    const consoleLog = [];
+    socket.onclose = () => rejectWaiting('browser connection closed');
+    socket.onerror = () => rejectWaiting('browser connection failed');
+    socket.onmessage = (message) => {
+      const data = JSON.parse(message.data);
+      if (data.method === 'Runtime.exceptionThrown') errors.push(data.params.exceptionDetails.text);
+      if (data.method === 'Runtime.consoleAPICalled') {
+        consoleLog.push(data.params.args.map((arg) => arg.value ?? arg.description ?? '').join(' '));
+      }
+      if (data.method === 'Log.entryAdded') consoleLog.push(data.params.entry.text);
+      const pending = waiting.get(data.id);
+      if (pending) {
+        waiting.delete(data.id);
+        pending.resolve(data.result ?? {});
+      }
+    };
+    const send = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        if (socket.readyState !== WebSocket.OPEN) {
+          reject(new Error('browser connection is not open'));
+          return;
+        }
+        waiting.set(++id, { resolve, reject });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+    const run = async (expression) => {
+      const answer = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      check(!answer.exceptionDetails, `script failed: ${expression}`);
+      return answer.result?.value;
+    };
   const find = (name) => `document.querySelector('[name="${name}"]')`;
   const page = {
     errors,
@@ -152,9 +188,15 @@ export async function openBrowser(root, url, options = {}) {
       child.kill();
     },
   };
-  await send('Runtime.enable');
-  await send('Log.enable');
-  await page.size(1280, 900);
-  await send('Page.navigate', { url });
-  return page;
+    await send('Runtime.enable');
+    await send('Log.enable');
+    await page.size(1280, 900);
+    await send('Page.navigate', { url });
+    return page;
+  } catch (error) {
+    rejectWaiting(error.message);
+    socket?.close();
+    child.kill();
+    throw error;
+  }
 }

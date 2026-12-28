@@ -711,6 +711,99 @@ async fn release_unbound_session_reservation_ignores_stale_transition_version() 
 }
 
 #[tokio::test]
+async fn release_unbound_session_reservation_with_identity_requires_matching_identity_and_version() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = String::from("user-identity-release");
+    user.max_connections = 1;
+
+    let addr: SocketAddr = "127.0.0.1:55195".parse().unwrap();
+    let token = "tok-identity-release";
+    let (initial_version, stale_identity, created) = manager
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 9207,
+                provider: "provider-a",
+                stream_url: "http://localhost/live-a.ts",
+                addr: &addr,
+                client_ip: "",
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+    assert!(created);
+    let stale_version =
+        manager.mark_grace_active_with_transition_version(&user.username, token).await.expect("mark grace active");
+    assert!(stale_version > initial_version);
+    assert_eq!(manager.user_connections(&user.username).await, 1);
+
+    // Session ends and a new one with the same token reaches the same transition_version.
+    assert!(manager.terminate_session(&user.username, token).await);
+    assert_eq!(manager.user_connections(&user.username).await, 0);
+    let (_, new_identity, new_created) = manager
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 9207,
+                provider: "provider-b",
+                stream_url: "http://localhost/live-b.ts",
+                addr: &addr,
+                client_ip: "",
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            true,
+        )
+        .await;
+    assert!(new_created);
+    let new_version =
+        manager.mark_grace_active_with_transition_version(&user.username, token).await.expect("mark new grace active");
+    assert_eq!(new_version, stale_version);
+    assert_ne!(new_identity, stale_identity);
+    assert_eq!(manager.user_connections(&user.username).await, 1);
+
+    manager
+        .release_unbound_session_reservation_with_identity(
+            &user.username,
+            token,
+            Some(stale_identity),
+            Some(stale_version),
+            true,
+        )
+        .await;
+
+    let surviving = manager.get_user_session(&user.username, token).await.expect("new session stays");
+    assert_eq!(surviving.identity(), new_identity);
+    assert_eq!(manager.user_connections(&user.username).await, 1);
+
+    manager
+        .release_unbound_session_reservation_with_identity(
+            &user.username,
+            token,
+            Some(new_identity),
+            Some(new_version),
+            true,
+        )
+        .await;
+
+    assert!(manager.get_user_session(&user.username, token).await.is_none());
+    assert_eq!(manager.user_connections(&user.username).await, 0);
+}
+
+#[tokio::test]
 async fn connection_admission_for_session_evaluates_admission_for_uncounted_session() {
     // Bug: connection_admission_for_session returns Allowed for any existing session,
     // even if it's uncounted (preserved). This causes strategy evaluation to be skipped.
@@ -1519,4 +1612,75 @@ async fn streamless_candidate_uses_stored_client_ip() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].addr, addr);
     assert_eq!(candidates[0].client_ip, "203.0.113.9");
+}
+
+#[tokio::test]
+async fn release_by_identity_returns_a_kept_session_to_preserved() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "user-keep-release".to_string();
+    user.max_connections = 1;
+    let addr: SocketAddr = "127.0.0.1:55196".parse().unwrap();
+    for (token, waits_for_provider) in [("tok-keep-grace", false), ("tok-keep-pending", true)] {
+        let (_, identity, created) = manager
+            .ensure_user_session_placeholder_with_identity(
+                CreateUserSessionParams {
+                    user: &user,
+                    session_token: token,
+                    virtual_id: 9208,
+                    provider: "provider-a",
+                    stream_url: "http://localhost/movie-a.ts",
+                    addr: &addr,
+                    client_ip: "",
+                    connection_permission: UserConnectionPermission::GracePeriod,
+                    connection_kind: Some(ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                None,
+                false,
+            )
+            .await;
+        assert!(created);
+        manager
+            .media_started_flag(&user.username, token)
+            .await
+            .expect("session flag")
+            .store(true, std::sync::atomic::Ordering::Release);
+        let version = if waits_for_provider {
+            manager
+                .mark_pending_provider_with_transition_version(
+                    &user.username,
+                    token,
+                    PendingProviderReason::GraceHold,
+                    current_time_secs() + 60,
+                )
+                .await
+                .expect("pending")
+                .1
+        } else {
+            manager.mark_grace_active_with_transition_version(&user.username, token).await.expect("counted")
+        };
+        assert_eq!(manager.user_connections(&user.username).await, u32::from(!waits_for_provider));
+
+        manager
+            .release_unbound_session_reservation_with_identity(
+                &user.username,
+                token,
+                Some(identity),
+                Some(version),
+                false,
+            )
+            .await;
+
+        assert_eq!(manager.user_connections(&user.username).await, 0);
+        let kept = manager.get_user_session(&user.username, token).await.expect("kept session stays live");
+        assert_eq!(kept.lifecycle, PlaybackLifecycle::Preserved);
+        assert_eq!(kept.permission, UserConnectionPermission::Allowed);
+        assert!(kept.media_started.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(kept.provider.as_ref(), "provider-a");
+    }
 }

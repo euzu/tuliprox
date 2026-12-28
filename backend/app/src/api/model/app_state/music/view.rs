@@ -187,6 +187,41 @@ impl MusicView {
         })
     }
 
+    /// Stands in for a view that failed to build. Revision 0, so a client asks again and does not keep it.
+    fn empty_after_failure(index: Arc<MusicIndex>, visible: Arc<TargetMusicSet>) -> Arc<Self> {
+        Arc::new(Self {
+            index,
+            visible,
+            visible_tracks: Vec::new(),
+            visible_track_set: PositionSet::default(),
+            visible_albums: Vec::new(),
+            visible_album_set: PositionSet::default(),
+            visible_artist_set: PositionSet::default(),
+            albums: ViewEntries(Box::new([])),
+            artists: ViewEntries(Box::new([])),
+            dirs: ViewEntries(Box::new([])),
+            genres: Vec::new(),
+            folder_positions: Vec::new(),
+            visible_folder_ids: HashSet::new(),
+            index_groups: Vec::new(),
+            index_groups_by_folder: HashMap::new(),
+            top_levels: HashMap::new(),
+            album_search: Vec::new(),
+            track_search: Vec::new(),
+            album_names: Vec::new(),
+            revision_ms: 0,
+            songs_by_title: OnceLock::new(),
+            songs_by_artist: OnceLock::new(),
+            albums_by_recent: OnceLock::new(),
+            albums_by_name: OnceLock::new(),
+            albums_by_artist: OnceLock::new(),
+            albums_by_year: OnceLock::new(),
+            genres_by_name: OnceLock::new(),
+            genres_by_count: OnceLock::new(),
+            match_index: OnceLock::new(),
+        })
+    }
+
     /// The shared index snapshot this view reads entity data from.
     #[must_use]
     pub fn index(&self) -> &MusicIndex { &self.index }
@@ -1060,6 +1095,19 @@ impl MusicViewCache {
         index: Arc<MusicIndex>,
         set: Arc<TargetMusicSet>,
     ) -> Arc<MusicView> {
+        self.get_or_build_async_with(target, index, set, MusicView::build_with_revision).await
+    }
+
+    async fn get_or_build_async_with<F>(
+        &self,
+        target: &str,
+        index: Arc<MusicIndex>,
+        set: Arc<TargetMusicSet>,
+        builder: F,
+    ) -> Arc<MusicView>
+    where
+        F: FnOnce(Arc<MusicIndex>, Arc<TargetMusicSet>, i64) -> Arc<MusicView> + Send + 'static,
+    {
         if let Some(view) = self.cached(target, &index, &set) {
             return view;
         }
@@ -1070,20 +1118,10 @@ impl MusicViewCache {
                 view
             } else {
                 let stored_index = Arc::clone(&index);
-                let stored_set = Arc::clone(&set);
                 let revision = self.revision_for(target, &index, &set);
-                let built = match tokio::task::spawn_blocking(move || {
-                    MusicView::build_with_revision(index, set, revision)
-                })
-                .await
-                {
-                    Ok(view) => view,
-                    Err(err) => {
-                        log::warn!(
-                            "Music view build for target '{target}' failed on a blocking thread, rebuilding inline: {err}"
-                        );
-                        MusicView::build_with_revision(stored_index, stored_set, revision)
-                    }
+                let Ok(built) = tokio::task::spawn_blocking(move || builder(index, set, revision)).await else {
+                    log::error!("Music view build for target '{target}' failed on blocking thread");
+                    return MusicView::empty_after_failure(stored_index, Arc::clone(&self.empty_set));
                 };
                 self.insert_view(target, built)
             }
@@ -1891,5 +1929,28 @@ mod tests {
         assert_eq!(view.last_modified_ms(), 12_345);
         let plain = view_for(&index, &["One"]);
         assert_eq!(plain.last_modified_ms(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocking_build_failure_does_not_repeat_on_async_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let index = fixture_index();
+        let set = Arc::new(TargetMusicSet::new([track_id(&index, "One")]));
+        let cache = MusicViewCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let view = cache
+            .get_or_build_async_with("target1", Arc::clone(&index), set, move |_, _, _| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated blocking build failure");
+            })
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "failed blocking build must not repeat on async thread");
+        assert_eq!(view.visible_track_count(), 0);
+        assert_eq!(view.last_modified_ms(), 0);
+        assert_eq!(cache.cached_views(), 0);
     }
 }

@@ -1134,7 +1134,9 @@ impl InputWorker {
                     if self.pending_tasks.is_empty()
                         && self.receiver.is_empty()
                         && self.scheduled_requeues.is_empty()
+                        && MetadataUpdateManager::close_pending_task_count(&self.pending_task_count)
                     {
+                        self.receiver.close();
                         return None;
                     }
                 }

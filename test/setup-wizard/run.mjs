@@ -46,6 +46,10 @@ async function startProvider() {
   return { url: `http://127.0.0.1:${server.address().port}`, requests, close: () => server.close() };
 }
 
+function isRunning(child) {
+  return Boolean(child?.pid) && child.exitCode === null && child.signalCode === null;
+}
+
 async function startServer(root) {
   const home = path.join(root, 'home');
   const config = path.join(home, 'config');
@@ -53,13 +57,22 @@ async function startServer(root) {
   fs.symlinkSync(webDir, path.join(home, 'web'));
   const log = fs.openSync(path.join(root, 'server.log'), 'w');
   const child = spawn(binary, ['-s', '-H', home, '-p', config], { cwd: home, stdio: ['ignore', log, log] });
-  child.on('error', (error) => console.error(error.message));
-  const url = 'http://127.0.0.1:8901';
-  await until('the setup server answers', async () => {
-    check(child.exitCode === null, 'the server ended');
-    return (await (await fetch(`${url}/healthcheck`)).json()).status === 'setup';
+  let spawnError;
+  child.on('error', (error) => {
+    spawnError = error;
+    console.error(error.message);
   });
-  return { url, config, child };
+  const url = 'http://127.0.0.1:8901';
+  try {
+    await until('the setup server answers', async () => {
+      check(isRunning(child) && !spawnError, 'the server ended');
+      return (await (await fetch(`${url}/healthcheck`)).json()).status === 'setup';
+    });
+    return { url, config, child };
+  } catch (error) {
+    await stop(child);
+    throw error;
+  }
 }
 
 async function fillAdministrator(page) {
@@ -77,10 +90,13 @@ async function testSource(page, provider, expected) {
 }
 
 async function easyMode(root) {
-  const provider = await startProvider();
-  const server = await startServer(root);
-  const page = await openBrowser(root, server.url, { shotDir });
+  let provider;
+  let server;
+  let page;
   try {
+    provider = await startProvider();
+    server = await startServer(root);
+    page = await openBrowser(root, server.url, { shotDir });
     await fillAdministrator(page);
     await page.shot('easy-1-welcome');
     await page.click('setup_welcome_next');
@@ -135,7 +151,7 @@ async function easyMode(root) {
     const stream = list.split('\n').map((line) => line.trim()).find((line) => line.startsWith('http'));
     const played = await (await fetch(stream)).text();
     check(played.startsWith(STREAM), 'the channel plays');
-    check(server.child.exitCode === null, 'the server keeps running');
+    check(isRunning(server.child), 'the server keeps running');
 
     await page.click('setup_finish_open_web_ui');
     await until('the login page opens', () => page.run(`!!document.querySelector('input[type="password"]')
@@ -143,16 +159,18 @@ async function easyMode(root) {
     await page.shot('easy-6-login');
     check(page.errors.length === 0, `errors on the page: ${page.errors.join(', ')}`);
   } finally {
-    page.close();
-    await stop(server.child);
-    provider.close();
+    page?.close();
+    await stop(server?.child);
+    provider?.close();
   }
 }
 
 async function expertMode(root) {
-  const server = await startServer(root);
-  const page = await openBrowser(root, server.url, { shotDir });
+  let server;
+  let page;
   try {
+    server = await startServer(root);
+    page = await openBrowser(root, server.url, { shotDir });
     await page.click('setup_mode_expert');
     await fillAdministrator(page);
     await page.click('setup_welcome_next');
@@ -172,13 +190,13 @@ async function expertMode(root) {
     check(seen.length === 19, `19 steps expected, got ${seen.length}: ${seen.join(', ')}`);
     check(page.errors.length === 0, `errors on the page: ${page.errors.join(', ')}`);
   } finally {
-    page.close();
-    await stop(server.child);
+    page?.close();
+    await stop(server?.child);
   }
 }
 
 async function stop(child) {
-  if (child.exitCode !== null) return;
+  if (!isRunning(child)) return;
   const ended = new Promise((resolve) => child.once('exit', resolve));
   child.kill('SIGTERM');
   const timer = setTimeout(() => child.kill('SIGKILL'), 10000);

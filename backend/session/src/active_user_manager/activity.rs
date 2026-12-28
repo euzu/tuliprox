@@ -92,7 +92,9 @@ impl ActiveUserManager {
         playback_id: Option<&str>,
     ) -> String {
         // Without a fence no refresh is ever rejected; the session token is returned either way.
-        self.create_user_session_inner(request, None, playback_id).await.map_or_else(|token| token, |(token, _)| token)
+        self.create_user_session_inner(request, None, playback_id)
+            .await
+            .map_or_else(|token| token, |(token, _, _)| token)
     }
 
     /// Creates a session, or refreshes the existing one with `session_token`, and returns its token.
@@ -108,7 +110,7 @@ impl ActiveUserManager {
         &self,
         request: CreateUserSessionParams<'_>,
         fence: Option<(SessionIdentity, Option<&MemberBinding>)>,
-    ) -> Option<(String, SessionIdentity)> {
+    ) -> Option<(String, SessionIdentity, u64)> {
         self.create_user_session_checked_with_playback_id(request, fence, None).await
     }
 
@@ -117,7 +119,7 @@ impl ActiveUserManager {
         request: CreateUserSessionParams<'_>,
         fence: Option<(SessionIdentity, Option<&MemberBinding>)>,
         playback_id: Option<&str>,
-    ) -> Option<(String, SessionIdentity)> {
+    ) -> Option<(String, SessionIdentity, u64)> {
         self.create_user_session_inner(request, fence, playback_id).await.ok()
     }
 
@@ -132,7 +134,7 @@ impl ActiveUserManager {
         request: CreateUserSessionParams<'_>,
         fence: Option<(SessionIdentity, Option<&MemberBinding>)>,
         playback_id: Option<&str>,
-    ) -> Result<(String, SessionIdentity), String> {
+    ) -> Result<(String, SessionIdentity, u64), String> {
         let CreateUserSessionParams {
             user,
             session_token,
@@ -233,7 +235,7 @@ impl ActiveUserManager {
                 }
                 Self::update_session_admission(session, connection_permission, connection_kind);
                 debug_if_enabled!("Using session for user {} with url: {}", user.username, stream_log_value());
-                return Ok((session.token.clone(), session.identity()));
+                return Ok((session.token.clone(), session.identity(), session.transition_version));
             }
         }
         if let Some(token) = rejected_token {
@@ -284,12 +286,13 @@ impl ActiveUserManager {
         });
         let token = session.token.clone();
         let identity = session.identity();
+        let version = session.transition_version;
         let dropped_tokens = connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, &username);
         user_connections.prune_tp_bindings_for_removed(&username, &dropped_tokens, &[]);
         drop(user_connections);
         self.log_divergence_snapshot(divergence_snapshot).await;
-        Ok((token, identity))
+        Ok((token, identity, version))
     }
 
     pub async fn touch_socket_activity(&self, addr: &SocketAddr) {
@@ -548,8 +551,9 @@ impl ActiveUserManager {
 
     /// Atomically binds the failover group member and updates the session's provider + stream URL
     /// under a single write lock when the session still matches `expected_identity` (both
-    /// `incarnation` and `binding_generation`). Returns the updated identity, or `None` without
-    /// changing any state when the session is ended, missing, or its identity already differs.
+    /// `incarnation` and `binding_generation`). Returns the updated identity and transition
+    /// version read under that lock, or `None` without changing any state when the session is
+    /// ended, missing, or its identity already differs.
     pub async fn bind_member_and_provider_with_identity(
         &self,
         username: &str,
@@ -558,7 +562,7 @@ impl ActiveUserManager {
         provider: Arc<str>,
         stream_url: Arc<str>,
         expected_identity: SessionIdentity,
-    ) -> Option<SessionIdentity> {
+    ) -> Option<(SessionIdentity, u64)> {
         let mut user_connections = self.write_connections().await;
         if user_connections.is_token_ended(token) {
             return None;
@@ -570,7 +574,10 @@ impl ActiveUserManager {
             }
         }
         Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url);
-        self.apply_member_binding(&mut user_connections, username, token, binding)
+        let updated_identity = self.apply_member_binding(&mut user_connections, username, token, binding)?;
+        let updated_version =
+            user_connections.by_key.get(username)?.sessions.iter().find(|s| s.token == token)?.transition_version;
+        Some((updated_identity, updated_version))
     }
 
     fn apply_member_binding(
@@ -1404,7 +1411,7 @@ mod tests {
                 Some((current, Some(&binding_b))),
             )
             .await;
-        let (out_token, out_identity) = outcome.expect("a matching fence must apply the refresh");
+        let (out_token, out_identity, _) = outcome.expect("a matching fence must apply the refresh");
         assert_eq!(out_token, token);
         let session = manager.get_and_update_user_session(&user.username, &token).await.expect("session");
         assert_eq!(session.provider, "prov-c".intern());

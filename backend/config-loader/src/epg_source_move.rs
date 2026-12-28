@@ -66,6 +66,10 @@ pub async fn move_epg_sources_in_file(config: &ConfigDto, home_path: &str, sourc
         warn!("auto_write_config_files is off, the EPG sources of the inputs were not moved to epg_sources");
         return false;
     }
+    if !crate::file_is_writable(Path::new(sources_file)).await {
+        warn!("{sources_file} is read-only, the EPG sources of the inputs were not moved to epg_sources");
+        return false;
+    }
     let mut runtime = Config::from(config);
     runtime.prepare_directories(home_path);
     let backup_dir = runtime.get_backup_dir();
@@ -525,5 +529,29 @@ sources: []
         assert_eq!(copies.len(), 1);
         assert_eq!(std::fs::read_to_string(&copies[0]).expect("copy"), SOURCES);
         assert!(!move_epg_sources_in_file(&config, &home, &file).await, "the second start changes nothing");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_file_in_writable_dir_stays_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.yml");
+        let home = dir.path().to_string_lossy().into_owned();
+        let backup = dir.path().join("data").join("backup");
+        std::fs::write(&path, SOURCES).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("read only file");
+        let modified = std::fs::metadata(&path).expect("metadata").modified().expect("modified");
+        let config =
+            ConfigDto { storage_dir: Some("data".to_string()), auto_write_config_files: true, ..ConfigDto::default() };
+        let written = move_epg_sources_in_file(&config, &home, &path.to_string_lossy()).await;
+        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        let after_modified = std::fs::metadata(&path).expect("metadata").modified().expect("modified");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("writable file");
+        assert!(!written);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), SOURCES);
+        assert_eq!(mode, 0o444);
+        assert_eq!(after_modified, modified);
+        assert!(!backup.exists());
     }
 }

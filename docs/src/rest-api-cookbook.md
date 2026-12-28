@@ -303,7 +303,7 @@ Notes:
   and cache cleanup). An enabled input that fails (due to a network error, HTTP error, refused
   account, empty response or quality gate) never empties a target: the replacing run fails and old
   data remains active. Only a forced update, which skips the quality gate, accepts an empty response
-  as the new content.
+  as the new content, and not for M3U inputs: an empty M3U playlist always keeps the old data.
 
 ## Example 10: Preview a Stalker live input in the Web UI playlist API
 

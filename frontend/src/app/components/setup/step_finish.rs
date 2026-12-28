@@ -18,9 +18,11 @@ use crate::{
     i18n::use_translation,
     services::{SetupCompleteRequestDto, SetupWebUserCredentialDto},
 };
+use futures::future::{select, Either};
 use gloo_timers::future::TimeoutFuture;
 use log::warn;
 use shared::model::SourcesConfigDto;
+use std::{cell::RefCell, future::Future, pin::pin, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
 const LABEL_SETUP_FINISH: &str = "SETUP.LABEL.FINISH_SETUP";
@@ -31,6 +33,7 @@ const LABEL_SETUP_SUBMITTING: &str = "SETUP.LABEL.SUBMITTING";
 const MSG_SETUP_COMPLETE_SUCCESS: &str = "SETUP.MSG.COMPLETE_SUCCESS";
 const HEALTHCHECK_ATTEMPTS: u32 = 60;
 const HEALTHCHECK_DELAY_MS: u32 = 1000;
+const HEALTHCHECK_REQUEST_TIMEOUT_MS: u32 = 2000;
 
 /// What stands after the save, while the same process restarts as the normal server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,25 +186,16 @@ pub fn FinishStep() -> Html {
                                     let poll = poll.clone();
                                     let poll_cancelled = poll_cancelled.clone();
                                     spawn_local(async move {
-                                        for _ in 0..HEALTHCHECK_ATTEMPTS {
-                                            if *poll_cancelled.borrow() {
-                                                return;
-                                            }
-                                            if let Ok(status) = services.setup.healthcheck_status(&url).await {
-                                                if status == "ok" {
-                                                    if !*poll_cancelled.borrow() {
-                                                        poll.set(FinishPoll::Ready);
-                                                    }
-                                                    return;
-                                                }
-                                            }
-                                            if *poll_cancelled.borrow() {
-                                                return;
-                                            }
-                                            TimeoutFuture::new(HEALTHCHECK_DELAY_MS).await;
-                                        }
-                                        if !*poll_cancelled.borrow() {
-                                            poll.set(FinishPoll::TimedOut);
+                                        let next = poll_healthcheck_until_ready(
+                                            HEALTHCHECK_ATTEMPTS,
+                                            &poll_cancelled,
+                                            || services.setup.healthcheck_status(&url),
+                                            || TimeoutFuture::new(HEALTHCHECK_REQUEST_TIMEOUT_MS),
+                                            || TimeoutFuture::new(HEALTHCHECK_DELAY_MS),
+                                        )
+                                        .await;
+                                        if let Some(next) = next {
+                                            poll.set(next);
                                         }
                                     });
                                 }
@@ -398,5 +392,80 @@ pub fn FinishStep() -> Html {
                 </div>
             </Card>
         </div>
+    }
+}
+
+async fn poll_healthcheck_until_ready<P, PFut, E, T, TFut, D, DFut>(
+    attempts: u32,
+    cancelled: &Rc<RefCell<bool>>,
+    mut probe: P,
+    mut request_timeout: T,
+    mut delay: D,
+) -> Option<FinishPoll>
+where
+    P: FnMut() -> PFut,
+    PFut: Future<Output = Result<String, E>>,
+    T: FnMut() -> TFut,
+    TFut: Future<Output = ()>,
+    D: FnMut() -> DFut,
+    DFut: Future<Output = ()>,
+{
+    for _ in 0..attempts {
+        if *cancelled.borrow() {
+            return None;
+        }
+        if let Either::Left((Ok(status), _)) = select(pin!(probe()), pin!(request_timeout())).await {
+            if status == "ok" {
+                return (!*cancelled.borrow()).then_some(FinishPoll::Ready);
+            }
+        }
+        if *cancelled.borrow() {
+            return None;
+        }
+        delay().await;
+    }
+    (!*cancelled.borrow()).then_some(FinishPoll::TimedOut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{poll_healthcheck_until_ready, FinishPoll};
+    use futures::{executor::LocalPool, future::pending, task::LocalSpawnExt};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    #[test]
+    fn hung_healthcheck_request_times_out_instead_of_hanging() {
+        use futures::FutureExt;
+
+        let cancelled = Rc::new(RefCell::new(false));
+        let probes = Rc::new(Cell::new(0_u32));
+        let mut pool = LocalPool::new();
+        let handle = pool
+            .spawner()
+            .spawn_local_with_handle({
+                let cancelled = Rc::clone(&cancelled);
+                let probes = Rc::clone(&probes);
+                async move {
+                    poll_healthcheck_until_ready(
+                        2,
+                        &cancelled,
+                        move || {
+                            probes.set(probes.get() + 1);
+                            pending::<Result<String, ()>>()
+                        },
+                        || std::future::ready(()),
+                        || std::future::ready(()),
+                    )
+                    .await
+                }
+            })
+            .expect("spawn poll");
+
+        pool.run_until_stalled();
+        assert_eq!(probes.get(), 2, "hung probe must time out and advance all attempts");
+        assert_eq!(handle.now_or_never(), Some(Some(FinishPoll::TimedOut)));
     }
 }

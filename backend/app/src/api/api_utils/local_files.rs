@@ -337,7 +337,7 @@ async fn register_local_file_session(
         let _ = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
         return Ok(None);
     };
-    let Some((_, refreshed_identity)) = app_state
+    let Some((_, refreshed_identity, _)) = app_state
         .active_users
         .create_user_session_checked_with_playback_id(session_params, Some((identity, None)), playback_id)
         .await

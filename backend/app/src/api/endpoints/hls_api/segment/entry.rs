@@ -827,7 +827,7 @@ async fn refresh_pinned_hls_session(
             Some((session.identity(), session.member_binding.as_ref())),
         )
         .await;
-    let Some((session_token, post_refresh_identity)) = session_refresh else {
+    let Some((session_token, post_refresh_identity, _)) = session_refresh else {
         debug_if_enabled!(
             "HLS session {} changed while resolving pinned provider {}; retrying",
             tuliprox_core::model::session_token_for_log(&session.token),
