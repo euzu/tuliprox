@@ -518,7 +518,6 @@ struct DerivedReservationGuard {
     session_token: String,
     session_fence: SharedJoinSessionFence,
     armed: bool,
-    remove_session_if_unbound: bool,
     transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -535,6 +534,7 @@ impl DerivedReservationGuard {
         let session_fence = SharedJoinSessionFence {
             identity: activation.placeholder_identity,
             version: activation.placeholder_transition_version,
+            created: activation.placeholder_created,
         };
         let armed = !keep_session && session_fence.identity.is_some() && session_fence.version.is_some();
         Self {
@@ -543,7 +543,6 @@ impl DerivedReservationGuard {
             session_token: session_token.to_string(),
             session_fence,
             armed,
-            remove_session_if_unbound: activation.placeholder_created,
             transition_guard: Some(transition_guard),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
@@ -553,7 +552,7 @@ impl DerivedReservationGuard {
         self.session_fence.identity = Some(identity);
         self.session_fence.version = Some(version);
         self.armed = true;
-        self.remove_session_if_unbound = true;
+        self.session_fence.created = true;
     }
 
     fn update_if_armed(&mut self, identity: tuliprox_session::SessionIdentity, version: u64) {
@@ -582,7 +581,7 @@ impl Drop for DerivedReservationGuard {
         let active_users = Arc::clone(&self.active_users);
         let username = std::mem::take(&mut self.username);
         let session_token = std::mem::take(&mut self.session_token);
-        let remove_session_if_unbound = self.remove_session_if_unbound;
+        let remove_session_if_unbound = self.session_fence.created;
         let transition_guard = self.transition_guard.take();
         handle.spawn(async move {
             let _transition_guard = transition_guard;

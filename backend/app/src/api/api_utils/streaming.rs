@@ -1303,6 +1303,26 @@ pub(crate) fn get_hls_playback_ttl_secs(app_state: &Arc<AppState>, kind: Playbac
 pub(super) struct SharedJoinSessionFence {
     pub(super) identity: Option<tuliprox_session::SessionIdentity>,
     pub(super) version: Option<u64>,
+    /// This request created the session. An adopted one stays when the request fails.
+    pub(super) created: bool,
+}
+
+impl SharedJoinSessionFence {
+    async fn release(&self, app_state: &Arc<AppState>, username: &str, session_token: &str, keep_session: bool) {
+        if keep_session {
+            return;
+        }
+        app_state
+            .active_users
+            .release_unbound_session_reservation_with_identity(
+                username,
+                session_token,
+                self.identity,
+                self.version,
+                self.created,
+            )
+            .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1345,14 +1365,7 @@ pub(super) async fn try_shared_stream_response_if_any(
         Ok(Some(subscription)) => subscription,
         Ok(None) => return None,
         Err(reason) => {
-            super::provider_acquire::release_unbound_unless_kept(
-                app_state,
-                &user.username,
-                session_token,
-                session_fence.version,
-                keep_session,
-            )
-            .await;
+            session_fence.release(app_state, &user.username, session_token, keep_session).await;
             return Some(stream_admission_rejected_response(reason.into(), &user.username));
         }
     };
@@ -1387,9 +1400,6 @@ pub(super) async fn try_shared_stream_response_if_any(
             connection_kind: Some(connection_kind),
             socket_bound,
         };
-        // Only the activation of this request sets a version. Without one the session was there before
-        // and stays when the join fails, although the refresh below reports a version for it.
-        let remove_on_failure = session_fence.version.is_some();
         if let Some(identity) = session_fence.identity {
             let refreshed = if let Some(expected_binding) =
                 app_state.active_users.session_member_binding_if_current(&user.username, session_token, identity).await
@@ -1465,18 +1475,7 @@ pub(super) async fn try_shared_stream_response_if_any(
                 outcome
             }
             Err(error) => {
-                if !keep_session {
-                    app_state
-                        .active_users
-                        .release_unbound_session_reservation_with_identity(
-                            &user.username,
-                            session_token,
-                            session_fence.identity,
-                            session_fence.version,
-                            remove_on_failure,
-                        )
-                        .await;
-                }
+                session_fence.release(app_state, &user.username, session_token, keep_session).await;
                 return Some(stream_admission_rejected_response(error, &user.username));
             }
         };

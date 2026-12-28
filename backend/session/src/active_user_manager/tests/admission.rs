@@ -1615,7 +1615,7 @@ async fn streamless_candidate_uses_stored_client_ip() {
 }
 
 #[tokio::test]
-async fn fenced_keep_release_returns_counted_session_to_preserved() {
+async fn release_by_identity_returns_a_kept_session_to_preserved() {
     let config = Config::default();
     let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
     let event_manager = Arc::new(EventManager::new());
@@ -1625,41 +1625,62 @@ async fn fenced_keep_release_returns_counted_session_to_preserved() {
     user.username = "user-keep-release".to_string();
     user.max_connections = 1;
     let addr: SocketAddr = "127.0.0.1:55196".parse().unwrap();
-    let token = "tok-keep-release";
-    let (_, identity, created) = manager
-        .ensure_user_session_placeholder_with_identity(
-            CreateUserSessionParams {
-                user: &user,
-                session_token: token,
-                virtual_id: 9208,
-                provider: "provider-a",
-                stream_url: "http://localhost/movie-a.ts",
-                addr: &addr,
-                client_ip: "",
-                connection_permission: UserConnectionPermission::Allowed,
-                connection_kind: Some(ConnectionKind::Normal),
-                socket_bound: false,
-            },
-            None,
-            false,
-        )
-        .await;
-    assert!(created);
-    manager
-        .media_started_flag(&user.username, token)
-        .await
-        .expect("session flag")
-        .store(true, std::sync::atomic::Ordering::Release);
-    let version = manager.mark_grace_active_with_transition_version(&user.username, token).await.expect("counted");
-    assert_eq!(manager.user_connections(&user.username).await, 1);
+    for (token, waits_for_provider) in [("tok-keep-grace", false), ("tok-keep-pending", true)] {
+        let (_, identity, created) = manager
+            .ensure_user_session_placeholder_with_identity(
+                CreateUserSessionParams {
+                    user: &user,
+                    session_token: token,
+                    virtual_id: 9208,
+                    provider: "provider-a",
+                    stream_url: "http://localhost/movie-a.ts",
+                    addr: &addr,
+                    client_ip: "",
+                    connection_permission: UserConnectionPermission::GracePeriod,
+                    connection_kind: Some(ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                None,
+                false,
+            )
+            .await;
+        assert!(created);
+        manager
+            .media_started_flag(&user.username, token)
+            .await
+            .expect("session flag")
+            .store(true, std::sync::atomic::Ordering::Release);
+        let version = if waits_for_provider {
+            manager
+                .mark_pending_provider_with_transition_version(
+                    &user.username,
+                    token,
+                    PendingProviderReason::GraceHold,
+                    current_time_secs() + 60,
+                )
+                .await
+                .expect("pending")
+                .1
+        } else {
+            manager.mark_grace_active_with_transition_version(&user.username, token).await.expect("counted")
+        };
+        assert_eq!(manager.user_connections(&user.username).await, u32::from(!waits_for_provider));
 
-    manager
-        .release_unbound_session_reservation_with_identity(&user.username, token, Some(identity), Some(version), false)
-        .await;
+        manager
+            .release_unbound_session_reservation_with_identity(
+                &user.username,
+                token,
+                Some(identity),
+                Some(version),
+                false,
+            )
+            .await;
 
-    assert_eq!(manager.user_connections(&user.username).await, 0);
-    let kept = manager.get_user_session(&user.username, token).await.expect("kept session stays live");
-    assert_eq!(kept.lifecycle, PlaybackLifecycle::Preserved);
-    assert!(kept.media_started.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(kept.provider.as_ref(), "provider-a");
+        assert_eq!(manager.user_connections(&user.username).await, 0);
+        let kept = manager.get_user_session(&user.username, token).await.expect("kept session stays live");
+        assert_eq!(kept.lifecycle, PlaybackLifecycle::Preserved);
+        assert_eq!(kept.permission, UserConnectionPermission::Allowed);
+        assert!(kept.media_started.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(kept.provider.as_ref(), "provider-a");
+    }
 }

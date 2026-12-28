@@ -1174,20 +1174,20 @@ impl ActiveUserManager {
                 return None;
             }
 
-            let mut connection_changed = false;
-            if connection_data.sessions[session_index].lifecycle.is_counted() {
-                let kind = connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal);
+            let connection_changed = session.lifecycle.is_counted();
+            let waits_for_provider = matches!(session.lifecycle, PlaybackLifecycle::PendingProvider { .. });
+            if connection_changed {
+                let kind = session.connection_kind.unwrap_or(ConnectionKind::Normal);
                 connection_data.decrement_kind(kind);
-                // A fenced release that keeps the session only gives back
-                // this request's counted reservation. The session returns
-                // to Preserved, the state a finished stream leaves behind,
-                // so the next request can still fence on it as live.
-                if expected_identity.is_some() && !remove_session_if_unbound {
+            }
+            // A release by identity that keeps the session gives back only what this request added.
+            // The session returns to the state a finished stream leaves behind.
+            if expected_identity.is_some() && !remove_session_if_unbound {
+                if connection_changed || waits_for_provider {
                     connection_data.sessions[session_index].preserve_on_release();
-                } else {
-                    connection_data.sessions[session_index].expire();
                 }
-                connection_changed = true;
+            } else if connection_changed {
+                connection_data.sessions[session_index].expire();
             }
             connection_data.sessions[session_index].transition_version =
                 connection_data.sessions[session_index].transition_version.saturating_add(1);

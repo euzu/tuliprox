@@ -1133,7 +1133,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
     let bound_identity =
         app_state.active_users.session_identity(&user.username, bound_token).await.expect("bound session identity");
 
-    let mut bound_fence = SharedJoinSessionFence { identity: Some(bound_identity), version: Some(2) };
+    let mut bound_fence = SharedJoinSessionFence { identity: Some(bound_identity), version: Some(2), created: false };
     let bound_resp = super::try_shared_stream_response_if_any(
         &app_state,
         stream_url,
@@ -1181,7 +1181,8 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
             false,
         )
         .await;
-    let mut unbound_fence = SharedJoinSessionFence { identity: Some(unbound_identity), version: Some(unbound_ver) };
+    let mut unbound_fence =
+        SharedJoinSessionFence { identity: Some(unbound_identity), version: Some(unbound_ver), created: true };
     let unbound_resp = super::try_shared_stream_response_if_any(
         &app_state,
         stream_url,
@@ -1236,7 +1237,8 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
     };
     app_state.active_users.bind_member(&user.username, stale_token, binding_b.clone()).await;
 
-    let mut stale_fence = SharedJoinSessionFence { identity: Some(stale_identity), version: Some(stale_ver) };
+    let mut stale_fence =
+        SharedJoinSessionFence { identity: Some(stale_identity), version: Some(stale_ver), created: true };
     let stale_resp = super::try_shared_stream_response_if_any(
         &app_state,
         stream_url,
@@ -1305,7 +1307,7 @@ async fn refused_shared_join_releases_the_reservation_but_not_for_a_head_probe()
     let before = version().await.expect("session");
 
     for (is_head, expected_version) in [(true, before), (false, before + 1)] {
-        let mut refused_fence = SharedJoinSessionFence { identity: None, version: None };
+        let mut refused_fence = SharedJoinSessionFence { identity: None, version: None, created: false };
         let response = super::try_shared_stream_response_if_any(
             &app_state,
             stream_url,
@@ -1364,7 +1366,7 @@ async fn shared_join_registration_failure_removes_only_a_session_of_this_request
     let addr: SocketAddr = "127.0.0.1:55181".parse().unwrap_or_else(|_| unreachable!());
     for (token, activated_here) in [("tok-refresh-join", true), ("tok-refresh-adopted", false)] {
         app_state.active_users.add_connection(&addr).await;
-        let (version, _, created) = app_state
+        let (_, _, created) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(
                 crate::api::model::CreateUserSessionParams {
@@ -1384,12 +1386,17 @@ async fn shared_join_registration_failure_removes_only_a_session_of_this_request
             )
             .await;
         assert!(created);
-        assert_eq!(app_state.active_users.user_connections(&user.username).await, 0);
+        let version = app_state
+            .active_users
+            .mark_grace_active_with_transition_version(&user.username, token)
+            .await
+            .expect("counted session");
+        assert_eq!(app_state.active_users.user_connections(&user.username).await, 1);
         // The ended token makes the client stream registration fail while the
         // unfenced session refresh still raises the transition version.
         app_state.active_users.mark_session_ended(token).await;
 
-        let mut fence = SharedJoinSessionFence { identity: None, version: activated_here.then_some(version) };
+        let mut fence = SharedJoinSessionFence { identity: None, version: Some(version), created: activated_here };
         let response = super::try_shared_stream_response_if_any(
             &app_state,
             stream_url,
