@@ -18,6 +18,7 @@ use crate::{
     cache,
     filler::event::{EventFillerConfig, EventFillerGenerator, EventFillerInput, EventFillerOptions},
     lifecycle::{identity::FeedSide, timing::segment_start_unix, FeedLabelStyle, PlannedChannel},
+    matching::classifier::FeedSide as ClassifierFeedSide,
     model::{Event, StatusState, Team},
     settings::PluginTemplates,
     templates::{
@@ -52,6 +53,13 @@ pub const INVENTORY_BUDGET_SECS: i64 = 1;
 pub const MAX_CHANNELS: usize = 10_000;
 /// The host caps one binding at 200,000 programmes.
 pub const MAX_PROGRAMMES: usize = 200_000;
+
+pub(crate) fn lifecycle_side(side: Option<ClassifierFeedSide>) -> Option<FeedSide> {
+    side.map(|side| match side {
+        ClassifierFeedSide::Home => FeedSide::Home,
+        ClassifierFeedSide::Away => FeedSide::Away,
+    })
+}
 
 /// The local day keys the pipeline reads: `today-1 ..= today+days_ahead`, plus
 /// one day beyond each end.

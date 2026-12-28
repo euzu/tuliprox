@@ -20,17 +20,14 @@
 //! once per pass, not per call, so the matcher cache ages by passes.
 
 use super::{
-    by_league, cached_pool, feed_terms_fingerprint, settings_fingerprint, window_days, INVENTORY_BUDGET_SECS,
-    MATCH_BUDGET_SECS, MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
+    by_league, cached_pool, feed_terms_fingerprint, lifecycle_side, settings_fingerprint, window_days,
+    INVENTORY_BUDGET_SECS, MATCH_BUDGET_SECS, MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
 };
 use crate::{
     cache,
-    lifecycle::{
-        identity::{event_identity_text, FeedSide as LifecycleFeedSide},
-        KeywordSet,
-    },
+    lifecycle::{identity::event_identity_text, KeywordSet},
     matching::{
-        classifier::{ClassifiedStream, FeedSide as ClassifierFeedSide},
+        classifier::ClassifiedStream,
         detection::DetectionKeywords,
         feed::resolve_event_feed_side,
         matcher::{MatcherConfig, StreamMatcher},
@@ -183,13 +180,6 @@ fn reason_of(outcome: &MatchOutcome) -> Option<String> {
         .map(|reason| reason.as_str().to_string())
         .or_else(|| outcome.failed_reason.map(|reason| reason.as_str().to_string()))
         .or_else(|| outcome.excluded_reason.map(|reason| reason.as_str().to_string()))
-}
-
-fn lifecycle_side(side: Option<ClassifierFeedSide>) -> Option<LifecycleFeedSide> {
-    side.map(|side| match side {
-        ClassifierFeedSide::Home => LifecycleFeedSide::Home,
-        ClassifierFeedSide::Away => LifecycleFeedSide::Away,
-    })
 }
 
 /// What `build_record` reads besides the stream and its outcomes.

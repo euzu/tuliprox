@@ -644,6 +644,50 @@ fn custom_feed_team_strips_the_mark_and_yields_to_a_badge() {
 }
 
 #[test]
+fn custom_feed_team_surrounding_context_pattern_keeps_the_matchup() {
+    for pattern in [
+        r"^NBA League Pass \d+:\s*.+\s+vs\s+.+\s+\((?P<feed_team>[A-Za-z]+)\s+In-Arena\)",
+        r"Thunder\s*\((?P<feed_team>[A-Za-z]+)\s+In-Arena\)",
+    ] {
+        let config = CustomRegexConfig::default().with_feed_team(pattern);
+        let options = ClassifyOptions::new(reference_day()).with_custom_regex(&config);
+        let stream = if pattern.starts_with('^') {
+            "NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena)"
+        } else {
+            "Rockets vs Thunder (Rockets In-Arena)"
+        };
+        let result = classify_stream(stream, &options);
+        assert_eq!(result.category, StreamCategory::TeamVsTeam, "{pattern}: {result:?}");
+        assert_eq!(result.team1.as_deref(), Some("Rockets"), "{pattern}");
+        assert!(result.team2.as_deref().is_some_and(|team| team.starts_with("Thunder")), "{pattern}: {result:?}");
+        assert_eq!(result.feed_team_hint.as_deref(), Some("Rockets"), "{pattern}");
+    }
+
+    let config = CustomRegexConfig::default().with_feed_team(r"\((?P<feed_team>[A-Za-z]+) In-Arena\)");
+    let options = ClassifyOptions::new(reference_day()).with_custom_regex(&config);
+    let result = classify_stream("Rockets vs Thunder (Thunder In-Arena)", &options);
+    assert_eq!(result.category, StreamCategory::TeamVsTeam);
+    assert_eq!(result.feed_team_hint.as_deref(), Some("Thunder"));
+    assert!(!result.feed_text.contains("(Thunder In-Arena)"), "{}", result.feed_text);
+    assert!(!result.feed_text.contains("In-Arena"), "{}", result.feed_text);
+}
+
+#[test]
+fn custom_feed_team_pattern_that_deletes_the_first_matchup_keeps_the_original_matchup() {
+    let config = CustomRegexConfig::default().with_feed_team(r"^(?P<feed_team>Rockets) vs Thunder\s*/");
+    let options = ClassifyOptions::new(reference_day()).with_custom_regex(&config);
+    let result = classify_stream("Rockets vs Thunder / Lakers vs Celtics", &options);
+    assert_eq!(result.category, StreamCategory::TeamVsTeam);
+    assert_eq!(result.team1.as_deref(), Some("Rockets"));
+    assert!(
+        result.team2.as_deref().is_some_and(|team| team.starts_with("Thunder")),
+        "team2 must start with Thunder, got {:?}",
+        result.team2
+    );
+    assert_eq!(result.feed_team_hint.as_deref(), Some("Rockets"));
+}
+
+#[test]
 fn custom_feed_team_falls_back_to_the_stream_name() {
     // The pattern references date text the normalized text masks out.
     let config = CustomRegexConfig::default().with_feed_team(r"(?P<feed_team>Rockets) vs Thunder @ 27 Dec");

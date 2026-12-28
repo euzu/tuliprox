@@ -571,10 +571,39 @@ pub fn extract_feed_team_with_custom_regex(text: &str, config: &CustomRegexConfi
     extract_feed_team_from_caps(&found)
 }
 
+fn same_or_trimmed_side(before: Option<&str>, after: Option<&str>) -> bool {
+    match (before, after) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(before), Some(after)) => {
+            let before_norm = normalizer::normalize_for_matching(before);
+            let after_norm = normalizer::normalize_for_matching(after);
+            let before_tokens: Vec<&str> = before_norm.split_whitespace().collect();
+            let after_tokens: Vec<&str> = after_norm.split_whitespace().collect();
+            !after_tokens.is_empty() && after_tokens.iter().all(|token| before_tokens.contains(token))
+        }
+    }
+}
+
+fn matchup_preserved(before: &str, after: &str, keywords: &DetectionKeywords) -> bool {
+    if after.trim().is_empty() {
+        return false;
+    }
+    if let Some((sep_b, pos_b)) = find_game_separator(before, keywords) {
+        let Some((sep_a, pos_a)) = find_game_separator(after, keywords) else { return false };
+        let (b1, b2) = extract_teams_from_separator(before, &sep_b, pos_b, keywords);
+        let (a1, a2) = extract_teams_from_separator(after, &sep_a, pos_a, keywords);
+        return same_or_trimmed_side(b1.as_deref(), a1.as_deref())
+            && same_or_trimmed_side(b2.as_deref(), a2.as_deref());
+    }
+    true
+}
+
 fn detect_and_strip_custom_feed_team(
     text: &str,
     stream_name: &str,
     config: &CustomRegexConfig,
+    keywords: &DetectionKeywords,
 ) -> (String, Option<String>) {
     if let Some(pattern) = config.feed_team_pattern() {
         if let Some(found) = captures(pattern, text) {
@@ -585,7 +614,11 @@ fn detect_and_strip_custom_feed_team(
                         text.get(..whole.start()).unwrap_or_default(),
                         text.get(whole.end()..).unwrap_or_default()
                     );
-                    return (feed_badge_cleanup(&cleaned), Some(captured));
+                    let cleaned = feed_badge_cleanup(&cleaned);
+                    if matchup_preserved(text, &cleaned, keywords) {
+                        return (cleaned, Some(captured));
+                    }
+                    return (text.to_string(), Some(captured));
                 }
                 return (text.to_string(), Some(captured));
             }
@@ -1891,7 +1924,9 @@ pub fn classify_stream(stream_name: &str, options: &ClassifyOptions<'_>) -> Clas
         detect_and_strip_feed_hint(&normalized.normalized, options.feed_home_terms, options.feed_away_terms);
     let (text, feed_team_hint) = if feed_hint.is_none() {
         match options.custom_regex {
-            Some(config) if config.feed_team_enabled() => detect_and_strip_custom_feed_team(&text, stream_name, config),
+            Some(config) if config.feed_team_enabled() => {
+                detect_and_strip_custom_feed_team(&text, stream_name, config, options.keywords)
+            }
             _ => (text, None),
         }
     } else {

@@ -14,7 +14,7 @@
 use super::{
     cached_events, channel_number,
     guide_titles::{match_titles, stream_of_event, LinearChannel, TitleMatchInput},
-    Renderer, MAX_CHANNELS, MAX_PROGRAMMES,
+    lifecycle_side, Renderer, MAX_CHANNELS, MAX_PROGRAMMES,
 };
 use crate::{
     cache,
@@ -22,7 +22,14 @@ use crate::{
         identity::base_event_id, plan_channels, KeywordSet, LifecycleInput, LifecyclePlan, MatchedStream,
         PlannedChannel, PreviousChannel, StreamMatchType,
     },
-    logos, numbering,
+    logos,
+    matching::{
+        classifier::{classify_stream, ClassifyOptions},
+        feed::resolve_event_feed_side,
+        result::MatchMethod,
+        team_matcher::UserAlias,
+    },
+    numbering,
     settings::FallbackStreams,
     state::{
         fingerprint,
@@ -341,6 +348,8 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
     let stored_signature = fingerprint::load_at(&numbering_key)?;
     let corrections = user::corrections()?;
     let all_events = cached_events(settings, &settings.all_league_codes(), &tz, now);
+    let today = crate::time::local_date(&tz, now);
+    let mut aliases: Option<Vec<UserAlias>> = None;
 
     let mut inventories: BTreeMap<String, BTreeMap<String, InventoryStream>> = BTreeMap::new();
     let mut streams: Vec<MatchedStream> = Vec::new();
@@ -362,6 +371,7 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
             .map(|stream| (stream.stream_key.clone(), stream))
             .collect();
         let report = matches::load(input)?.unwrap_or_default();
+        let mut source: Option<Option<crate::settings::SourceSettings>> = None;
         for record in &report.streams {
             // A correction outlives the report that recorded it. Once the user
             // deletes it, the stored row describes a match nobody asked for any
@@ -377,12 +387,15 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
             }
             let mut event_id = record.event_id.clone();
             let mut matched = record.category == MatchCategory::Matched && event_id.is_some();
+            let mut live_correction = false;
             // A correction added since the last pass applies at once to every stream
             // the report still lists; a stream it does not list waits for its row.
             if let Some(target) = corrections.get(input, &record.stream_key) {
                 if target == user::IGNORE {
                     continue;
                 }
+                live_correction = record.event_id.as_deref() != Some(target)
+                    || record.match_method.as_deref() != Some(MatchMethod::UserCorrected.as_str());
                 event_id = Some(target.to_string());
                 matched = true;
             }
@@ -399,7 +412,32 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
                 continue;
             };
             let event = all_events.get(&event_id);
-            let feed_team_id = record.feed_side.and_then(|side| {
+            let mut feed_side = record.feed_side;
+            if live_correction {
+                if let (Some(event), Some(today)) = (event, today) {
+                    let alias_slice = aliases.get_or_insert_with(|| match user::matcher_aliases() {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            warn!("aliases could not be read for corrected feed side; continuing without them: {err}");
+                            Vec::new()
+                        }
+                    });
+                    let source = source.get_or_insert_with(|| settings.source_for(input));
+                    let classified = {
+                        let base = ClassifyOptions::new(today).with_feed_terms(
+                            &lifecycle.feed_separation.home_terms,
+                            &lifecycle.feed_separation.away_terms,
+                        );
+                        let options = match &source {
+                            Some(source) => base.with_custom_regex(&source.custom_regex),
+                            None => base,
+                        };
+                        classify_stream(&item.name, &options)
+                    };
+                    feed_side = lifecycle_side(resolve_event_feed_side(&classified, event, alias_slice));
+                }
+            }
+            let feed_team_id = feed_side.and_then(|side| {
                 event.map(|event| match side {
                     crate::lifecycle::identity::FeedSide::Home => event.home.id.clone(),
                     crate::lifecycle::identity::FeedSide::Away => event.away.id.clone(),
@@ -414,7 +452,7 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
                 url: item.url.clone(),
                 event_id,
                 segment: record.segment.clone(),
-                feed_side: record.feed_side,
+                feed_side,
                 feed_team_id,
                 keyword: record.keyword.clone(),
                 match_type: StreamMatchType::Event,

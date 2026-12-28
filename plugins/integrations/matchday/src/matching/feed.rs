@@ -244,6 +244,9 @@ fn parse_tokens(text: &str) -> Vec<RawToken> {
             }
             continue;
         }
+        if matches!(character, '\'' | '`' | '\u{2018}' | '\u{2019}' | '\u{02BC}' | '\u{00B4}') {
+            continue;
+        }
         if character.is_alphanumeric() {
             current.push(character);
         } else {
@@ -580,6 +583,14 @@ fn is_upper_code(raw: &str) -> bool {
 }
 
 fn scan_clauses(clauses: &[Clause], home: &TeamForms, away: &TeamForms) -> Option<FeedSide> {
+    match scan_clauses_flags(clauses, home, away, true) {
+        (true, false) => Some(FeedSide::Home),
+        (false, true) => Some(FeedSide::Away),
+        _ => None,
+    }
+}
+
+fn scan_clauses_flags(clauses: &[Clause], home: &TeamForms, away: &TeamForms, strict_code_case: bool) -> (bool, bool) {
     let mut home_found = false;
     let mut away_found = false;
     for clause in clauses {
@@ -613,7 +624,12 @@ fn scan_clauses(clauses: &[Clause], home: &TeamForms, away: &TeamForms) -> Optio
                     if forms.codes.contains(&token.norm) {
                         let sole_bracket =
                             clause.bracketed && clause.tokens.len() == 1 && token.norm.chars().count() >= 3;
-                        if is_upper_code(&token.raw) || sole_bracket {
+                        let code_matches = if strict_code_case {
+                            is_upper_code(&token.raw) || sole_bracket
+                        } else {
+                            token.norm.chars().count() >= 2 && !constants::is_abbreviation_stopword(&token.norm)
+                        };
+                        if code_matches {
                             let len = 1usize;
                             if len > best_len {
                                 best_len = len;
@@ -643,35 +659,13 @@ fn scan_clauses(clauses: &[Clause], home: &TeamForms, away: &TeamForms) -> Optio
             }
         }
     }
-    match (home_found, away_found) {
-        (true, false) => Some(FeedSide::Home),
-        (false, true) => Some(FeedSide::Away),
-        _ => None,
-    }
+    (home_found, away_found)
 }
 
-fn capture_matches_team(captured: &str, team: &Team, forms: &TeamForms) -> bool {
+fn capture_matches_team(captured: &str, team: &Team) -> bool {
     let norm = normalize_for_matching(captured);
     if norm.is_empty() {
         return false;
-    }
-    let tokens = tokens_of(captured);
-    if forms.surfaces.contains(&tokens) {
-        return true;
-    }
-    // A surface named inside the captured text.
-    for surface in &forms.surfaces {
-        if surface.is_empty() || surface.len() > tokens.len() {
-            continue;
-        }
-        if tokens.windows(surface.len()).any(|window| window == surface.as_slice()) {
-            return true;
-        }
-    }
-    if tokens.iter().any(|token| {
-        forms.codes.contains(token) && token.chars().count() >= 2 && !constants::is_abbreviation_stopword(token)
-    }) {
-        return true;
     }
     if let Some(canonical) = normalize_alias_table().get(&norm) {
         if *canonical == normalize_for_matching(&team.name) || *canonical == normalize_for_matching(&team.short_name) {
@@ -690,8 +684,17 @@ fn match_feed_team_capture(captured: &str, event: &Event, aliases: &[UserAlias])
     let mut home_forms = build_forms(&event.home, event, aliases);
     let mut away_forms = build_forms(&event.away, event, aliases);
     remove_shared(&mut home_forms, &mut away_forms);
-    let home = capture_matches_team(captured, &event.home, &home_forms);
-    let away = capture_matches_team(captured, &event.away, &away_forms);
+    let translated = translate_cities(captured);
+    let clauses = clauses_from_tokens(&parse_tokens(&translated));
+    let (home_found, away_found) = scan_clauses_flags(&clauses, &home_forms, &away_forms, false);
+    match (home_found, away_found) {
+        (true, false) => return Some(FeedSide::Home),
+        (false, true) => return Some(FeedSide::Away),
+        (true, true) => return None,
+        (false, false) => {}
+    }
+    let home = capture_matches_team(captured, &event.home);
+    let away = capture_matches_team(captured, &event.away);
     match (home, away) {
         (true, false) => Some(FeedSide::Home),
         (false, true) => Some(FeedSide::Away),
@@ -987,6 +990,79 @@ mod tests {
         let options = ClassifyOptions::new(day()).with_feed_terms(&home_terms, &[]);
         let classified = classify_stream("Rockets vs Thunder (HomeOf) (Thunder Feed)", &options);
         assert_eq!(resolve_event_feed_side(&classified, &event, &[]), Some(FeedSide::Home));
+    }
+
+    #[test]
+    fn apostrophe_team_names_resolve_in_feed_marks() {
+        let mut home = support_team("Newell's Old Boys", "Newell's", "NOB", "arg.1", "soccer");
+        home.location = Some("Rosario".to_string());
+        let mut away = support_team("Rosario Central", "Central", "RC", "arg.1", "soccer");
+        away.location = Some("Rosario".to_string());
+        let event = support_event("arg-1", home, away, 1_767_000_000, "arg.1", "soccer");
+        assert_eq!(resolve("Newell's Old Boys vs Rosario Central (Newell's Feed)", &event), Some(FeedSide::Home));
+        assert_eq!(
+            resolve("Newell's Old Boys vs Rosario Central (Newell\u{2019}s Feed)", &event),
+            Some(FeedSide::Home)
+        );
+        assert_eq!(resolve("Newell's Old Boys vs Rosario Central (Newell`s Feed)", &event), Some(FeedSide::Home));
+        assert_eq!(resolve("Newell's Old Boys vs Rosario Central (Newell's - Feed)", &event), Some(FeedSide::Home));
+        assert_eq!(
+            resolve("Newell's Old Boys vs Rosario Central (Newell\u{02BC}s Feed)", &event),
+            Some(FeedSide::Home)
+        );
+        assert_eq!(
+            resolve("Newell's Old Boys vs Rosario Central (Newell\u{00B4}s Feed)", &event),
+            Some(FeedSide::Home)
+        );
+        assert_eq!(
+            parse_tokens("Newell\u{02BC}s").iter().map(|token| token.norm.as_str()).collect::<Vec<_>>(),
+            vec!["newells"]
+        );
+        assert_eq!(
+            parse_tokens("Newell\u{00B4}s").iter().map(|token| token.norm.as_str()).collect::<Vec<_>>(),
+            vec!["newells"]
+        );
+        assert_eq!(resolve("Newell's Old Boys vs Rosario Central", &event), None);
+    }
+
+    #[test]
+    fn feed_team_capture_prefix_overlap_and_lowercase_codes() {
+        let mut home = support_team("Ohio State Buckeyes", "Ohio State", "OSU", "college-football", "football");
+        home.location = Some("Ohio State".to_string());
+        let mut away = support_team("Ohio Bobcats", "Ohio", "OHIO", "college-football", "football");
+        away.location = Some("Ohio".to_string());
+        let event = support_event("cfb-2", home, away, 1_767_000_000, "college-football", "football");
+        assert_eq!(match_feed_team_capture("Ohio State", &event, &[]), Some(FeedSide::Home));
+        assert_eq!(match_feed_team_capture("Ohio State Feed", &event, &[]), Some(FeedSide::Home));
+        assert_eq!(match_feed_team_capture("Ohio", &event, &[]), Some(FeedSide::Away));
+        assert_eq!(match_feed_team_capture("Ohio and Ohio State", &event, &[]), None);
+        assert_eq!(match_feed_team_capture("Ohio / Ohio State", &event, &[]), None);
+
+        let mut boston = support_team("Boston Celtics", "Celtics", "BOS", "nba", "basketball");
+        boston.location = Some("Boston".to_string());
+        let mut rockets = support_team("Houston Rockets", "Rockets", "HOU", "nba", "basketball");
+        rockets.location = Some("Houston".to_string());
+        let nba = support_event("nba-code", boston, rockets, 1_767_000_000, "nba", "basketball");
+        assert_eq!(match_feed_team_capture("bos", &nba, &[]), Some(FeedSide::Home));
+
+        let mut chiefs = support_team("Kansas City Chiefs", "Chiefs", "KC", "nfl", "football");
+        chiefs.location = Some("Kansas City".to_string());
+        let mut lions = support_team("Detroit Lions", "Lions", "DET", "nfl", "football");
+        lions.location = Some("Detroit".to_string());
+        let nfl = support_event("nfl-code", chiefs, lions, 1_767_000_000, "nfl", "football");
+        assert_eq!(match_feed_team_capture("kc", &nfl, &[]), Some(FeedSide::Home));
+    }
+
+    #[test]
+    fn custom_feed_team_surrounding_context_resolves_against_nba_event() {
+        let event = nba_event();
+        let config = CustomRegexConfig::default()
+            .with_feed_team(r"^NBA League Pass \d+:\s*.+\s+vs\s+.+\s+\((?P<feed_team>[A-Za-z]+)\s+In-Arena\)");
+        let options = ClassifyOptions::new(day()).with_custom_regex(&config);
+        let classified = classify_stream("NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena)", &options);
+        assert_eq!(classified.category, StreamCategory::TeamVsTeam, "{classified:?}");
+        assert_eq!(classified.feed_team_hint.as_deref(), Some("Rockets"));
+        assert_eq!(resolve_event_feed_side(&classified, &event, &[]), Some(FeedSide::Away));
     }
 
     #[test]
