@@ -347,7 +347,7 @@ export interface TuliproxUi {
 /** Button variant of `tp-button` and `tp-icon-button`. Empty is the default. */
 export type ButtonVariant = "primary" | "secondary" | "";
 
-/** The `tp-button` element: a web UI text button. It submits a form only with the attribute `type="submit"`. */
+/** The `tp-button` element: a web UI text button. React to its `click`; the frame sandbox blocks form submits. */
 export interface TpButtonElement extends HTMLElement {
   label: string;
   icon: PluginIconName | "";

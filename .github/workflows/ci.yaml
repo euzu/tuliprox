@@ -349,6 +349,7 @@ jobs:
       - name: Exercise the plugin UI kit
         run: |
           node test/plugin-ui/run.mjs web screenshots/plugin-ui
+          node test/plugin-ui/pages.mjs web screenshots/plugin-pages
 
       - name: Upload the screenshots
         if: always()

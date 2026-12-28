@@ -7,6 +7,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var view = null;
   var watcher = null;
+  var leagueKey = null;
 
   await tuliprox.ready;
 
@@ -20,8 +21,8 @@
   function renderStatic() {
     document.title = tuliprox.t('menu.title');
     $('heading').textContent = tuliprox.t('guide.heading');
-    $('league-label').textContent = tuliprox.t('guide.league');
-    $('reload').textContent = tuliprox.t('guide.reload');
+    $('league').setAttribute('label', tuliprox.t('guide.league'));
+    $('reload').setAttribute('label', tuliprox.t('guide.reload'));
     var head = $('head');
     c.clear(head);
     ['guide.col.kickoff', 'guide.col.match', 'guide.col.league', 'guide.col.venue', 'guide.col.status'].forEach(function (key) {
@@ -31,13 +32,20 @@
 
   function renderLeagues() {
     var select = $('league');
-    var chosen = select.value;
-    c.clear(select);
-    select.appendChild(c.el('option', { value: '', text: tuliprox.t('guide.all_leagues') }));
+    var options = [{ value: '', label: tuliprox.t('guide.all_leagues') }];
     view.leagues.forEach(function (league) {
-      select.appendChild(c.el('option', { value: league.id, text: league.name }));
+      options.push({ value: league.id, label: league.name });
     });
-    select.value = chosen;
+    // A poll rebuilds the list: setting options again would close an open
+    // list and drop the focus, so only set them when they changed.
+    var key = JSON.stringify(options);
+    if (key !== leagueKey) {
+      var chosen = select.value;
+      leagueKey = key;
+      select.options = options;
+      var present = options.some(function (option) { return option.value === chosen; });
+      select.value = present ? chosen : '';
+    }
   }
 
   function renderRows() {
@@ -57,6 +65,7 @@
       ]));
     });
     $('table').hidden = rows.length === 0;
+    $('table-wrap').hidden = rows.length === 0;
     if (!view.configured) message(tuliprox.t('guide.not_configured'), true);
     else if (rows.length === 0) message(tuliprox.t('guide.empty'), false);
     else $('message').hidden = true;
@@ -77,7 +86,11 @@
   $('league').addEventListener('change', function () { if (view) { renderRows(); tuliprox.resize(); } });
   $('reload').addEventListener('click', function () { if (watcher) watcher.reload(); });
   watcher = c.watch({ limit: 100 }, render, fail, { toast: true });
-  for (const event of ['locale', 'theme']) {
-    tuliprox.on(event, function () { renderStatic(); if (view) render(view); tuliprox.resize(); });
-  }
+  tuliprox.on('locale', function () {
+    renderStatic();
+    leagueKey = null;
+    if (view) render(view);
+    tuliprox.resize();
+  });
+  tuliprox.on('theme', function () { tuliprox.resize(); });
 })();

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Template, Sports Enricher and Matchday pages now use the UI kit.** Their buttons, inputs, selects, tabs and tables
+  are the `tp-*` elements of `_sdk/ui.css` and `_sdk/ui.js`; the pages keep only their layout styles. Matchday drops
+  its bundled font file and uses the web UI font of the kit. **Add alias** and **Save correction** in Matchday work now;
+  the sandbox of the page blocked them before.
+
 - **UI kit for plugin pages, delivered by the server.** Frame pages can load `_sdk/ui.css` and `_sdk/ui.js` next to
   `_sdk/bridge.js` and get the controls of the web UI in the theme of the app: buttons, icon buttons, inputs,
   checkboxes, selects (with optional search), tables, cards, tabs and dialogs as `tp-*` elements, with the web UI

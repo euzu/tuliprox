@@ -83,7 +83,7 @@
       body.appendChild(row);
     });
     node.appendChild(body);
-    return c.el('div', { class: 'table-wrap' }, [node]);
+    return c.el('tp-table', {}, [node]);
   }
 
   function bulletList(children) {
@@ -95,13 +95,59 @@
   }
 
   function loadMoreRow(busy, onClick) {
-    var button = c.el('button', {
-      type: 'button',
-      text: busy ? t('paging.loading') : t('paging.load_more')
-    });
+    var button = document.createElement('tp-button');
+    button.setAttribute('label', busy ? t('paging.loading') : t('paging.load_more'));
     button.disabled = Boolean(busy);
     button.addEventListener('click', onClick);
     return c.el('div', { class: 'row' }, [button]);
+  }
+
+  // Sets a tp-select list only when it changed, so a rebuild does not close
+  // an open list or drop the focus. The value is kept in step too.
+  function setSelectOptions(select, options, value) {
+    var key = JSON.stringify(options);
+    if (select._tpOptionsKey !== key) {
+      select._tpOptionsKey = key;
+      select.options = options;
+    }
+    if (select.value !== value) select.value = value;
+  }
+
+  // A render rebuilds its body. When the focus sits inside, put it back on
+  // the control at the same place (same host index, same caret in a field).
+  function captureFocus(body) {
+    var active = document.activeElement;
+    if (!active || !body.contains(active)) return null;
+    var host = active.closest ? active.closest('tp-button, tp-icon-button, tp-input, tp-select, tp-checkbox') : null;
+    var hosts = Array.prototype.slice.call(body.querySelectorAll('tp-button, tp-icon-button, tp-input, tp-select, tp-checkbox'));
+    var caret = typeof active.selectionStart === 'number' ? active.selectionStart : null;
+    return {
+      hostId: host && host.id ? host.id : null,
+      index: host ? hosts.indexOf(host) : -1,
+      count: hosts.length,
+      caret: caret,
+    };
+  }
+
+  function restoreFocus(body, saved) {
+    if (!saved) return;
+    var hosts = Array.prototype.slice.call(body.querySelectorAll('tp-button, tp-icon-button, tp-input, tp-select, tp-checkbox'));
+    var target = null;
+    if (saved.hostId) {
+      var byId = document.getElementById(saved.hostId);
+      if (byId && body.contains(byId)) target = byId;
+    }
+    // Without an id, only trust the place when nothing was added or removed,
+    // so the focus cannot land on a different control.
+    if (!target && saved.index >= 0 && hosts.length === saved.count) target = hosts[saved.index];
+    if (!target) return;
+    var active = document.activeElement;
+    if (active && active !== body && body.contains(active)) return;
+    if (typeof target.focus === 'function') target.focus();
+    var inner = target.querySelector ? target.querySelector('input') : null;
+    if (saved.caret !== null && inner && typeof inner.setSelectionRange === 'function') {
+      try { inner.setSelectionRange(saved.caret, saved.caret); } catch (ignored) { /* field type without a caret */ }
+    }
   }
 
   function matchup(event) {
@@ -329,15 +375,10 @@
   // Tabs
   // ---------------------------------------------------------------------------
 
-  function selectTab(name) {
+  // The kit tabs own the keyboard and the panels; this only loads the data
+  // of a tab the first time it shows.
+  function onTab(name) {
     state.tab = name;
-    TABS.forEach(function (tab) {
-      var selected = tab === name;
-      var button = $('tab-' + tab);
-      button.setAttribute('aria-selected', selected ? 'true' : 'false');
-      button.tabIndex = selected ? 0 : -1;
-      $('panel-' + tab).hidden = !selected;
-    });
     if (name === 'report' && !state.report && !state.reportError) loadReport();
     if (name === 'channels' && !state.channels && !state.channelsError) loadChannels();
     if (name === 'events' && !state.events && !state.eventsError) loadEvents();
@@ -349,55 +390,21 @@
     tuliprox.resize();
   }
 
-  function onTabKey(event, name) {
-    var index = TABS.indexOf(name);
-    var next = null;
-    if (event.key === 'ArrowRight') next = TABS[(index + 1) % TABS.length];
-    else if (event.key === 'ArrowLeft') next = TABS[(index + TABS.length - 1) % TABS.length];
-    else if (event.key === 'Home') next = TABS[0];
-    else if (event.key === 'End') next = TABS[TABS.length - 1];
-    if (!next) return;
-    event.preventDefault();
-    selectTab(next);
-    $('tab-' + next).focus();
-  }
-
-  function initTabs() {
-    var list = $('tabs');
-    TABS.forEach(function (name) {
-      var button = c.el('button', {
-        type: 'button',
-        role: 'tab',
-        id: 'tab-' + name,
-        'aria-controls': 'panel-' + name,
-        'aria-selected': 'false'
-      });
-      button.tabIndex = -1;
-      button.addEventListener('click', function () { selectTab(name); });
-      button.addEventListener('keydown', function (event) { onTabKey(event, name); });
-      list.appendChild(button);
-    });
-  }
-
   // ---------------------------------------------------------------------------
   // Static texts
   // ---------------------------------------------------------------------------
 
   function renderStatic() {
-    // The host passes the locale direction; keep the document in step when it changes.
-    document.documentElement.setAttribute('dir', tuliprox.dir === 'rtl' ? 'rtl' : 'ltr');
-    document.documentElement.setAttribute('lang', tuliprox.locale || 'en');
     document.title = t('menu.title');
-    $('tabs').setAttribute('aria-label', t('tabs.label'));
-    TABS.forEach(function (name) {
-      $('tab-' + name).textContent = t(TAB_KEYS[name]);
-    });
-    $('report-filter-label').textContent = t('report.filter');
-    $('report-filter').placeholder = t('report.filter_placeholder');
-    $('report-refresh').textContent = t('report.refresh');
-    $('channels-refresh').textContent = t('channels.refresh');
-    $('events-league-label').textContent = t('events.league');
-    $('events-refresh').textContent = t('events.refresh');
+    var tablist = $('tabs').querySelector('[role="tablist"]');
+    if (tablist) tablist.setAttribute('aria-label', t('tabs.label'));
+    TABS.forEach(function (name) { $('panel-' + name).setAttribute('data-label', t(TAB_KEYS[name])); });
+    $('report-filter').setAttribute('label', t('report.filter'));
+    $('report-filter').setAttribute('placeholder', t('report.filter_placeholder'));
+    $('report-refresh').setAttribute('label', t('report.refresh'));
+    $('channels-refresh').setAttribute('label', t('channels.refresh'));
+    $('events-league').setAttribute('label', t('events.league'));
+    $('events-refresh').setAttribute('label', t('events.refresh'));
   }
 
   // ---------------------------------------------------------------------------
@@ -439,6 +446,13 @@
   }
 
   function renderReport() {
+    var body = $('report-body');
+    var saved = captureFocus(body);
+    renderReportBody();
+    restoreFocus(body, saved);
+  }
+
+  function renderReportBody() {
     var body = $('report-body');
     c.clear(body);
     $('report-updated').textContent = '';
@@ -531,6 +545,13 @@
 
   function renderChannels() {
     var body = $('channels-body');
+    var saved = captureFocus(body);
+    renderChannelsBody();
+    restoreFocus(body, saved);
+  }
+
+  function renderChannelsBody() {
+    var body = $('channels-body');
     c.clear(body);
     if (state.channelsError) {
       body.appendChild(notice(t('channels.error', { error: state.channelsError }), 'warn'));
@@ -605,28 +626,32 @@
   }
 
   function renderEventLeagues(leagues, names) {
-    var select = $('events-league');
-    c.clear(select);
-    select.appendChild(c.el('option', { value: '', text: t('events.all_leagues') }));
-    leagues.forEach(function (code) {
-      select.appendChild(c.el('option', { value: code, text: names[code] || code }));
-    });
     if (leagues.indexOf(state.eventLeague) < 0) state.eventLeague = '';
-    select.value = state.eventLeague;
+    var options = [{ value: '', label: t('events.all_leagues') }];
+    leagues.forEach(function (code) {
+      options.push({ value: code, label: names[code] || code });
+    });
+    setSelectOptions($('events-league'), options, state.eventLeague);
   }
 
   function renderEvents() {
     var body = $('events-body');
+    var saved = captureFocus(body);
+    renderEventsBody();
+    restoreFocus(body, saved);
+  }
+
+  function renderEventsBody() {
+    var body = $('events-body');
     c.clear(body);
-    var select = $('events-league');
-    c.clear(select);
-    select.appendChild(c.el('option', { value: '', text: t('events.all_leagues') }));
     $('events-range').textContent = '';
     if (state.eventsError) {
+      setSelectOptions($('events-league'), [{ value: '', label: t('events.all_leagues') }], state.eventLeague);
       body.appendChild(notice(t('events.error', { error: state.eventsError }), 'warn'));
       return;
     }
     if (!state.events) {
+      setSelectOptions($('events-league'), [{ value: '', label: t('events.all_leagues') }], state.eventLeague);
       body.appendChild(paragraph(t('events.loading'), 'muted'));
       return;
     }
@@ -694,13 +719,26 @@
 
   function textField(id, labelKey, draft, key, required) {
     var wrap = c.el('div', { class: 'field' });
-    wrap.appendChild(c.el('label', { for: id, text: t(labelKey) }));
-    var input = c.el('input', { id: id, type: 'text', autocomplete: 'off' });
+    var input = document.createElement('tp-input');
+    input.id = id;
+    input.setAttribute('type', 'text');
+    input.setAttribute('label', t(labelKey));
+    if (required) input.setAttribute('required', '');
     input.value = draft[key] || '';
-    input.required = Boolean(required);
     input.addEventListener('input', function () { draft[key] = input.value; });
     wrap.appendChild(input);
     return wrap;
+  }
+
+  // The sandbox of the frame blocks form submits, so the button checks the form and runs.
+  function runForm(form, button, run) {
+    function go() { if (form.reportValidity()) run(); }
+    button.addEventListener('click', go);
+    form.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' || event.isComposing || event.target.nodeName !== 'INPUT') return;
+      event.preventDefault();
+      if (event.target.type !== 'search') go();
+    });
   }
 
   function aliasForm() {
@@ -708,13 +746,12 @@
     form.appendChild(textField('alias-alias', 'aliases.alias', state.aliasDraft, 'alias', true));
     form.appendChild(textField('alias-team', 'aliases.team', state.aliasDraft, 'team_name', true));
     form.appendChild(textField('alias-league', 'aliases.league', state.aliasDraft, 'league', false));
-    form.appendChild(c.el('div', { class: 'field field-action' }, [
-      c.el('button', { type: 'submit', class: 'primary', text: t('aliases.add') })
-    ]));
-    form.addEventListener('submit', function (event) {
-      event.preventDefault();
-      saveAlias();
-    });
+    var add = document.createElement('tp-button');
+    add.id = 'alias-add';
+    add.setAttribute('variant', 'primary');
+    add.setAttribute('label', t('aliases.add'));
+    form.appendChild(c.el('div', { class: 'field field-action' }, [add]));
+    runForm(form, add, saveAlias);
     return form;
   }
 
@@ -761,7 +798,9 @@
     }
     body.appendChild(paragraph(t('aliases.count', { count: state.aliases.count || aliases.length }), 'muted small'));
     var rows = aliases.map(function (entry) {
-      var remove = c.el('button', { type: 'button', class: 'danger', text: t('aliases.delete') });
+      var remove = document.createElement('tp-icon-button');
+      remove.setAttribute('icon', 'Delete');
+      remove.setAttribute('label', t('aliases.delete'));
       remove.addEventListener('click', function () { deleteAlias(entry.alias); });
       return [entry.alias, entry.team_name, entry.league || '', remove];
     });
@@ -849,62 +888,60 @@
 
     var form = c.el('form', { class: 'corrections' });
 
-    var inputWrap = c.el('div', { class: 'field' });
-    inputWrap.appendChild(c.el('label', { for: 'correction-input', text: t('corrections.input') }));
-    var inputSelect = c.el('select', { id: 'correction-input' });
-    inputs.forEach(function (entry) {
-      inputSelect.appendChild(c.el('option', { value: entry.input, text: entry.input }));
-    });
-    inputSelect.value = state.correctionInput;
+    var inputSelect = document.createElement('tp-select');
+    inputSelect.id = 'correction-input';
+    inputSelect.setAttribute('label', t('corrections.input'));
+    setSelectOptions(inputSelect, inputs.map(function (entry) {
+      return { value: entry.input, label: entry.input };
+    }), state.correctionInput);
     inputSelect.addEventListener('change', function () {
       state.correctionInput = inputSelect.value;
       state.correctionStream = '';
       renderAliases();
       tuliprox.resize();
     });
-    inputWrap.appendChild(inputSelect);
-    form.appendChild(inputWrap);
+    form.appendChild(c.el('div', { class: 'field' }, [inputSelect]));
 
-    var filterWrap = c.el('div', { class: 'field' });
-    filterWrap.appendChild(c.el('label', { for: 'correction-filter', text: t('corrections.filter') }));
-    var filterInput = c.el('input', {
-      id: 'correction-filter',
-      type: 'search',
-      autocomplete: 'off',
-      placeholder: t('report.filter_placeholder')
-    });
+    var filterInput = document.createElement('tp-input');
+    filterInput.id = 'correction-filter';
+    filterInput.setAttribute('type', 'search');
+    filterInput.setAttribute('label', t('corrections.filter'));
+    filterInput.setAttribute('placeholder', t('report.filter_placeholder'));
     filterInput.value = state.correctionFilter;
-    filterWrap.appendChild(filterInput);
-    form.appendChild(filterWrap);
+    form.appendChild(c.el('div', { class: 'field' }, [filterInput]));
 
-    var streamWrap = c.el('div', { class: 'field field-wide' });
-    streamWrap.appendChild(c.el('label', { for: 'correction-stream', text: t('corrections.stream') }));
-    var streamSelect = c.el('select', { id: 'correction-stream', size: '6' });
-    streamWrap.appendChild(streamSelect);
-    form.appendChild(streamWrap);
+    var streamSelect = document.createElement('tp-select');
+    streamSelect.id = 'correction-stream';
+    streamSelect.setAttribute('label', t('corrections.stream'));
+    form.appendChild(c.el('div', { class: 'field field-wide' }, [streamSelect]));
 
-    var targetWrap = c.el('div', { class: 'field' });
-    targetWrap.appendChild(c.el('label', { for: 'correction-target', text: t('corrections.target') }));
-    var targetSelect = c.el('select', { id: 'correction-target' });
-    targetSelect.appendChild(c.el('option', { value: 'ignore', text: t('corrections.ignore') }));
+    var targetOptions = [{ value: 'ignore', label: t('corrections.ignore') }];
     var events = state.events && state.events.events ? state.events.events : [];
     events.forEach(function (event) {
       if (!event.id) return;
       var league = event.league_name || event.league || '';
-      targetSelect.appendChild(c.el('option', {
+      targetOptions.push({
         value: event.id,
-        text: league + ' · ' + (event.name || matchup(event)) + ' · ' + c.formatTime(event.start_unix, state.events.timezone)
-      }));
+        label: league + ' · ' + (event.name || matchup(event)) + ' · ' + c.formatTime(event.start_unix, state.events.timezone)
+      });
     });
-    var targets = Array.prototype.map.call(targetSelect.options, function (option) { return option.value; });
-    if (targets.indexOf(state.correctionTarget) < 0) state.correctionTarget = 'ignore';
-    targetSelect.value = state.correctionTarget;
+    if (!targetOptions.some(function (option) { return option.value === state.correctionTarget; })) {
+      state.correctionTarget = 'ignore';
+    }
+    var targetSelect = document.createElement('tp-select');
+    targetSelect.id = 'correction-target';
+    targetSelect.setAttribute('label', t('corrections.target'));
+    setSelectOptions(targetSelect, targetOptions, state.correctionTarget);
     targetSelect.addEventListener('change', function () { state.correctionTarget = targetSelect.value; });
-    targetWrap.appendChild(targetSelect);
-    form.appendChild(targetWrap);
+    form.appendChild(c.el('div', { class: 'field' }, [targetSelect]));
 
-    var save = c.el('button', { type: 'submit', class: 'primary', text: t('corrections.pin') });
-    var clearButton = c.el('button', { type: 'button', text: t('corrections.clear') });
+    var save = document.createElement('tp-button');
+    save.id = 'correction-pin';
+    save.setAttribute('variant', 'primary');
+    save.setAttribute('label', t('corrections.pin'));
+    var clearButton = document.createElement('tp-button');
+    clearButton.id = 'correction-clear';
+    clearButton.setAttribute('label', t('corrections.clear'));
     clearButton.addEventListener('click', function () { removeCorrection(); });
     form.appendChild(c.el('div', { class: 'field field-action' }, [save, clearButton]));
 
@@ -914,17 +951,13 @@
       var streams = selectedInputStreams().filter(function (stream) {
         return streamMatches(stream, needle);
       });
-      c.clear(streamSelect);
-      streamSelect.appendChild(c.el('option', { value: '', text: t('corrections.choose_stream') }));
-      streams.forEach(function (stream) {
-        streamSelect.appendChild(c.el('option', {
-          value: stream.stream_key,
-          text: streamOptionText(stream)
-        }));
-      });
       var present = streams.some(function (stream) { return stream.stream_key === chosen; });
       state.correctionStream = present ? chosen : '';
-      streamSelect.value = state.correctionStream;
+      var options = [{ value: '', label: t('corrections.choose_stream') }];
+      streams.forEach(function (stream) {
+        options.push({ value: stream.stream_key, label: streamOptionText(stream) });
+      });
+      setSelectOptions(streamSelect, options, state.correctionStream);
     }
 
     rebuildStreams();
@@ -934,10 +967,7 @@
       tuliprox.resize();
     });
     streamSelect.addEventListener('change', function () { state.correctionStream = streamSelect.value; });
-    form.addEventListener('submit', function (event) {
-      event.preventDefault();
-      pinCorrection();
-    });
+    runForm(form, save, pinCorrection);
 
     body.appendChild(form);
     if (state.eventsError) {
@@ -947,6 +977,12 @@
 
   function renderAliases() {
     var body = $('aliases-body');
+    var saved = captureFocus(body);
+    renderAliasesBody(body);
+    restoreFocus(body, saved);
+  }
+
+  function renderAliasesBody(body) {
     c.clear(body);
 
     body.appendChild(c.el('h2', { text: t('aliases.heading') }));
@@ -988,10 +1024,11 @@
     tuliprox.resize();
   });
 
-  initTabs();
+  $('tabs').addEventListener('tabchange', function (event) { onTab(event.detail.id); });
+
   renderStatic();
   renderAll();
-  selectTab('report');
+  onTab('report');
 
   tuliprox.on('locale', renderAll);
   tuliprox.on('theme', function () { tuliprox.resize(); });

@@ -531,8 +531,9 @@ in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it
 - **Matchday** in the menu: a page with the tabs **Match report** (per input: matched streams with their event,
   unmatched streams with their reason, and counts), **Channels** (the stored plan per binding, with numbers, event,
   start, delete time and members), **Events** (the cached events for a league and date range, with the days that
-  are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page follows the
-  host locale; `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
+  are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page is built with
+  the UI kit (`_sdk/ui.css` and `_sdk/ui.js`, with the web UI font) and follows the host locale; `ui/locales` holds
+  `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
 - Channel bindings are edited on the target or input itself, in its **Managed channels** section. The settings
   form in the Plugin Manager is built from `config-schema.json`, and every `title` and `description` there is a
   locale key.

@@ -366,7 +366,10 @@ and coming games, fetched from ESPN within the limits named there).
 ## UI
 
 The menu page lives in `ui/` and follows the host
-locale. `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`; every
+locale. Its controls, tabs and tables come from the UI kit the server
+delivers at `_sdk/ui.css` and `_sdk/ui.js` (with the web UI font);
+`ui/common.css` holds only the page layout (notices, pills, groups).
+`ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`; every
 key of `en.json` exists in all of them. The settings form uses the same files:
 each `title` and `description` in `config-schema.json` is a locale key.
 

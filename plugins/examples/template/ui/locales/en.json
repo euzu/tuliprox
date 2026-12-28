@@ -1,5 +1,6 @@
 {
   "menu.title": "My plugin",
   "menu.hint": "This page is served by the plugin inside a sandboxed frame.",
+  "menu.show_toast": "Show toast",
   "menu.toast": "Hello from my plugin"
 }

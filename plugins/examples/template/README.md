@@ -60,6 +60,11 @@ Edit `ui/menu.ts`, compile it to `ui/menu.js` (see the header of `ui/menu.ts`),
 and repackage. The frame must not use inline scripts: the sandbox CSP allows
 scripts from its own origin only, and it blocks network requests from the frame.
 
+The page is built with the UI kit the server delivers at `_sdk/ui.css` and
+`_sdk/ui.js`: the button is a `tp-button` and its label comes from the locale
+in `render()`. Styles and the font come from the kit, so the page needs no
+style sheet of its own.
+
 ## Before you ship
 
 - Replace the id, name, author, and description in `manifest.yml`.

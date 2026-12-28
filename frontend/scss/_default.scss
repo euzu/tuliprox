@@ -74,18 +74,20 @@ button {
   display: none !important;
 }
 
-select {
-  padding: 2px 4px;
-  background: transparent;
-  color: var(--text-color);
-  border: 1px solid var(--border-color);
-  border-radius: var(--border-radius);
-}
+@if $plain-elements {
+  select {
+    padding: 2px 4px;
+    background: transparent;
+    color: var(--text-color);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+  }
 
-select option {
-  background-color: var(--popup-background-color);
-  color: var(--popup-color);
-  border-color: var(--popup-border-color);
+  select option {
+    background-color: var(--popup-background-color);
+    color: var(--popup-color);
+    border-color: var(--popup-border-color);
+  }
 }
 
 @if $plain-elements {

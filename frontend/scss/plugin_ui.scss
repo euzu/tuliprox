@@ -132,7 +132,7 @@
 html,
 body {
   margin: 0;
-  padding: 0;
+  padding: var(--padding-default);
   background: transparent;
 }
 
@@ -200,6 +200,10 @@ tp-checkbox .tp__checkbox {
 
 .tp__input--error .tp__select-wrapper {
   border-color: var(--error-color);
+}
+
+tp-icon-button .tp__icon-button:focus-visible {
+  outline: 2px solid var(--input-focus-border-color);
 }
 
 // The web UI puts the label of a select in a form field.

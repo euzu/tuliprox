@@ -16,7 +16,7 @@ also an MCP tool, three sandboxed UI frames and a localized UI (en, de, fr).
 | Dashboard metrics | `metrics.collect` | `src/activity.rs` |
 | Refresh the fixture cache every 15 minutes | `tasks.run`, task `refresh-fixtures` | `src/api.rs` |
 | Fixtures for the UI and MCP | `rpc.call`, export `get-fixtures` | `src/api.rs` |
-| Sports Guide page, source-editor tile, EPG overlay | `ui/*.html` frames over the bridge | `ui/` |
+| Sports Guide page, tile, EPG overlay | `ui/*.html` frames; controls from the UI kit, `common.css` only the layout | `ui/` |
 
 ## Settings
 

@@ -143,20 +143,6 @@ button {
   display: none !important;
 }
 
-select {
-  padding: 2px 4px;
-  background: transparent;
-  color: var(--text-color);
-  border: 1px solid var(--border-color);
-  border-radius: var(--border-radius);
-}
-
-select option {
-  background-color: var(--popup-background-color);
-  color: var(--popup-color);
-  border-color: var(--popup-border-color);
-}
-
 option {
   cursor: pointer;
 }
@@ -1644,7 +1630,7 @@ dialog::backdrop {
 html,
 body {
   margin: 0;
-  padding: 0;
+  padding: var(--padding-default);
   background: transparent;
 }
 
@@ -1710,6 +1696,10 @@ tp-checkbox .tp__checkbox {
 
 .tp__input--error .tp__select-wrapper {
   border-color: var(--error-color);
+}
+
+tp-icon-button .tp__icon-button:focus-visible {
+  outline: 2px solid var(--input-focus-border-color);
 }
 
 .tp__select > label {
