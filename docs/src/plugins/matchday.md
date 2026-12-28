@@ -70,8 +70,8 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 
 ## Requirements
 
-- tuliprox **3.4.48 or newer**. The manifest sets `min_tuliprox_version: 3.4.48`; an older host marks the plugin
-  invalid with ``it needs tuliprox 3.4.48 or newer, this is <version>``.
+- tuliprox **3.4.47 or newer**. The manifest sets `min_tuliprox_version: 3.4.47`; an older host marks the plugin
+  invalid with ``it needs tuliprox 3.4.47 or newer, this is <version>``.
 - The host contract `managed-channel-hooks-v1-1`, the host imports `host-v1-2` and `host-v1-4`, and plugin SDK 1.1.0.
 - Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url`), the
   OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key), the Jolpica-F1 API
@@ -890,7 +890,7 @@ is open`, `off-season` or `the game has no matched stream`).
 
 ### The plugin is invalid or never loads
 
-An older host reports ``it needs tuliprox 3.4.48 or newer``. A host without `managed-channel-hooks-v1-1` or
+An older host reports ``it needs tuliprox 3.4.47 or newer``. A host without `managed-channel-hooks-v1-1` or
 `host-v1-4` cannot load the component at all. Approving without all four capabilities leaves the plugin unable to run
 its task or its network calls.
 

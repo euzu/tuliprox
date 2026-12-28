@@ -311,8 +311,8 @@ the UI kit the server delivers next to the bridge, so it follows the theme and l
 
 In `ui/menu.ts`, `render()` sets the heading, hint, slot and locale texts and the button label with
 `setAttribute("label", bridge.t("menu.show_toast"))`; a click on the button sends the toast. After editing `ui/menu.ts`,
-compile it to `ui/menu.js` (the command is in the header of the file) and repackage. See [Custom UI](./custom-ui.md)
-for the kit elements, attributes, properties and events.
+compile it to `ui/menu.js` in `$PLUGIN_DIR` (the command is in the header of the file) and repackage. See
+[Custom UI](./custom-ui.md) for the kit elements, attributes, properties and events.
 
 ## How to tell it worked
 

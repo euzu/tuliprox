@@ -3,7 +3,7 @@ name: Matchday
 version: 0.2.0
 api_version: 1
 # The page follows the UI kit of this version.
-min_tuliprox_version: 3.4.48
+min_tuliprox_version: 3.4.47
 category: automation
 author: tuliprox
 homepage: https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday

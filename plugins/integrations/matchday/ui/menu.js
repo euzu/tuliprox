@@ -141,7 +141,7 @@
     }
     // Without an id, only trust the place when nothing was added or removed,
     // so the focus cannot land on a different control.
-    if (!target && saved.index >= 0 && hosts.length === saved.count) target = hosts[saved.index];
+    if (!target && !saved.hostId && saved.index >= 0 && hosts.length === saved.count) target = hosts[saved.index];
     if (!target) return;
     var active = document.activeElement;
     if (active && active !== body && body.contains(active)) return;
@@ -758,6 +758,7 @@
   }
 
   function saveAlias() {
+    var sent = JSON.stringify(state.aliasDraft);
     var alias = state.aliasDraft.alias.trim();
     var team = state.aliasDraft.team_name.trim();
     if (!alias || !team) {
@@ -769,7 +770,8 @@
       team_name: team,
       league: state.aliasDraft.league.trim()
     }).then(function () {
-      state.aliasDraft = { alias: '', team_name: '', league: '' };
+      // What was typed while the save ran stays.
+      if (JSON.stringify(state.aliasDraft) === sent) state.aliasDraft = { alias: '', team_name: '', league: '' };
       tuliprox.toast('success', t('aliases.saved'));
       loadAliases();
     }, function (error) {
@@ -801,6 +803,7 @@
     body.appendChild(paragraph(t('aliases.count', { count: state.aliases.count || aliases.length }), 'muted small'));
     var rows = aliases.map(function (entry) {
       var remove = document.createElement('tp-icon-button');
+      remove.id = 'alias-delete-' + entry.alias;
       remove.setAttribute('icon', 'Delete');
       remove.setAttribute('label', t('aliases.delete'));
       remove.addEventListener('click', function () { deleteAlias(entry.alias); });

@@ -371,15 +371,16 @@
       if (!this._built) this._build();
       this._observer = new MutationObserver((mutations) => {
         var touched = mutations.some((mutation) => hasOption(mutation.addedNodes) || hasOption(mutation.removedNodes)
-          || (mutation.type === 'attributes' && mutation.target.nodeName === 'OPTION' && mutation.target.parentNode === this));
+          || this._isOption(mutation.type === 'characterData' ? mutation.target.parentNode : mutation.target));
         if (touched && !this._optionsProp) {
           if (!this._touched) this._value = this._initValue(this._domOpts());
           this._syncVal();
           if (this._open) this._renderList(this._search.value);
         }
       });
-      this._observer.observe(this, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'label', 'value'] });
+      this._observer.observe(this, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'label', 'value'] });
     }
+    _isOption(node) { return Boolean(node) && node.nodeName === 'OPTION' && node.parentNode === this; }
     disconnectedCallback() {
       if (this._open) this._close(false);
       if (this._observer) { this._observer.disconnect(); this._observer = null; }

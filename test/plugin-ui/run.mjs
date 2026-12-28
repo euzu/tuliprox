@@ -273,6 +273,25 @@ async function runDetails(page) {
     inputs: 1, changes: 1, shownAfter: 'None', valueAfter: '', checkedAfter: true, ariaAfter: 'true',
   }), `gone option and empty pick: ${JSON.stringify(gone)}`);
 
+  const retexted = await page.run(`(async () => {
+    const form = document.createElement('form');
+    form.innerHTML = '<tp-select name="pick" required><option>one</option></tp-select>';
+    document.body.append(form);
+    const read = () => [form.firstElementChild.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    form.firstElementChild.value = 'one';
+    const states = [read()];
+    const option = form.querySelector('option');
+    option.firstChild.data = 'two';
+    await new Promise((done) => setTimeout(done, 0));
+    states.push(read());
+    option.textContent = 'one';
+    await new Promise((done) => setTimeout(done, 0));
+    states.push(read());
+    form.remove();
+    return states.join(' ');
+  })()`);
+  check(retexted === 'one,pick,one,true ,,false one,pick,one,true', `an option with a new text: ${retexted}`);
+
   const preOptions = await page.run(`(() => {
     const form = document.createElement('form');
     const select = document.createElement('tp-select');
