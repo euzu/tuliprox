@@ -142,7 +142,10 @@ async function runDetails(page) {
   await sleep(100);
   check(await page.run(`document.querySelector('#kit-dialog').open && document.querySelector('#kit-dialog').hasAttribute('open')`),
     'a dialog that is closed and opened again stays open');
-  await page.run(`document.querySelector('#kit-dialog').close()`);
+  await page.run(`(() => { document.querySelector('#kit-dialog').close(); document.querySelector('#kit-select-search').focus(); })()`);
+  await sleep(100);
+  check(await page.run(`document.querySelector('#kit-select-search').contains(document.activeElement)`),
+    'a closed dialog takes the focus from no other field');
 
   await page.run(`(() => { window.__searchEvents = [];
     for (const type of ['input', 'change']) document.querySelector('#kit-select-search')
