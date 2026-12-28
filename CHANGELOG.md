@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Matchday: separate feeds are now also recognised from a team name outside the matchup (for example
+  `(Rockets In-Arena)`) and from a custom `feed_team` regex on `sources[]`, after the configured and
+  built-in Home/Away badges.
+
 - Fixed: an HLS stream no longer ends right after a failover when the new group member needs a moment for its first
   segments. Tuliprox now waits for them, at most 15 seconds.
 - Fixed: a player that goes away before the provider answers no longer blocks a connection of its user for up to 30 minutes.

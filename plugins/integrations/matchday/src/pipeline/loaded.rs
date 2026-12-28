@@ -32,8 +32,10 @@ use crate::{
     matching::{
         classifier::{ClassifiedStream, FeedSide as ClassifierFeedSide},
         detection::DetectionKeywords,
+        feed::resolve_event_feed_side,
         matcher::{MatcherConfig, StreamMatcher},
         result::{MatchOutcome, ResultCategory},
+        team_matcher::UserAlias,
     },
     settings::SourceSettings,
     state::{
@@ -183,8 +185,8 @@ fn reason_of(outcome: &MatchOutcome) -> Option<String> {
         .or_else(|| outcome.excluded_reason.map(|reason| reason.as_str().to_string()))
 }
 
-fn feed_side_of(classified: &ClassifiedStream) -> Option<LifecycleFeedSide> {
-    classified.feed_hint.map(|side| match side {
+fn lifecycle_side(side: Option<ClassifierFeedSide>) -> Option<LifecycleFeedSide> {
+    side.map(|side| match side {
         ClassifierFeedSide::Home => LifecycleFeedSide::Home,
         ClassifierFeedSide::Away => LifecycleFeedSide::Away,
     })
@@ -195,6 +197,7 @@ struct RecordContext<'a> {
     keywords: &'a KeywordSet,
     corrections: &'a user::Corrections,
     events: &'a BTreeMap<String, crate::model::Event>,
+    aliases: &'a [UserAlias],
 }
 
 fn build_record(
@@ -205,7 +208,7 @@ fn build_record(
     classified: &ClassifiedStream,
     context: &RecordContext<'_>,
 ) -> StreamMatch {
-    let RecordContext { keywords, corrections, events } = *context;
+    let RecordContext { keywords, corrections, events, aliases } = *context;
     let outcome = best(outcomes);
     let mut record = match outcome {
         Some(outcome) => StreamMatch {
@@ -222,7 +225,7 @@ fn build_record(
                 .or_else(|| outcome.event.as_ref().map(|event| event.league.clone())),
             match_method: outcome.match_method.map(|method| method.as_str().to_string()),
             segment: classified.card_segment.clone(),
-            feed_side: feed_side_of(classified),
+            feed_side: lifecycle_side(outcome.feed_side),
             keyword: outcome.event.as_ref().and_then(|event| {
                 keywords
                     .match_stream(
@@ -260,6 +263,7 @@ fn build_record(
             record.event_id = None;
             record.league = None;
             record.keyword = None;
+            record.feed_side = None;
             record.reason = Some("user_skipped".to_string());
         } else {
             record.category = MatchCategory::Matched;
@@ -267,6 +271,14 @@ fn build_record(
             record.reason = None;
             // League and keyword follow the pinned event, not the matcher's guess.
             let pinned = events.get(target);
+            match pinned {
+                Some(pinned) => {
+                    record.feed_side = lifecycle_side(resolve_event_feed_side(classified, pinned, aliases));
+                }
+                None => {
+                    record.feed_side = lifecycle_side(classified.feed_hint);
+                }
+            }
             record.league = pinned.map(|event| event.league.clone());
             record.keyword = pinned.and_then(|event| {
                 keywords
@@ -409,7 +421,8 @@ fn match_batch(
         let stream = &inventory[(start + step) % total];
         let (outcomes, classified) =
             matcher.match_stream_classified(state::stream_id(&stream.stream_key), &stream.name, today);
-        let context = RecordContext { keywords: &keyword_set, corrections: &corrections, events: &events };
+        let context =
+            RecordContext { keywords: &keyword_set, corrections: &corrections, events: &events, aliases: &aliases };
         records.push(build_record(stream, input, run.pass, &outcomes, &classified, &context));
         examined += 1;
     }
@@ -669,7 +682,7 @@ mod record_tests {
             1,
             outcomes,
             &classified,
-            &RecordContext { keywords, corrections: &corrections, events },
+            &RecordContext { keywords, corrections: &corrections, events, aliases: &[] },
         )
     }
 

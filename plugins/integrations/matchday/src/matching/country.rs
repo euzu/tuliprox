@@ -37,6 +37,30 @@ fn table() -> &'static HashMap<String, String> {
     })
 }
 
+/// Every normalized variant that stands for `canonical`.
+pub(crate) fn variants_for(canonical: &str) -> &'static [String] {
+    static REVERSE: OnceLock<std::collections::HashMap<String, Vec<String>>> = OnceLock::new();
+    static EMPTY: &[String] = &[];
+    let map = REVERSE.get_or_init(|| {
+        let pairs: Vec<(String, String)> =
+            serde_json::from_str::<Vec<(String, String)>>(COUNTRIES_JSON).unwrap_or_default();
+        let mut reverse: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for (variant, canonical_name) in pairs {
+            let variant = normalize(&variant);
+            let canonical_name = normalize(&canonical_name);
+            if variant.is_empty() || canonical_name.is_empty() {
+                continue;
+            }
+            let list = reverse.entry(canonical_name).or_default();
+            if !list.contains(&variant) {
+                list.push(variant);
+            }
+        }
+        reverse
+    });
+    map.get(&normalize(canonical)).map_or(EMPTY, Vec::as_slice)
+}
+
 /// The normalized canonical country name `name` stands for, if any.
 ///
 /// The answer is in the same shape the matching tables store ("brazil",

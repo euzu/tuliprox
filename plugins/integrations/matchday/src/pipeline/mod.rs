@@ -129,7 +129,7 @@ pub fn cached_events(settings: &Settings, leagues: &[String], tz: &Tz, now: i64)
 
 /// Feed badge detection version. Bump it when a badge pattern changes, so
 /// verdicts remembered under the old patterns are scored again.
-const FEED_DETECTION_VERSION: u32 = 1;
+const FEED_DETECTION_VERSION: u32 = 2;
 
 /// A fingerprint of the settings that shape matching: the tracked leagues, the
 /// source filters, the day window, the timezone and the feed terms. A change
@@ -164,7 +164,13 @@ pub fn feed_terms_fingerprint(settings: &Settings) -> String {
     let feed = settings.lifecycle();
     let home_terms = serde_json::to_string(&feed.feed_separation.home_terms).unwrap_or_default();
     let away_terms = serde_json::to_string(&feed.feed_separation.away_terms).unwrap_or_default();
-    crate::state::digest(&format!("feed{FEED_DETECTION_VERSION}|{home_terms}|{away_terms}"))
+    let feed_team_sources: Vec<(String, Option<String>)> = settings
+        .sources()
+        .iter()
+        .map(|source| (source.input.clone(), source.custom_regex.feed_team_source().map(str::to_string)))
+        .collect();
+    let feed_team = serde_json::to_string(&feed_team_sources).unwrap_or_default();
+    crate::state::digest(&format!("feed{FEED_DETECTION_VERSION}|{home_terms}|{away_terms}|{feed_team}"))
 }
 
 /// The team identity index of the events in hand: every cached team with the

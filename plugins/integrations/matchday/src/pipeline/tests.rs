@@ -1544,3 +1544,100 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
     let first = format!("{:?}", ordered.channels.first());
     assert!(first.contains("/10.ts") || first.contains("/11.ts"), "{first}");
 }
+
+#[test]
+fn team_name_feed_marks_split_the_nba_example_streams() {
+    use crate::lifecycle::identity::FeedSide;
+
+    const DEC27: i64 = 1_798_372_800;
+    mock::reset();
+    mock::set_now(DEC27);
+    let mut home = team("30", "Oklahoma City Thunder", "OKC");
+    home.short_name = "Thunder".to_string();
+    home.league = "nba".to_string();
+    home.sport = "basketball".to_string();
+    home.location = Some("Oklahoma City".to_string());
+    let mut away = team("14", "Houston Rockets", "HOU");
+    away.short_name = "Rockets".to_string();
+    away.league = "nba".to_string();
+    away.sport = "basketball".to_string();
+    away.location = Some("Houston".to_string());
+    let mut game = event("evt-nba", DEC27 + 1800);
+    game.league = "nba".to_string();
+    game.sport = "basketball".to_string();
+    game.name = "Houston Rockets at Oklahoma City Thunder".to_string();
+    game.short_name = "HOU @ OKC".to_string();
+    game.home = home;
+    game.away = away;
+    cache::store("nba", 20261227, &[game], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let nba_settings = |source_extra: &str| {
+        settings(&format!(
+            r#"{{
+                "leagues":["nba"],
+                "timezone":"UTC",
+                "days_ahead":3,
+                "sources":[{{"input":"Provider A","groups":["^Sports$"]{source_extra}}}],
+                "lifecycle":{{
+                    "create":"before_event",
+                    "pre_buffer_minutes":60,
+                    "delete":"after_event",
+                    "post_buffer_minutes":60,
+                    "feed_separation":{{"enabled":true,"label_style":"team_name"}}
+                }}
+            }}"#
+        ))
+    };
+    let streams = vec![
+        channel(
+            0,
+            "10",
+            "NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena) @ 27 Dec 03:30 PM ET",
+            "Sports",
+            ItemType::Live,
+        ),
+        channel(
+            1,
+            "11",
+            "NBA League Pass 02: Rockets vs Thunder (Thunder In-Arena) @ 27 Dec 03:30 PM ET",
+            "Sports",
+            ItemType::Live,
+        ),
+    ];
+    let cfg = nba_settings("");
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the first hook succeeds");
+    // A second pass replays the cached verdicts and keeps the sides.
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the cache-hit hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let side_of =
+        |key: &str| report.streams.iter().find(|stream| stream.stream_key == key).and_then(|stream| stream.feed_side);
+    assert_eq!(side_of("10"), Some(FeedSide::Away));
+    assert_eq!(side_of("11"), Some(FeedSide::Home));
+
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 2, "the team-name feeds get separate channels");
+    let mut names: std::collections::BTreeMap<String, String> =
+        result.channels.iter().map(|channel| (channel.id.clone(), channel.value.name.clone())).collect();
+    assert_eq!(
+        names.remove(&format!("{EVENT_TVG_PREFIX}evt-nba-feed-14")).as_deref(),
+        Some("NBA | HOU/OKC (Houston Rockets)")
+    );
+    assert_eq!(
+        names.remove(&format!("{EVENT_TVG_PREFIX}evt-nba-feed-30")).as_deref(),
+        Some("NBA | HOU/OKC (Oklahoma City Thunder)")
+    );
+    assert!(names.is_empty(), "unexpected channels {names:?}");
+
+    // A feed_team change invalidates the cached verdicts and reclassifies.
+    let with_feed_team = nba_settings(r#","feed_team":"\\((?P<feed_team>[A-Za-z]+) In-Arena\\)""#);
+    assert_ne!(super::settings_fingerprint(&cfg), super::settings_fingerprint(&with_feed_team));
+    assert_ne!(super::feed_terms_fingerprint(&cfg), super::feed_terms_fingerprint(&with_feed_team));
+    on_playlist_loaded(&with_feed_team, "Provider A", &streams).expect("the reclassified hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let side_of =
+        |key: &str| report.streams.iter().find(|stream| stream.stream_key == key).and_then(|stream| stream.feed_side);
+    assert_eq!(side_of("10"), Some(FeedSide::Away), "reclassified with feed_team");
+    assert_eq!(side_of("11"), Some(FeedSide::Home), "reclassified with feed_team");
+    let result = reconcile(&with_feed_team, &request("Main TV")).expect("the second reconcile succeeds");
+    assert_eq!(result.channels.len(), 2);
+}

@@ -22,6 +22,7 @@ use crate::{
         classifier::{classify_stream, ClassifiedStream, ClassifyOptions, CustomRegexConfig, StreamCategory},
         detection::DetectionKeywords,
         event_matcher::match_event_card,
+        feed::resolve_event_feed_side,
         identity::{TaughtTeam, TeamIdentityIndex},
         racing_matcher::{match_racing, RacingSettings},
         result::{FailedReason, FilteredReason, MatchMethod, MatchOutcome, ResultCategory},
@@ -608,6 +609,16 @@ impl<'a> StreamMatcher<'a> {
         counts.into_iter().max_by_key(|(_, count)| *count).map(|(sport, _)| sport)
     }
 
+    fn apply_feed_side(&self, outcomes: &mut [MatchOutcome], classified: &ClassifiedStream) {
+        for outcome in outcomes.iter_mut() {
+            outcome.feed_side = outcome
+                .event
+                .as_ref()
+                .and_then(|event| resolve_event_feed_side(classified, event, self.user_aliases))
+                .or(classified.feed_hint);
+        }
+    }
+
     /// Matches one stream. A single-team stream can produce one outcome per
     /// event; every other category produces exactly one or a day-feed fan-out.
     pub fn match_stream(&mut self, stream_id: i64, stream_name: &str, target_date: NaiveDate) -> Vec<MatchOutcome> {
@@ -628,32 +639,29 @@ impl<'a> StreamMatcher<'a> {
         };
         let fingerprint = self.fingerprint(stream_id, stream_name);
         if self.cache.is_user_skipped(&fingerprint) {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::UserSkipped)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("Skipped by user")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::UserSkipped)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("Skipped by user")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
 
         if classified.category == StreamCategory::Placeholder {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::NotEvent)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("unclassifiable")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::NotEvent)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("unclassifiable")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
         if classified.category == StreamCategory::TeamOnly && !self.config.team_streams_enabled {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::NotEvent)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("team_streams_disabled")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::NotEvent)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("team_streams_disabled")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
         if !self.config.name_match_enabled
             && matches!(
@@ -666,18 +674,19 @@ impl<'a> StreamMatcher<'a> {
                     | StreamCategory::AllStar
             )
         {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::NotEvent)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("name_match_disabled")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::NotEvent)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("name_match_disabled")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
 
         if self.config.negative_cache_enabled {
             if let Some(replayed) = self.replayed_failure(&fingerprint, stream_name, stream_id, target_date) {
-                return (vec![replayed], classified);
+                let mut outcomes = vec![replayed];
+                self.apply_feed_side(&mut outcomes, &classified);
+                return (outcomes, classified);
             }
         }
 
@@ -689,7 +698,9 @@ impl<'a> StreamMatcher<'a> {
                 | StreamCategory::AllStar
         ) {
             if let Some(cached) = self.cached_match(&fingerprint, &classified, target_date, stream_id, stream_name) {
-                return (vec![cached], classified);
+                let mut outcomes = vec![cached];
+                self.apply_feed_side(&mut outcomes, &classified);
+                return (outcomes, classified);
             }
         }
 
@@ -714,6 +725,7 @@ impl<'a> StreamMatcher<'a> {
         };
 
         self.remember(&fingerprint, &outcomes, target_date);
+        self.apply_feed_side(&mut outcomes, &classified);
         for outcome in &mut outcomes {
             if outcome.stream_name.is_none() {
                 outcome.stream_name = Some(stream_name.to_string());
@@ -1002,16 +1014,15 @@ impl<'a> StreamMatcher<'a> {
             let event =
                 entry.pinned_event.as_deref().cloned().or_else(|| self.listed_event(&entry.league, &entry.event_id))?;
             self.cache.touch(fingerprint, self.config.generation);
-            return Some(
-                MatchOutcome::matched(MatchMethod::UserCorrected, event)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detected_league(&entry.league)
-                    .with_parsed_sides(
-                        classified.team1.as_deref().unwrap_or(""),
-                        classified.team2.as_deref().unwrap_or(""),
-                    ),
-            );
+            let outcome = MatchOutcome::matched(MatchMethod::UserCorrected, event)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detected_league(&entry.league)
+                .with_parsed_sides(
+                    classified.team1.as_deref().unwrap_or(""),
+                    classified.team2.as_deref().unwrap_or(""),
+                );
+            return Some(outcome);
         }
 
         // The event comes from the current pool: a verdict whose event is gone is a
@@ -1280,6 +1291,9 @@ mod tests {
             sport_hint: None,
             custom_regex_used: false,
             feed_hint: None,
+            feed_team_hint: None,
+            feed_text: String::new(),
+            matchup_split: None,
         }
     }
 
