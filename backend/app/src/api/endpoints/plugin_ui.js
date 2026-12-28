@@ -838,6 +838,9 @@
           if (!byScript) this.dispatchEvent(new Event('close', { bubbles: true }));
           var back = this._returnFocus;
           this._returnFocus = null;
+          // Another field can have the focus by now.
+          var active = document.activeElement;
+          if (active && active !== document.body && !this._dialog.contains(active)) return;
           if (back && back !== document.body && typeof back.focus === 'function' && back.isConnected) back.focus();
         });
         var existing = [];

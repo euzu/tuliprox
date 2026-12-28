@@ -129,11 +129,11 @@ async fn get_updates(State(app_state): State<Arc<AppState>>) -> Response {
     Json(plugins.updates_dto(&config, Vec::new()).await).into_response()
 }
 
-/// `config.yml` as the file has it (`${env:VAR}` unresolved, nothing prepared).
+/// `config.yml` with the plugin section as written, nothing prepared.
 #[cfg(feature = "plugins")]
 async fn read_written_dto(app_config: &AppConfig) -> Result<shared::model::ConfigDto, TuliproxError> {
     let read_path = app_config.paths.load().config_file_path.clone();
-    tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
+    tokio::task::spawn_blocking(move || crate::config_loader::read_config_file_with_written_sections(&read_path))
         .await
         .map_err(|err| TuliproxError::Config(format!("Could not read config.yml: {err}")))?
 }

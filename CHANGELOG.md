@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Web UI saves keep `${env:VAR}` references in `config.yml` and `source.yml`.** Saving used to write the resolved
+  values back, so a secret that the file held as a reference landed in plain text. An unchanged value now keeps its
+  reference as written; a changed value is written as entered. A reference typed into a field is quoted when its
+  expanded value needs it. The same holds for plugin settings, plugin updates and
+  marketplace sources. A secret that an earlier save already wrote in plain text stays plain: replace it by its
+  `${env:VAR}` reference by hand, and rotate it if it was shared.
+
 - **Matchday finds international cricket again.** `cricket-test`, `cricket-odi` and `cricket-t20i` answered http 404,
   because ESPN has no league for a whole class. The task now reads the current tours and collects their matches. A Test
   keeps its channel over all its days, and a stream that states a later day of a Test matches it.
