@@ -235,6 +235,7 @@ pub(crate) struct HlsAvailabilityReevaluationCycle {
     pub(crate) failed_closed_retry: Option<HlsTerminalFailedClosedReason>,
     pub(crate) awaiting_evidence: bool,
     pub(crate) handoff_defer_until_ms: Option<u64>,
+    pub(crate) requested_at_ms: Option<u64>,
 }
 
 impl HlsAvailabilityReevaluationCycle {
@@ -247,6 +248,7 @@ impl HlsAvailabilityReevaluationCycle {
             failed_closed_retry: None,
             awaiting_evidence: false,
             handoff_defer_until_ms: None,
+            requested_at_ms: None,
         }
     }
 
@@ -267,6 +269,7 @@ impl HlsAvailabilityReevaluationCycle {
     pub(crate) fn restart(&self, now_ms: u64) -> Self {
         let mut cycle = Self::new(now_ms);
         cycle.handoff_defer_until_ms = self.handoff_defer_until_ms;
+        cycle.requested_at_ms = self.requested_at_ms;
         if self.handoff_defer_until_ms.is_some() {
             cycle.attempts_completed = self.attempts_completed;
         }
@@ -406,6 +409,22 @@ async fn read_handoff_state(
     (handoff_pending, marker, filling, member_failed, policy_runtime)
 }
 
+/// Ends a deferral that is not from an own request, and an own request deferral once the
+/// marker shows a switch at or after the request.
+fn finish_request_deferral(
+    cycle: &mut HlsAvailabilityReevaluationCycle,
+    marker: Option<&crate::session::HlsHandoffFirstWindow>,
+) {
+    match cycle.requested_at_ms {
+        None => cycle.handoff_defer_until_ms = None,
+        Some(requested_at_ms) if marker.is_some_and(|marker| marker.handoff_at_ms >= requested_at_ms) => {
+            cycle.handoff_defer_until_ms = None;
+            cycle.requested_at_ms = None;
+        }
+        Some(_) => {}
+    }
+}
+
 pub(crate) async fn evaluate_post_refresh_terminal_attempt(
     ctx: &HlsCtx,
     session: &HlsSessionHandle,
@@ -433,26 +452,27 @@ pub(crate) async fn evaluate_post_refresh_terminal_attempt(
             return defer_post_refresh_terminal_for_handoff(owner_key, cycle, marker.deadline_ms, now_ms);
         }
     } else {
-        // A deferral for a request that got no switch ends when the marker shows a switch
-        // published at or after the request. Every deferral bound is its request time
-        // plus the handoff bound, so the request time is the bound minus that span.
-        if let Some(defer_until_ms) = cycle.handoff_defer_until_ms {
-            let requested_at_ms = defer_until_ms.saturating_sub(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
-            if marker.as_ref().is_some_and(|marker| marker.handoff_at_ms >= requested_at_ms) {
-                cycle.handoff_defer_until_ms = None;
-            }
-        }
-        let marker_allows_request = marker.as_ref().is_none_or(|marker| now_ms >= marker.deadline_ms || member_failed);
-        if cycle.handoff_defer_until_ms.is_none() && marker_allows_request {
+        finish_request_deferral(cycle, marker.as_ref());
+        if cycle.handoff_defer_until_ms.is_none() {
             if let Some(runtime) = policy_runtime.as_ref() {
-                // Ask for the member switch while the playback reserve still covers it. Decided
-                // before the terminal decision so an exhausted reserve cannot commit it first.
-                if member_failover_controlling_lease(ctx, session, &owner_key.proxy_session_id, now_ms).await.is_some()
+                if let Some(controlling) =
+                    member_failover_controlling_lease(ctx, session, &owner_key.proxy_session_id, now_ms).await
                 {
-                    runtime.notify_member_unhealthy(session, HlsMemberUnhealthyReason::ReservePressure);
-                    let defer_until_ms = now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
-                    cycle.handoff_defer_until_ms = Some(defer_until_ms);
-                    return defer_post_refresh_terminal_for_handoff(owner_key, cycle, defer_until_ms, now_ms);
+                    // Ask before the terminal decision so an exhausted reserve cannot commit it
+                    // first. While a delivered member still stands before its deadline, only a
+                    // controlling lease that would publish the terminal now may ask.
+                    let marker_allows_request = marker.as_ref().is_none_or(|marker| {
+                        now_ms >= marker.deadline_ms
+                            || member_failed
+                            || (marker.delivered && controlling.may_publish_terminal)
+                    });
+                    if marker_allows_request {
+                        runtime.notify_member_unhealthy(session, HlsMemberUnhealthyReason::ReservePressure);
+                        let defer_until_ms = now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
+                        cycle.handoff_defer_until_ms = Some(defer_until_ms);
+                        cycle.requested_at_ms = Some(now_ms);
+                        return defer_post_refresh_terminal_for_handoff(owner_key, cycle, defer_until_ms, now_ms);
+                    }
                 }
             }
         }

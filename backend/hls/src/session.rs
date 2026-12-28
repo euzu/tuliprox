@@ -690,17 +690,27 @@ impl HlsSession {
 
     /// Whether the new member already failed its first window: a failed manifest
     /// fetch counts, and so does a failed segment at or above the first new proxy
-    /// sequence. Real failures carry their own messages, so the wait must not hide them.
+    /// sequence and the current publishable head. A leading segment skipped as
+    /// missing at the live edge sits below the moved head and does not count;
+    /// once the head has run past the tail every segment was skipped, so the
+    /// failures from the first new sequence count again. Real failures carry
+    /// their own messages, so the wait must not hide them.
     pub(crate) fn handoff_first_window_member_failed(&self) -> bool {
         let Some(marker) = self.handoff_first_window.as_ref() else { return false };
-        self.origin_refresh.consecutive_failures > 0
-            || self.segments.values().any(|entry| {
-                entry.proxy_seq >= marker.first_new_proxy_seq
-                    && matches!(
-                        entry.status,
-                        SegmentCacheStatus::FailedRetryable { .. } | SegmentCacheStatus::FailedPermanent { .. }
-                    )
-            })
+        if self.origin_refresh.consecutive_failures > 0 {
+            return true;
+        }
+        let first_counted_seq = match (self.publishable_origin_head_proxy_seq, self.publishable_origin_tail_proxy_seq) {
+            (Some(head), Some(tail)) if head <= tail => marker.first_new_proxy_seq.max(head),
+            _ => marker.first_new_proxy_seq,
+        };
+        self.segments.values().any(|entry| {
+            entry.proxy_seq >= first_counted_seq
+                && matches!(
+                    entry.status,
+                    SegmentCacheStatus::FailedRetryable { .. } | SegmentCacheStatus::FailedPermanent { .. }
+                )
+        })
     }
 
     /// Whether the first window of the new member is still filling: the marker is
