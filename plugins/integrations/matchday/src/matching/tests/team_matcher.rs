@@ -727,3 +727,20 @@ fn the_shared_team_rows_are_the_corpus_shape() {
         .collect();
     assert!(!rows.is_empty());
 }
+
+#[test]
+fn feed_marks_on_a_side_do_not_break_event_matching() {
+    let today = reference_day();
+    let thunder = team("Oklahoma City Thunder", "Thunder", "OKC", "nba", "basketball");
+    let rockets = team("Houston Rockets", "Rockets", "HOU", "nba", "basketball");
+    let game = event("nba-feed", thunder, rockets, utc(today, 19), "nba", "basketball");
+    for stream in [
+        "Rockets vs Thunder Thunder Feed",
+        "Rockets vs Thunder [HOU]",
+        "Rockets vs Thunder - Houston Rockets",
+        "Houston Rockets Feed - Rockets vs Thunder",
+    ] {
+        let outcome = run_simple(stream, std::slice::from_ref(&game), "nba", today);
+        assert_eq!(outcome.category, ResultCategory::Matched, "{stream}: {:?}", outcome.detail);
+    }
+}

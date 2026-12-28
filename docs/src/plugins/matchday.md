@@ -332,7 +332,7 @@ configuration never aborts the instance.
 | `linear` | `[]` | Regular expressions over the names of normal channels whose guide titles are searched for games. |
 | `leagues` | `[]` | Leagues this source matches against; empty uses the global `leagues`. |
 | `teams` | `""` | Regex extracting the two sides, with named groups `team1` and `team2`. |
-| `date`, `month`, `day`, `time`, `league`, `fighters`, `event_name` | `""` | Custom extraction regexes for stream names the built-in patterns do not cover. |
+| `date`, `month`, `day`, `time`, `league`, `fighters`, `event_name`, `feed_team` | `""` | Custom extraction regexes for stream names the built-in patterns do not cover. |
 
 ### `lifecycle`
 
@@ -357,7 +357,13 @@ configuration never aborts the instance.
 
 #### Feed badges
 
-A stream names its feed with a badge. Matchday strips the badge before it reads the teams, so the badge never
+A stream names its feed with a badge. Detection runs in this order: configured
+`home_terms`/`away_terms` and built-in Home/Away badges, then a custom
+`feed_team` regex on `sources[]` (named group `feed_team` or group 1), then an
+automatic team-name check: text outside the matchup (`A vs B`) that names
+exactly one event team names that side's feed, for example
+`Rockets vs Thunder (Rockets In-Arena)` for the Rockets feed. Naming both
+teams or neither keeps the side unknown. Matchday strips the badge before it reads the teams, so the badge never
 pollutes a team name. A badge is one of:
 
 - `home` or `away` followed by `feed`, `team feed`, `broadcast`, `call`, `commentary` or `stream`, anywhere in the

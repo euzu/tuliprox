@@ -501,7 +501,7 @@ impl SourceSettings {
 fn parse_custom_regex(section: &Section<'_>) -> CustomRegexConfig {
     let nested = section.sub("custom_regex");
     type Builder = fn(CustomRegexConfig, &str) -> CustomRegexConfig;
-    let builders: [(&str, Builder); 8] = [
+    let builders: [(&str, Builder); 9] = [
         ("teams", CustomRegexConfig::with_teams),
         ("date", CustomRegexConfig::with_date),
         ("month", CustomRegexConfig::with_month),
@@ -510,6 +510,7 @@ fn parse_custom_regex(section: &Section<'_>) -> CustomRegexConfig {
         ("league", CustomRegexConfig::with_league),
         ("fighters", CustomRegexConfig::with_fighters),
         ("event_name", CustomRegexConfig::with_event_name),
+        ("feed_team", CustomRegexConfig::with_feed_team),
     ];
     let mut config = CustomRegexConfig::default();
     for (key, apply) in builders {
@@ -1888,6 +1889,20 @@ mod tests {
         assert_eq!(source.leagues, ["nfl", "eng.1"]);
         assert!(source.custom_regex.teams_enabled());
         assert_eq!(settings.all_league_codes(), ["nfl", "eng.1"]);
+    }
+
+    #[test]
+    fn feed_team_regex_parses_from_flat_key_and_nested_object() {
+        let flat = parse(r#"{"sources":[{"input":"Provider A","feed_team":"(?P<feed_team>[A-Za-z]+) In-Arena"}]}"#);
+        let source = &flat.sources()[0];
+        assert!(source.custom_regex.feed_team_enabled());
+        assert_eq!(source.custom_regex.feed_team_source(), Some("(?P<feed_team>[A-Za-z]+) In-Arena"));
+
+        let nested =
+            parse(r#"{"sources":[{"input":"Provider A","custom_regex":{"feed_team":"(?<feed_team>[A-Z]+)"}}]}"#);
+        let source = &nested.sources()[0];
+        assert!(source.custom_regex.feed_team_enabled());
+        assert_eq!(source.custom_regex.feed_team_source(), Some("(?<feed_team>[A-Z]+)"));
     }
 
     #[test]

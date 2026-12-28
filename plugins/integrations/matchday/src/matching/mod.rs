@@ -32,6 +32,7 @@ pub mod constants;
 pub mod country;
 pub mod detection;
 pub mod event_matcher;
+pub mod feed;
 pub mod fuzz;
 pub mod identity;
 pub mod matcher;

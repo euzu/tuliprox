@@ -13,7 +13,7 @@
 //! a filtered stream is an expected exclusion and does not count against the
 //! match rate.
 
-use crate::model::Event;
+use crate::{matching::classifier::FeedSide, model::Event};
 use std::collections::BTreeMap;
 
 /// The top-level category of a match result.
@@ -364,6 +364,8 @@ pub struct MatchOutcome {
     pub found_league: Option<String>,
     /// For a league-not-included exclusion: that league's display name.
     pub found_league_name: Option<String>,
+    /// The feed side resolved against the matched event.
+    pub feed_side: Option<FeedSide>,
 }
 
 impl MatchOutcome {
@@ -390,6 +392,7 @@ impl MatchOutcome {
             time_only: false,
             found_league: None,
             found_league_name: None,
+            feed_side: None,
         }
     }
 
@@ -434,6 +437,7 @@ impl MatchOutcome {
             stream_id: matched.stream_id,
             parsed_team1: matched.parsed_team1.clone(),
             parsed_team2: matched.parsed_team2.clone(),
+            feed_side: matched.feed_side,
             ..Self::base(ResultCategory::Excluded)
         }
     }

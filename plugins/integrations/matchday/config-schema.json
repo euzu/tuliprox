@@ -1729,6 +1729,12 @@
             "type": "string",
             "title": "settings.sources.items.event_name.title",
             "default": ""
+          },
+          "feed_team": {
+            "type": "string",
+            "title": "settings.sources.items.feed_team.title",
+            "description": "settings.sources.items.feed_team.description",
+            "default": ""
           }
         },
         "required": [
