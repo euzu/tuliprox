@@ -1707,16 +1707,23 @@ fn apply_custom_datetime_regex(
 }
 
 /// The sport a tour title with a match format states ("England tour of South
-/// Africa - 2nd Test"). Rugby tours play Tests too. The title ends at a pipe, so
-/// a format in the channel label after it is not read.
+/// Africa - 2nd Test"). Rugby tours play Tests too. The format may also open the
+/// matchup after a pipe ("... | 2nd Test - South Africa vs England"); a format in a
+/// channel label is not read.
 fn detect_tour_sport_hint(text: &str) -> Option<Hint> {
+    static TITLE: OnceLock<Option<Regex>> = OnceLock::new();
     static LIMITED_OVERS: OnceLock<Option<Regex>> = OnceLock::new();
     static TEST: OnceLock<Option<Regex>> = OnceLock::new();
-    if is_match(&LIMITED_OVERS, r"\btour of\b[^|]*\b(?:ODI|T20I?)s?\b", text) {
-        return Some(Hint::One("cricket".to_string()));
+    let title = captures(cached(&TITLE, r"\btour of\b([^|]*)(?:\|([^|]*)\s-\s)?")?, text)?;
+    for part in [title.get(1), title.get(2)].into_iter().flatten() {
+        if is_match(&LIMITED_OVERS, r"\b(?:ODI|T20I?)s?\b", part.as_str()) {
+            return Some(Hint::One("cricket".to_string()));
+        }
+        if is_match(&TEST, r"\bTest\b", part.as_str()) {
+            return Some(Hint::Many(vec!["cricket".to_string(), "rugby".to_string()]));
+        }
     }
-    is_match(&TEST, r"\btour of\b[^|]*\bTest\b", text)
-        .then(|| Hint::Many(vec!["cricket".to_string(), "rugby".to_string()]))
+    None
 }
 
 fn resolve_hints(text: &str, stream_name: &str, options: &ClassifyOptions<'_>) -> (Option<Hint>, Option<Hint>) {

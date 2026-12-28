@@ -109,7 +109,8 @@ impl Provider {
 
     /// One day of an international cricket class, collected from every tour that
     /// plays it. A tour that fails, or that `deadline` leaves no time for, fails the
-    /// day, so a partial day is never cached.
+    /// day, so a partial day is never cached. An answer without the expected lists is
+    /// a failure too, not a day without matches.
     fn cricket_scoreboard(
         &self,
         class: cricket::Class,
@@ -120,13 +121,16 @@ impl Provider {
         deadline: i64,
     ) -> Result<Vec<Event>, Error> {
         let header = self.client.scoreboard_header(sport, day)?;
+        let missing = |what: &str| Error::Http(client::Error::Decode(format!("{what} missing")));
         let mut events = Vec::new();
-        for tour in cricket::tours(&header, class) {
+        for tour in cricket::tours(&header, class).ok_or_else(|| missing("the list of sports is"))? {
             if clock::now_unix() >= deadline {
                 return Err(Error::Deadline);
             }
             let payload = self.client.scoreboard(sport, &tour, day)?;
-            events.extend(cricket::events(&payload, class, league, sport, tz));
+            events.extend(
+                cricket::events(&payload, class, league, sport, tz).ok_or_else(|| missing("the tour events are"))?,
+            );
         }
         Ok(events)
     }

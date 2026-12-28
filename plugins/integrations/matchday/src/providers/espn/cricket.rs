@@ -57,25 +57,29 @@ impl Class {
 }
 
 /// The league ids of the tours in a scoreboard header that play `class`, in
-/// payload order.
+/// payload order. `None` when the payload is no scoreboard header; a day without
+/// cricket still lists the sport, without `leagues`.
 #[must_use]
-pub fn tours(header: &Value, class: Class) -> Vec<String> {
+pub fn tours(header: &Value, class: Class) -> Option<Vec<String>> {
+    let sports = header.get("sports")?.as_array()?;
     let mut ids: Vec<String> = Vec::new();
-    for league in list(header, "sports").iter().flat_map(|sport| list(sport, "leagues")) {
+    for league in sports.iter().flat_map(|sport| list(sport, "leagues")) {
         let Some(id) = league.get("id").and_then(Value::as_str) else { continue };
         let is_id = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
         if is_id && !ids.iter().any(|known| known == id) && list(league, "events").iter().any(|e| class.matches(e)) {
             ids.push(id.to_string());
         }
     }
-    ids
+    Some(ids)
 }
 
 /// The matches of `class` in one tour's scoreboard. A tour mixes classes, so the
-/// others are left out. A Test carries one session per day of play.
+/// others are left out. A Test carries one session per day of play. `None` when the
+/// payload has no event list.
 #[must_use]
-pub fn events(payload: &Value, class: Class, league: &str, sport: &str, tz: &Tz) -> Vec<Event> {
-    list(payload, "events")
+pub fn events(payload: &Value, class: Class, league: &str, sport: &str, tz: &Tz) -> Option<Vec<Event>> {
+    let entries = payload.get("events")?.as_array()?;
+    let events = entries
         .iter()
         .filter(|entry| list(entry, "competitions").first().is_some_and(|competition| class.matches(competition)))
         .filter_map(|entry| {
@@ -85,7 +89,8 @@ pub fn events(payload: &Value, class: Class, league: &str, sport: &str, tz: &Tz)
             }
             Some(event)
         })
-        .collect()
+        .collect();
+    Some(events)
 }
 
 /// The days of a Test (`day1` ..), each starting at the hour of the first. The end
@@ -123,15 +128,22 @@ mod tests {
     }
 
     #[test]
-    fn a_header_without_tours_or_with_a_malformed_id_names_none() {
-        assert!(tours(&json!({}), Class::Test).is_empty());
+    fn a_day_without_cricket_is_empty_and_another_payload_is_none() {
+        assert_eq!(tours(&json!({"sports": [{"slug": "cricket", "events": []}]}), Class::Test), Some(Vec::new()));
+        assert_eq!(tours(&json!({}), Class::Test), None);
+        assert_eq!(events(&json!({"events": []}), Class::Test, "cricket-test", "cricket", &Tz::UTC), Some(Vec::new()));
+        assert_eq!(events(&json!({}), Class::Test, "cricket-test", "cricket", &Tz::UTC), None);
+    }
+
+    #[test]
+    fn a_malformed_tour_id_is_never_used() {
         let class = json!({"internationalClassId": "1"});
         let header = json!({"sports": [{"leagues": [
             {"id": "../8048", "events": [{"class": class}]},
             {"id": "", "events": [{"class": class}]},
             {"events": [{"class": class}]},
         ]}]});
-        assert!(tours(&header, Class::Test).is_empty());
+        assert_eq!(tours(&header, Class::Test), Some(Vec::new()));
     }
 
     #[test]

@@ -454,6 +454,11 @@ fn a_format_in_the_channel_label_is_not_the_format_of_the_tour() {
         hint("England tour of Australia 2027 - 1st Test - Australia vs England | T20 CHANNEL 4"),
         cricket_or_rugby
     );
+    assert_eq!(hint("England tour of Australia | 1st Test - Australia vs England | T20 CHANNEL 4"), cricket_or_rugby);
+    assert_eq!(
+        hint("Zimbabwe tour of India | 1st ODI - India vs Zimbabwe | US: SOCCER PPV 28"),
+        Some(Hint::One("cricket".to_string()))
+    );
     assert_eq!(
         hint("Sri Lanka tour of India 2026 - 3rd T20I - India vs Sri Lanka | US: SOCCER PPV 28"),
         Some(Hint::One("cricket".to_string()))
