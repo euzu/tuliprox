@@ -106,11 +106,13 @@
   // an open list or drop the focus. The value is kept in step too.
   function setSelectOptions(select, options, value) {
     var key = JSON.stringify(options);
-    if (select._tpOptionsKey !== key) {
+    var changed = select._tpOptionsKey !== key;
+    if (changed) {
       select._tpOptionsKey = key;
       select.options = options;
     }
-    if (select.value !== value) select.value = value;
+    // A choice that is gone from the list reads as '', so a new list always gets its value.
+    if (changed || select.value !== value) select.value = value;
   }
 
   // A render rebuilds its body. When the focus sits inside, put it back on
@@ -646,12 +648,12 @@
     c.clear(body);
     $('events-range').textContent = '';
     if (state.eventsError) {
-      setSelectOptions($('events-league'), [{ value: '', label: t('events.all_leagues') }], state.eventLeague);
+      setSelectOptions($('events-league'), [{ value: '', label: t('events.all_leagues') }], '');
       body.appendChild(notice(t('events.error', { error: state.eventsError }), 'warn'));
       return;
     }
     if (!state.events) {
-      setSelectOptions($('events-league'), [{ value: '', label: t('events.all_leagues') }], state.eventLeague);
+      setSelectOptions($('events-league'), [{ value: '', label: t('events.all_leagues') }], '');
       body.appendChild(paragraph(t('events.loading'), 'muted'));
       return;
     }

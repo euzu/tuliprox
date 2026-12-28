@@ -476,6 +476,21 @@ async function checkMatchday(page, server) {
   body = await textNow(page, '#events-body');
   check(body.includes('Lions vs Bears') && !body.includes('Liverpool vs Arsenal'),
     'matchday: the events league select filters the events');
+  await page.run(`window.__rpcMode = 'error'`);
+  await clickHostButton(page, 'events-refresh');
+  await waitText(page, '#events-body', 'Could not load the events');
+  const errLeague = await page.run(`({
+    value: document.getElementById('events-league').value,
+    shown: document.querySelector('#events-league .tp__select__selected').textContent,
+  })`);
+  check(errLeague.value === '' && errLeague.shown === 'All leagues',
+    `matchday: events error shows All leagues, got ${JSON.stringify(errLeague)}`);
+  await page.run(`window.__rpcMode = 'full'`);
+  await clickHostButton(page, 'events-refresh');
+  await waitText(page, '#events-body', 'Lions vs Bears');
+  const restoredLeague = await page.run(`document.getElementById('events-league').value`);
+  check(restoredLeague === 'nfl',
+    `matchday: reloading events restores the chosen league, got ${restoredLeague}`);
 
   // Aliases tab: the form saves through the kit, a row deletes through it.
   await selectTabByButton(page, 'aliases');
@@ -503,12 +518,23 @@ async function checkMatchday(page, server) {
   check(deleted.payload.alias === 'Lpool',
     `matchday: the row delete sends its alias, got ${JSON.stringify(deleted.payload)}`);
 
-  // Corrections: pick the stream in the kit select, then save.
+  // Corrections: pick the stream in the kit select, rebuild the form, then save.
   const stream = await pickOption(page, 'correction-stream', 'Liverpool vs Arsenal');
   check(stream === 'k1', `matchday: the stream pick sets the value, got ${stream}`);
-  const focusKept = await page.run(`(() => { const active = document.activeElement;
-    return !!active.closest('#aliases-body'); })()`);
-  check(focusKept, 'matchday: picking a stream keeps the focus in the rebuilt form');
+  await page.run(`window.__streamBeforeRebuild = document.getElementById('correction-stream')`);
+  await emitLocale(page, 'matchday', 'de');
+  const rebuiltFocus = await page.run(`(() => {
+    const current = document.getElementById('correction-stream');
+    const active = document.activeElement;
+    return {
+      rebuilt: !!current && current !== window.__streamBeforeRebuild,
+      inBody: !!active?.closest('#aliases-body'),
+      focusedId: active?.closest('tp-select')?.id ?? null,
+    };
+  })()`);
+  check(rebuiltFocus.rebuilt && rebuiltFocus.inBody && rebuiltFocus.focusedId === 'correction-stream',
+    `matchday: rebuilding aliases keeps the focus on the same control: ${JSON.stringify(rebuiltFocus)}`);
+  await emitLocale(page, 'matchday', 'en');
   await clickElement(page, `(() => { const host = [...document.querySelectorAll('#aliases-body tp-button')]
     .find((node) => (node.textContent || '').includes('Save correction'));
     return host ? (host.querySelector('button') ?? host) : null; })()`);

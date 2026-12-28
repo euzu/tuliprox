@@ -342,11 +342,11 @@
       // The list has a fixed place, so it follows the field when the page scrolls.
       this._winScroll = (event) => { if (this._open && !this._popup.contains(event.target)) this._place(); };
     }
-    // A chosen value counts only while the list has it. Before the options come it is kept as it is.
+    // Returns '' when no option matches, also with an empty list; _value keeps the choice until matching options arrive.
     get value() {
       if (this._value === null) return '';
       var options = this._optionsNow();
-      return !options.length || options.some((option) => option.value === this._value) ? this._value : '';
+      return options.some((option) => option.value === this._value) ? this._value : '';
     }
     set value(v) {
       this._value = v == null ? '' : String(v);
@@ -529,7 +529,7 @@
       this._optionsNow()
         .filter((option) => !needle || option.label.toLowerCase().indexOf(needle) >= 0)
         .forEach((option) => {
-          var selected = option.value === this.value;
+          var selected = option.value === this._value;
           var button = el('button', 'tp__dropdown-icon-button__option tp__menu-item ' + (selected ? 'checked' : 'unchecked') + (option.disabled ? ' disabled' : ''));
           button.type = 'button';
           button.setAttribute('role', 'option');
@@ -589,7 +589,7 @@
       if (refocus) this._combo.focus();
     }
     _pick(value) {
-      if (value !== this.value) {
+      if (value !== this._value) {
         this._value = value;
         this._touched = true;
         this._syncVal();

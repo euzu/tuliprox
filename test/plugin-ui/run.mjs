@@ -52,6 +52,7 @@ function startServer() {
   check(demoPage.includes(kitScript), 'the demo page loads the kit');
   const pages = new Map([
     ['/theme.html', '<!doctype html><html><head><link rel="stylesheet" href="main.css"></head><body></body></html>'],
+    ['/plain.html', '<!doctype html><html><head><link rel="stylesheet" href="_sdk/ui.css"></head><body><p>plain</p></body></html>'],
     // The same page with the script in the head: it runs before the elements are parsed.
     ['/head.html', demoPage.replace(kitScript, '').replace('</head>', `${kitScript}</head>`)],
   ]);
@@ -60,6 +61,30 @@ function startServer() {
     bridgeFor: (pathname) => (pathname === '/_sdk/bridge.js' ? BRIDGE_STUB : null),
     fileFor: (pathname) => files.get(pathname) ?? null,
   });
+}
+
+// A page without own CSS gets default padding only on body, not on html.
+async function runPlainPadding(page, url) {
+  await page.send('Page.navigate', { url });
+  await until('the plain page loads', () => page.run(`document.readyState === 'complete' && !!document.body`));
+  const pads = await page.run(`(() => {
+    const probe = document.createElement('div');
+    probe.style.padding = 'var(--padding-default)';
+    document.body.append(probe);
+    const expected = getComputedStyle(probe).paddingTop;
+    probe.remove();
+    const htmlStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = getComputedStyle(document.body);
+    return {
+      expected,
+      html: [htmlStyle.paddingTop, htmlStyle.paddingRight, htmlStyle.paddingBottom, htmlStyle.paddingLeft].join(),
+      body: [bodyStyle.paddingTop, bodyStyle.paddingRight, bodyStyle.paddingBottom, bodyStyle.paddingLeft].join(),
+    };
+  })()`);
+  check(parseFloat(pads.expected) > 0, `plain: --padding-default resolves, got ${JSON.stringify(pads)}`);
+  check(pads.html === '0px,0px,0px,0px', `plain: html has zero padding, got ${pads.html}`);
+  check(pads.body === [pads.expected, pads.expected, pads.expected, pads.expected].join(),
+    `plain: only body has default padding, got ${JSON.stringify(pads)}`);
 }
 
 // The script in the head runs before the parser has the children of the elements.
@@ -215,6 +240,96 @@ async function runDetails(page) {
   })()`);
   check(JSON.stringify(made) === JSON.stringify({ attribute: true, shadowed: true, reset: 'typed,start,true,true', kept: 'b', closed: true, tab: 'b', box: true, icons: 1, path: true, focus: true,
     empty: 'pick,', missing: false, removed: ',,false', back: 'one', valid: true }), `elements made by a script: ${JSON.stringify(made)}`);
+
+  const gone = await page.run(`(() => {
+    const select = document.createElement('tp-select');
+    select.options = [{ value: '', label: 'None' }, 'one'];
+    document.body.append(select);
+    select.value = 'one';
+    select.options = [{ value: '', label: 'None' }, 'two'];
+    const valueBefore = select.value;
+    const shownBefore = select.querySelector('.tp__select__selected').textContent;
+    select.querySelector('[role="combobox"]').click();
+    const firstOpt = select.querySelectorAll('[role="option"]')[0];
+    const checkedBefore = firstOpt.classList.contains('checked');
+    const ariaBefore = firstOpt.getAttribute('aria-selected');
+    let inputs = 0;
+    let changes = 0;
+    select.addEventListener('input', () => { inputs += 1; });
+    select.addEventListener('change', () => { changes += 1; });
+    firstOpt.click();
+    const shownAfter = select.querySelector('.tp__select__selected').textContent;
+    const valueAfter = select.value;
+    select.querySelector('[role="combobox"]').click();
+    const sameOpt = select.querySelectorAll('[role="option"]')[0];
+    const checkedAfter = sameOpt.classList.contains('checked');
+    const ariaAfter = sameOpt.getAttribute('aria-selected');
+    sameOpt.click();
+    select.remove();
+    return { valueBefore, shownBefore, checkedBefore, ariaBefore, inputs, changes, shownAfter, valueAfter, checkedAfter, ariaAfter };
+  })()`);
+  check(JSON.stringify(gone) === JSON.stringify({
+    valueBefore: '', shownBefore: '', checkedBefore: false, ariaBefore: 'false',
+    inputs: 1, changes: 1, shownAfter: 'None', valueAfter: '', checkedAfter: true, ariaAfter: 'true',
+  }), `gone option and empty pick: ${JSON.stringify(gone)}`);
+
+  const preOptions = await page.run(`(() => {
+    const form = document.createElement('form');
+    const select = document.createElement('tp-select');
+    select.setAttribute('name', 'pick');
+    select.setAttribute('required', '');
+    select.value = 'one';
+    form.append(select);
+    document.body.append(form);
+    const before = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = ['one', 'two'];
+    const arrived = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = [];
+    const emptied = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = ['one', 'two'];
+    const restored = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    form.remove();
+    return { before, arrived, emptied, restored };
+  })()`);
+  check(JSON.stringify(preOptions) === JSON.stringify({
+    before: ',,false', arrived: 'one,pick,one,true', emptied: ',,false', restored: 'one,pick,one,true',
+  }), `select value before and without options: ${JSON.stringify(preOptions)}`);
+
+  await page.run(`(() => {
+    const host = document.createElement('div');
+    host.id = 'icon-focus-test';
+    const seed = document.createElement('button');
+    seed.type = 'button';
+    seed.id = 'icon-focus-seed';
+    seed.textContent = 'seed';
+    host.append(seed);
+    document.body.append(host);
+    for (const variant of ['', 'primary', 'secondary', 'active']) {
+      const btn = document.createElement('tp-icon-button');
+      btn.setAttribute('icon', 'Edit');
+      btn.setAttribute('label', variant || 'default');
+      if (variant === 'primary' || variant === 'secondary') btn.setAttribute('variant', variant);
+      host.append(btn);
+      if (variant === 'active') btn.querySelector('button').classList.add('active');
+    }
+    seed.focus();
+  })()`);
+  for (const variant of ['default', 'primary', 'secondary', 'active']) {
+    await page.key('Tab');
+    const ring = await page.run(`(() => {
+      const active = document.activeElement;
+      const style = getComputedStyle(active);
+      return {
+        label: active.getAttribute('aria-label'),
+        focusVisible: active.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: parseFloat(style.outlineWidth),
+      };
+    })()`);
+    check(ring.label === variant && ring.focusVisible && ring.outlineStyle === 'solid' && ring.outlineWidth >= 2,
+      `icon button ${variant} focus ring: ${JSON.stringify(ring)}`);
+  }
+  await page.run(`document.getElementById('icon-focus-test')?.remove()`);
 
   const closes = await page.run(`(async () => {
     const dialog = document.querySelector('#kit-dialog');
@@ -518,6 +633,7 @@ try {
   page = await openBrowser(root, `${server.url}/theme.html`, { shotDir });
   await until('the theme page is there', () => page.run(`document.readyState === 'complete' && !!document.body`));
   const themes = { dark: await readTheme(page, repoRoot, 'dark'), bright: await readTheme(page, repoRoot, 'bright') };
+  await runPlainPadding(page, `${server.url}/plain.html`);
   await runHeadPage(page, `${server.url}/head.html`);
   await page.send('Page.navigate', { url: `${server.url}/menu.html` });
   await until('the demo page is there', () => page.run(`location.pathname === '/menu.html' && document.readyState === 'complete'`));
