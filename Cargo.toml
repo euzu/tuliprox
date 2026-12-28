@@ -84,6 +84,8 @@ pest_derive   = "2.9.6"
 zeroize       = "1.9.1"
 deunicode     = "1.6.2"
 unicode-normalization = "0.1.26"
+# Sass compiler (MIT), dev-only: tests compile frontend/scss/plugin_ui.scss.
+grass           = "0.13.4"
 path-clean    = "1.0.1"
 url           = "2.5.8"
 cron          = "0.17.0"

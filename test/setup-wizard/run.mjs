@@ -3,9 +3,9 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { check, openBrowser, sleep, until } from '../browser/browser.mjs';
 
 const binary = path.resolve(process.argv[2] ?? 'target/debug/tuliprox');
 const webDir = path.resolve(process.argv[3] ?? 'frontend/dist');
@@ -15,38 +15,6 @@ const SOURCE_USER = 'tester';
 const SOURCE_PASSWORD = 'pass&word#1';
 const WEB_PASSWORD = 'administrator1';
 const STREAM = 'one test stream';
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function check(condition, message) {
-  if (!condition) throw new Error(message);
-}
-
-async function until(what, probe, seconds = 30) {
-  const end = Date.now() + seconds * 1000;
-  let last;
-  while (Date.now() < end) {
-    try {
-      const value = await probe();
-      if (value) return value;
-    } catch (error) {
-      last = error;
-    }
-    await sleep(200);
-  }
-  throw new Error(`timed out: ${what}${last ? ` (${last.message})` : ''}`);
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
 
 // A provider with one live channel.
 async function startProvider() {
@@ -94,86 +62,6 @@ async function startServer(root) {
   return { url, config, child };
 }
 
-async function openBrowser(root, url) {
-  const port = await freePort();
-  const child = spawn(
-    chrome,
-    ['--headless=new', '--disable-gpu', '--no-first-run', '--no-proxy-server', '--lang=en-US',
-      `--user-data-dir=${path.join(root, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'],
-    { stdio: 'ignore', env: { ...process.env, LANGUAGE: 'en_US' } },
-  );
-  child.on('error', (error) => console.error(error.message));
-  const target = await until('the browser starts', async () =>
-    (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((entry) => entry.type === 'page'));
-  const socket = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    socket.onopen = resolve;
-    socket.onerror = () => reject(new Error('no connection to the browser'));
-  });
-  let id = 0;
-  const waiting = new Map();
-  const errors = [];
-  socket.onmessage = (message) => {
-    const data = JSON.parse(message.data);
-    if (data.method === 'Runtime.exceptionThrown') errors.push(data.params.exceptionDetails.text);
-    waiting.get(data.id)?.(data.result ?? {});
-    waiting.delete(data.id);
-  };
-  const send = (method, params = {}) =>
-    new Promise((resolve) => {
-      waiting.set(++id, resolve);
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-  const run = async (expression) => {
-    const answer = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    check(!answer.exceptionDetails, `script failed: ${expression}`);
-    return answer.result?.value;
-  };
-  const find = (name) => `document.querySelector('[name="${name}"]')`;
-  const page = {
-    errors,
-    run,
-    see: (name) => until(`"${name}" is on the page`, () => run(`!!${find(name)}`)),
-    value: async (name) => {
-      await page.see(name);
-      return run(`${find(name)}.value`);
-    },
-    fill: async (name, text) => {
-      await page.see(name);
-      await run(`(() => { const input = ${find(name)};
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
-        input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-      await sleep(100);
-    },
-    click: async (name) => {
-      await until(`"${name}" can be clicked`, () => run(`!!${find(name)} && !${find(name)}.disabled`));
-      await run(`${find(name)}.click()`);
-      await sleep(150);
-    },
-    size: (width, height) =>
-      send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 600 }),
-    shot: async (name) => {
-      if (!shotDir) return;
-      fs.mkdirSync(shotDir, { recursive: true });
-      for (const [suffix, width, height] of [['', 1280, 900], ['-phone', 400, 800]]) {
-        await page.size(width, height);
-        await sleep(300);
-        const { data } = await send('Page.captureScreenshot', { format: 'png' });
-        fs.writeFileSync(path.join(shotDir, `${name}${suffix}.png`), Buffer.from(data, 'base64'));
-      }
-      await page.size(1280, 900);
-    },
-    close: () => {
-      socket.close();
-      child.kill();
-    },
-  };
-  await send('Runtime.enable');
-  await page.size(1280, 900);
-  await send('Page.navigate', { url });
-  return page;
-}
-
 async function fillAdministrator(page) {
   await page.fill('setup_username', 'admin');
   await page.fill('setup_password', WEB_PASSWORD);
@@ -191,7 +79,7 @@ async function testSource(page, provider, expected) {
 async function easyMode(root) {
   const provider = await startProvider();
   const server = await startServer(root);
-  const page = await openBrowser(root, server.url);
+  const page = await openBrowser(root, server.url, { shotDir });
   try {
     await fillAdministrator(page);
     await page.shot('easy-1-welcome');
@@ -263,7 +151,7 @@ async function easyMode(root) {
 
 async function expertMode(root) {
   const server = await startServer(root);
-  const page = await openBrowser(root, server.url);
+  const page = await openBrowser(root, server.url, { shotDir });
   try {
     await page.click('setup_mode_expert');
     await fillAdministrator(page);

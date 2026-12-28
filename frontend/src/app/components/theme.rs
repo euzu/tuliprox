@@ -333,7 +333,7 @@ mod scss_tests {
 
     #[test]
     fn explorer_font_sizes_are_defined_in_the_theme() {
-        let theme = include_str!("../../../scss/_theme.scss");
+        let theme = include_str!("../../../scss/_sizes.scss");
         let explorer = include_str!("../../../scss/app/components/playlist/_playlist_explorer.scss");
         let mut defined = std::collections::HashSet::new();
         for line in theme.lines() {

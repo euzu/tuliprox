@@ -284,9 +284,179 @@ export interface Tuliprox {
   on(event: TuliproxEvent, cb: () => void): () => void;
 }
 
+/**
+ * Names of the icons built into `_sdk/ui.js`. A page can use these names in
+ * the `icon` attributes of the kit elements and can add its own with
+ * `tuliproxUi.registerIcon`. The aliases `Menu`, `QuestionMark`, `Trash` and
+ * `Remove` resolve to the same glyphs as `Popup`, `Help` and `Delete`. Any
+ * other string is accepted as a name of a page-registered icon.
+ */
+export type BuiltinIconName =
+  | "Search"
+  | "Refresh"
+  | "Delete"
+  | "Edit"
+  | "Add"
+  | "Settings"
+  | "Warn"
+  | "Help"
+  | "PlayArrow"
+  | "Pause"
+  | "Clipboard"
+  | "Download"
+  | "Save"
+  | "Copy"
+  | "Star"
+  | "Calendar"
+  | "Clock"
+  | "User"
+  | "Link"
+  | "Popup"
+  | "ChevronDown"
+  | "ArrowDown"
+  | "CheckMark"
+  | "Error";
+
+/**
+ * An icon name: a built-in name, an alias, or a name registered by the page
+ * with `tuliproxUi.registerIcon`.
+ */
+export type PluginIconName = BuiltinIconName | "Menu" | "QuestionMark" | "Trash" | "Remove" | (string & {});
+
+/** One icon registration for `tuliproxUi.registerIcon`. */
+export interface PluginIconDefinition {
+  /** The SVG viewBox. Defaults to `0 0 24 24`. */
+  viewBox?: string;
+  /** The SVG path data. */
+  path: string;
+}
+
+/**
+ * The UI kit client that `_sdk/ui.js` defines as `window.tuliproxUi` inside
+ * a plugin UI frame. Load `_sdk/ui.css` and `_sdk/ui.js` next to
+ * `_sdk/bridge.js`; the script defines the `tp-*` elements.
+ */
+export interface TuliproxUi {
+  /**
+   * Registers an icon under `name` for the `icon` attributes of the kit
+   * elements. A registration with an empty name or path is ignored.
+   */
+  registerIcon(name: string, def: PluginIconDefinition): void;
+}
+
+/** Button variant of `tp-button` and `tp-icon-button`. Empty is the default. */
+export type ButtonVariant = "primary" | "secondary" | "";
+
+/** The `tp-button` element: a web UI text button. It submits a form only with the attribute `type="submit"`. */
+export interface TpButtonElement extends HTMLElement {
+  label: string;
+  icon: PluginIconName | "";
+  variant: ButtonVariant;
+  disabled: boolean;
+}
+
+/** The `tp-icon-button` element: a web UI icon button. */
+export interface TpIconButtonElement extends HTMLElement {
+  icon: PluginIconName | "";
+  label: string;
+  variant: ButtonVariant;
+  disabled: boolean;
+}
+
+/** The `tp-checkbox` element: a web UI checkbox with an optional label. */
+export interface TpCheckboxElement extends HTMLElement {
+  checked: boolean;
+  disabled: boolean;
+  label: string;
+}
+
+/**
+ * The `tp-input` element: a labelled web UI text field. The `error`,
+ * `placeholder` and `type` values are attributes. User edits send
+ * the native bubbling `input` and `change` events of the inner input.
+ */
+export interface TpInputElement extends HTMLElement {
+  value: string;
+  icon: PluginIconName | "";
+  disabled: boolean;
+  required: boolean;
+  label: string;
+}
+
+/** One option of `tp-select` when set through the `options` property. */
+export interface PluginSelectOption {
+  value?: string | number;
+  label?: string | number;
+  disabled?: boolean;
+}
+
+/** An `options` entry: a plain value or a `PluginSelectOption`. */
+export type PluginSelectOptionInput = string | number | PluginSelectOption;
+
+/**
+ * The `tp-select` element: a single-choice web UI select. Options are child
+ * `option` elements or the `options` property below. A user change sends
+ * bubbling `input` and `change` events from the element; a change by script
+ * sends none. The element is a form control with its `name` attribute.
+ */
+export interface TpSelectElement extends HTMLElement {
+  value: string;
+  options: PluginSelectOptionInput[] | null;
+  disabled: boolean;
+  required: boolean;
+  label: string;
+}
+
+/** The `tp-table` element: styles the native `table` inside it. */
+export interface TpTableElement extends HTMLElement {}
+
+/** The `tp-card` element: a web UI card around its children. */
+export interface TpCardElement extends HTMLElement {}
+
+/**
+ * The `tp-tabs` element. Panels are direct children with a `data-label`
+ * attribute (optional `data-icon`, `data-tab`). A user change sends a
+ * bubbling `tabchange` event with `detail` `{ id }`; a change by script sends
+ * none.
+ */
+export interface TpTabsElement extends HTMLElement {
+  selected: string;
+}
+
+/**
+ * The `tp-dialog` element: a native modal dialog with the web UI dialog
+ * look. Escape closes it and the focus returns to the opening element. A
+ * user close sends a bubbling `close` event from the element.
+ */
+export interface TpDialogElement extends HTMLElement {
+  open: boolean;
+  label: string;
+  showModal(): void;
+  close(): void;
+}
+
 declare global {
   interface Window {
     /** Defined by `_sdk/bridge.js` inside a plugin UI frame. */
     tuliprox: Tuliprox;
+    /** Defined by `_sdk/ui.js` inside a plugin UI frame. */
+    tuliproxUi: TuliproxUi;
+  }
+
+  interface HTMLElementEventMap {
+    /** Sent by `tp-tabs` when the user picks a tab. */
+    tabchange: CustomEvent<{ id: string }>;
+  }
+
+  interface HTMLElementTagNameMap {
+    "tp-button": TpButtonElement;
+    "tp-icon-button": TpIconButtonElement;
+    "tp-checkbox": TpCheckboxElement;
+    "tp-input": TpInputElement;
+    "tp-select": TpSelectElement;
+    "tp-table": TpTableElement;
+    "tp-card": TpCardElement;
+    "tp-tabs": TpTabsElement;
+    "tp-dialog": TpDialogElement;
   }
 }

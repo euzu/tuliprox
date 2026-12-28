@@ -231,6 +231,11 @@ plugin-sdk-version: ## Set the plugin API/SDK/macros version (VERSION=x.y.z) and
 	@test -n "$(VERSION)" || { echo "usage: make plugin-sdk-version VERSION=x.y.z" >&2; exit 2; }
 	@./bin/plugin-sdk-version.sh "$(VERSION)"
 
+.PHONY: plugin-ui-css
+plugin-ui-css: ## Compile frontend/scss/plugin_ui.scss into the committed plugin_ui.css (via the comparison test)
+	@echo "==> Compiling plugin UI styles"
+	@UPDATE_PLUGIN_UI_CSS=1 $(CARGO_STABLE) test -p tuliprox --bin tuliprox -- plugin_ui_css_matches_the_compiled_scss
+
 .PHONY: plugin-fixtures
 plugin-fixtures: ## Build the wasm plugin test fixtures (wasm32-wasip2) into target/plugin-fixtures
 	@echo "==> Building plugin test fixtures (wasm32-wasip2)"
