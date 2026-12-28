@@ -1,10 +1,17 @@
 pub mod config_blocks_move;
+mod env_references;
 pub mod epg_source_move;
 pub mod runtime_config_report;
 pub mod source_patch;
 
 use arc_swap::{ArcSwap, ArcSwapAny};
 use chrono::Local;
+#[cfg(test)]
+pub(crate) use env_references::mark_env_scalars;
+pub(crate) use env_references::{
+    has_unmarkable_env_scalar, keep_env_references, mark_remaining_user_refs, replace_env_scalars, take_env_scalars,
+    yaml_error_without_content, ENV_SCALAR_MARK, ENV_SCALAR_TOKEN,
+};
 use log::{error, info, warn};
 use serde::Serialize;
 use serde_json::Value;
@@ -22,7 +29,7 @@ use shared::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    io::{Cursor, Read},
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, PoisonError},
 };
@@ -332,6 +339,9 @@ async fn parse_sources_file_with_revision(
     };
     let content = fs::read(sources_file).await.map_err(|err| read_error(&err))?;
     let revision = blake3::hash(&content);
+    if content.iter().all(u8::is_ascii_whitespace) {
+        return Ok((SourcesConfigDto::default(), revision));
+    }
     let parsed = tokio::task::spawn_blocking(move || {
         if resolve_env {
             let written = content.windows(SIGNING_KEY.len()).any(|part| part == SIGNING_KEY).then(|| content.clone());
@@ -506,6 +516,44 @@ pub fn read_config_file(
     include_computed: bool,
 ) -> Result<ConfigDto, TuliproxError> {
     read_config_file_with_options(config_file, ReadConfigOptions { resolve_env, include_computed })
+}
+
+/// Parts of `config.yml` whose written form the API readers need: the
+/// plugin settings and repository urls, the subsonic credentials and the
+/// two filters. Everything else is read resolved, so a reference in a
+/// typed field (a number, a boolean, an enum) resolves before it is typed.
+const CONFIG_WRITTEN_PATHS: &[&[&str]] = &[
+    &["plugins", "plugins", "*", "settings"],
+    &["plugins", "repositories", "*", "url"],
+    &["subsonic", "scrobbling", "listenbrainz", "api_url"],
+    &["subsonic", "scrobbling", "lastfm", "api_key"],
+    &["subsonic", "scrobbling", "lastfm", "api_secret"],
+    &["subsonic", "artist_images", "theaudiodb_api_key"],
+    &["subsonic", "artist_images", "fanart_api_key"],
+    &["reverse_proxy", "stream_history", "filter"],
+    &["web_player", "progress_filter"],
+];
+
+/// The parts of `source.yml` whose written form the API readers need: the
+/// plugin configs and the redirect signing secrets.
+const SOURCES_WRITTEN_PATHS: &[&[&str]] =
+    &[&["inputs", "*", "plugin_config"], &["inputs", "*", "options", "redirect_signing", "secret"]];
+
+/// The main config with references resolved, except in the sections of
+/// `CONFIG_WRITTEN_PATHS`, where a reference stays as written whatever
+/// type it resolves to. No preparation.
+pub fn read_config_file_with_written_sections(config_file: &str) -> Result<ConfigDto, TuliproxError> {
+    env_references::read_mixed_dto(config_file, "config", CONFIG_WRITTEN_PATHS)
+}
+
+/// The sources config with references resolved, except in the parts of
+/// `SOURCES_WRITTEN_PATHS`, where a reference stays as written whatever
+/// type it resolves to. No preparation.
+pub fn read_sources_file_with_written_sections(sources_file: &Path) -> Result<SourcesConfigDto, TuliproxError> {
+    let file = sources_file.to_str().ok_or_else(|| {
+        TuliproxError::Config(format!("can't read sources-config file {}: path is not utf-8", sources_file.display()))
+    })?;
+    env_references::read_mixed_dto(file, "sources-config", SOURCES_WRITTEN_PATHS)
 }
 
 /// Merges labeled template groups, refuses duplicate names across all
@@ -1387,179 +1435,71 @@ pub async fn save_api_proxy_preserving_env(
     backup_dir: &str,
     wanted: &ApiProxyConfigDto,
 ) -> Result<(), TuliproxError> {
-    let mut wanted = wanted.clone();
+    let wanted = wanted.clone();
     let plain = to_json(&wanted)?.to_string();
     if plain.contains(ENV_SCALAR_TOKEN) || plain.contains(ENV_SCALAR_MARK) {
         return Err(TuliproxError::Config("api-proxy config holds a reserved text".to_string()));
     }
-    let mut config = if let Some((raw, resolved)) = read_api_proxy_raw_and_resolved(file_path)? {
-        if wanted.use_user_db {
-            wanted.user.clone_from(&resolved.user);
+    let read_path = file_path.to_string();
+    // Reading and parsing the file run on the blocking pool. The caller
+    // holds the file lock across this call.
+    let text = tokio::task::spawn_blocking(move || {
+        let mut wanted = wanted;
+        let mut config = if let Some((raw, resolved)) = read_api_proxy_raw_and_resolved(&read_path)? {
+            if wanted.use_user_db {
+                wanted.user.clone_from(&resolved.user);
+            }
+            config_for_write(&raw, &resolved, &wanted)?
+        } else {
+            if wanted.use_user_db {
+                wanted.user.clear();
+            }
+            to_json(&wanted)?
+        };
+        mark_remaining_user_refs(&mut config);
+        // A reference whose style fits no YAML form only fails the save when it
+        // stays in the written config. Changed or deleted fields never reach it.
+        if has_unmarkable_env_scalar(&config) {
+            return Err(TuliproxError::Config(
+                "a value with an environment variable in api-proxy.yml can't be written back unchanged, \
+                 use a variable without both kinds of quotes"
+                    .to_string(),
+            ));
         }
-        config_for_write(&raw, &resolved, &wanted)?
-    } else {
-        if wanted.use_user_db {
-            wanted.user.clear();
+        let mut scalars = Vec::new();
+        take_env_scalars(&mut config, &mut scalars);
+        let text = config_to_yaml(&config)?;
+        let text = replace_env_scalars(&text, &scalars);
+        let resolved_text = resolve_env_var(&text);
+        let parsed: ApiProxyConfigDto = shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(|err| {
+            TuliproxError::Config(format!(
+                "could not verify api-proxy.yml before writing: {}",
+                yaml_error_without_content(&err)
+            ))
+        })?;
+        let mut expected_json = to_json(&wanted)?;
+        env_references::resolve_refs_in_value(&mut expected_json);
+        let expected: ApiProxyConfigDto = serde_json::from_value(expected_json).map_err(|_| {
+            TuliproxError::Config("the wanted api-proxy config could not be resolved for comparison".to_string())
+        })?;
+        if prepared_json(&parsed)? != prepared_json(&expected)? {
+            return Err(TuliproxError::Config(
+                "the config written to api-proxy.yml does not match the wanted config; the file was not changed"
+                    .to_string(),
+            ));
         }
-        to_json(&wanted)?
-    };
-    // A reference whose style fits no YAML form only fails the save when it
-    // stays in the written config. Changed or deleted fields never reach it.
-    if has_unmarkable_env_scalar(&config) {
-        return Err(TuliproxError::Config(
-            "a value with an environment variable in api-proxy.yml can't be written back unchanged, \
-             use a variable without both kinds of quotes"
-                .to_string(),
-        ));
-    }
-    let mut scalars = Vec::new();
-    take_env_scalars(&mut config, &mut scalars);
-    let mut text = config_to_yaml(&config)?;
-    for (index, scalar) in scalars.iter().enumerate() {
-        text = text.replace(&env_scalar_token(index), scalar);
-    }
+        Ok(text)
+    })
+    .await
+    .map_err(|err| TuliproxError::Config(format!("could not save api-proxy config: {err}")))??;
     move_legacy_plans(file_path, backup_dir).await?;
     write_config_text_file(file_path, backup_dir, &text, "api-proxy.yml", None).await?;
     Ok(())
 }
 
-/// Mark in front of a value of the file that holds an env reference. The
-/// YAML text that belongs in the file follows it.
-const ENV_SCALAR_MARK: char = '\u{FDD0}';
-/// Mark in front of a value whose env reference fits no YAML style. The raw
-/// reference follows it. Only an error when the value stays in the written
-/// config, so a changed or deleted field never fails the save for it.
-const ENV_SCALAR_UNMARKABLE: char = '\u{FDD1}';
-const ENV_SCALAR_TOKEN: &str = "tuliprox-env-scalar-";
-
-fn has_unmarkable_env_scalar(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.strip_prefix(ENV_SCALAR_UNMARKABLE).is_some_and(|scalar| scalar.contains("${env:")),
-        Value::Array(items) => items.iter().any(has_unmarkable_env_scalar),
-        Value::Object(fields) => fields.values().any(has_unmarkable_env_scalar),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
-}
-
-/// The value that a YAML text with env references loads as. No error text
-/// leaves this function, because it can show a resolved secret.
-fn load_env_scalar(yaml: &str) -> Option<Value> {
-    let resolved = format!("value: {}\n", resolve_env_var(yaml));
-    let mut loaded: Value = shared::utils::yaml_from_reader(resolved.as_bytes()).ok()?;
-    loaded.get_mut("value").map(Value::take)
-}
-
-/// Replaces every value with an env reference by its mark and its YAML text.
-/// References are replaced before the YAML is parsed, so the quotes decide how
-/// a value such as `secret #1` is read. Only a text that loads as the same value
-/// as in the file is taken, and quotes found in the file come first. When no
-/// text does, the value keeps the raw reference behind the unmarkable mark;
-/// the save refuses it only when the value stays in the written config.
-fn mark_env_scalars(raw: &mut Value, resolved: &Value, file: &str) {
-    match raw {
-        Value::String(text) if text.contains("${env:") => {
-            let double = Value::from(text.as_str()).to_string();
-            let single = format!("'{}'", text.replace('\'', "''"));
-            let mut styles = [double, single, text.clone()];
-            styles[..2].sort_by_key(|style| !file.contains(style.as_str()));
-            if !file.contains(styles[0].as_str()) {
-                styles.rotate_right(1);
-            }
-            match styles.iter().find(|style| load_env_scalar(style).as_ref() == Some(resolved)) {
-                Some(style) => *text = format!("{ENV_SCALAR_MARK}{style}"),
-                None => *text = format!("{ENV_SCALAR_UNMARKABLE}{text}"),
-            }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                if let Some(resolved) = resolved.get(index) {
-                    mark_env_scalars(item, resolved, file);
-                }
-            }
-        }
-        Value::Object(fields) => {
-            for (key, field) in fields.iter_mut() {
-                if let Some(resolved) = resolved.get(key) {
-                    mark_env_scalars(field, resolved, file);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn env_scalar_token(index: usize) -> String { format!("{ENV_SCALAR_TOKEN}{index}-end") }
-
-/// Replaces every marked value by a token and collects the YAML text that
-/// belongs in its place.
-fn take_env_scalars(value: &mut Value, scalars: &mut Vec<String>) {
-    match value {
-        Value::String(text) => {
-            if let Some(scalar) = text.strip_prefix(ENV_SCALAR_MARK).filter(|scalar| scalar.contains("${env:")) {
-                scalars.push(scalar.to_string());
-                *text = env_scalar_token(scalars.len() - 1);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(|item| take_env_scalars(item, scalars)),
-        Value::Object(fields) => fields.values_mut().for_each(|field| take_env_scalars(field, scalars)),
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-/// Position of a YAML error, with the field name for a missing field. The parser quotes the text around an
-/// error, the values it stumbled over and unknown field names; all of them can be a password of the file, or
-/// one that an env reference resolved to, and are left out.
-pub(crate) fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
-    let message = err.render_with_options(serde_saphyr::render_options! { snippets: serde_saphyr::SnippetMode::Off });
-    // The parser takes the name of a missing field from the schema. Behind any other reason the same words can
-    // come from a value of the file.
-    let reason = if message.contains("unknown field `") {
-        "unknown field".to_string()
-    } else {
-        message
-            .split_once("missing field `")
-            .filter(|(before, _)| !before.contains(['`', '"', '\'']) && !before.contains("invalid"))
-            .and_then(|(_, rest)| rest.split_once('`'))
-            .filter(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-            .map_or_else(
-                || "invalid YAML or a value of the wrong type".to_string(),
-                |(name, _)| format!("missing field `{name}`"),
-            )
-    };
-    match err.location() {
-        Some(location) => format!("{reason} at line {}, column {}", location.line(), location.column()),
-        None => reason,
-    }
-}
-
-/// Reads the api-proxy file once and parses it as written and with env
-/// references resolved. The two results pair up by position. The file as
-/// written stays untyped, because a reference can stand for a number.
-/// `Ok(None)` only when the file does not exist.
+/// Reads the api-proxy file once, as written and with references resolved.
 fn read_api_proxy_raw_and_resolved(api_proxy_file: &str) -> Result<Option<(Value, ApiProxyConfigDto)>, TuliproxError> {
-    let content = match std::fs::read(api_proxy_file) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(TuliproxError::Config(format!("can't read api-proxy-config file: {err}"))),
-    };
-    let mut text = String::new();
-    utils::file_reader(std::io::Cursor::new(content.as_slice()))
-        .read_to_string(&mut text)
-        .map_err(|err| TuliproxError::Config(format!("can't read api-proxy-config file: {err}")))?;
-    // The parser quotes the text around an error, which can hold a plain or resolved password here.
-    let syntax_error = |err: serde_saphyr::Error| {
-        TuliproxError::Config(format!(
-            "can't read api-proxy-config file {api_proxy_file}: {}",
-            yaml_error_without_content(&err)
-        ))
-    };
-    let mut raw: Value = shared::utils::yaml_from_reader(text.as_bytes()).map_err(syntax_error)?;
-    let resolved_text = resolve_env_var(&text);
-    let resolved: ApiProxyConfigDto =
-        shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(syntax_error)?;
-    let untyped: Value = shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(syntax_error)?;
-    mark_env_scalars(&mut raw, &untyped, &text);
-    Ok(Some((raw, resolved)))
+    env_references::read_raw_and_resolved(api_proxy_file, "api-proxy-config", false)
 }
 
 fn to_json(config: &ApiProxyConfigDto) -> Result<Value, TuliproxError> {
@@ -1574,143 +1514,6 @@ fn prepared_json(dto: &ApiProxyConfigDto) -> Result<Value, TuliproxError> {
     to_json(&prepared)
 }
 
-fn has_env_reference(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains("${env:"),
-        Value::Array(items) => items.iter().any(has_env_reference),
-        Value::Object(fields) => fields.values().any(has_env_reference),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
-}
-
-/// Whether a resolved list entry and its wanted form are the same entry.
-/// Normalization can rewrite the text: country codes change their case and
-/// networks take their canonical address while a duplicate drops out.
-fn same_list_entry(resolved: &str, wanted: &str) -> bool {
-    let resolved = resolved.trim();
-    let wanted = wanted.trim();
-    resolved.eq_ignore_ascii_case(wanted)
-        || shared::model::canonical_cidr(resolved)
-            .is_some_and(|canonical| Some(canonical.as_str()) == shared::model::canonical_cidr(wanted).as_deref())
-}
-
-/// Whether a resolved entry and its wanted form are the same entry.
-fn same_entry(resolved: &Value, wanted: &Value) -> bool {
-    resolved == wanted
-        || match (resolved.as_str(), wanted.as_str()) {
-            (Some(resolved), Some(wanted)) => same_list_entry(resolved, wanted),
-            _ => false,
-        }
-}
-
-/// Whether two rules name a common network, which makes them the same rule after an edit of its other fields.
-fn shares_network(resolved: &Value, wanted: &Value) -> bool {
-    let networks = |rule: &Value| rule.get("networks").and_then(Value::as_array).cloned().unwrap_or_default();
-    let wanted = networks(wanted);
-    networks(resolved).iter().any(|network| wanted.iter().any(|other| same_entry(network, other)))
-}
-
-/// Restores the references of a list into `target`. Entries pair up one
-/// to one: first by equal value, then by a common network when it is the only
-/// candidate on both sides, so a new rule next to a changed one takes nothing.
-/// An entry that is
-/// left over pairs up only when it is the single one on both sides of a list
-/// that kept its length, everything else could be a new entry. A pair with equal values takes the raw spelling; a
-/// changed pair only recurses, so a changed scalar never takes a
-/// reference and an unchanged field of a changed entry keeps its own.
-fn keep_env_list(target: &mut [Value], raw: &[Value], resolved: &[Value], wanted: &[Value]) {
-    let mut used = vec![false; resolved.len()];
-    let mut pairs: Vec<Option<usize>> = vec![None; wanted.len()];
-    for (wanted_item, pair) in wanted.iter().zip(&mut pairs) {
-        *pair = resolved.iter().zip(&used).position(|(resolved, used)| !used && same_entry(resolved, wanted_item));
-        if let Some(resolved_index) = *pair {
-            used[resolved_index] = true;
-        }
-    }
-    let open_wanted: Vec<usize> = (0..wanted.len()).filter(|index| pairs[*index].is_none()).collect();
-    let open_resolved: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();
-    for &wanted_index in &open_wanted {
-        let mut candidates =
-            open_resolved.iter().filter(|index| shares_network(&resolved[**index], &wanted[wanted_index]));
-        let (Some(&resolved_index), None) = (candidates.next(), candidates.next()) else { continue };
-        let rivals = open_wanted.iter().filter(|index| shares_network(&resolved[resolved_index], &wanted[**index]));
-        if rivals.count() == 1 {
-            used[resolved_index] = true;
-            pairs[wanted_index] = Some(resolved_index);
-        }
-    }
-    let is_single = used.iter().filter(|used| !**used).count() == 1;
-    if is_single && resolved.len() == wanted.len() {
-        if let Some(pair) = pairs.iter_mut().find(|pair| pair.is_none()) {
-            *pair = used.iter().position(|used| !used);
-        }
-    }
-    for (wanted_index, pair) in pairs.iter().enumerate() {
-        let Some(resolved_index) = *pair else { continue };
-        let (Some(target_item), Some(raw_item)) = (target.get_mut(wanted_index), raw.get(resolved_index)) else {
-            continue;
-        };
-        let (resolved_item, wanted_item) = (&resolved[resolved_index], &wanted[wanted_index]);
-        if same_entry(resolved_item, wanted_item) {
-            if has_env_reference(raw_item) {
-                target_item.clone_from(raw_item);
-            }
-        } else if target_item.is_object() || target_item.is_array() {
-            keep_env_references(target_item, raw_item, resolved_item, wanted_item, &[]);
-        }
-    }
-}
-
-/// Restores the references of a list whose normalization dropped entries.
-/// The positions no longer match, so the texts decide.
-fn keep_env_texts(target: &mut [Value], raw: &[Value]) {
-    for target in target {
-        let Some(text) = target.as_str() else { continue };
-        let unchanged = raw.iter().find(|raw| {
-            raw.as_str()
-                .and_then(|raw| raw.strip_prefix(ENV_SCALAR_MARK).or_else(|| raw.strip_prefix(ENV_SCALAR_UNMARKABLE)))
-                .and_then(load_env_scalar)
-                .is_some_and(|raw| raw.as_str().is_some_and(|raw| same_list_entry(raw, text)))
-        });
-        if let Some(raw) = unchanged {
-            target.clone_from(raw);
-        }
-    }
-}
-
-/// Puts the env references of `raw` back into `target` for every field
-/// whose wanted value still equals the resolved one. List entries pair up
-/// by value, so an edit of one entry keeps the references of the others.
-fn keep_env_references(target: &mut Value, raw: &Value, resolved: &Value, wanted: &Value, skip: &[&str]) {
-    if let (Some(target), Some(raw), Some(resolved), Some(wanted)) =
-        (target.as_array_mut(), raw.as_array(), resolved.as_array(), wanted.as_array())
-    {
-        if raw.len() == resolved.len() {
-            keep_env_list(target, raw, resolved, wanted);
-        } else {
-            keep_env_texts(target, raw);
-        }
-        return;
-    }
-    let (Some(target), Some(raw)) = (target.as_object_mut(), raw.as_object()) else { return };
-    for (key, raw_value) in raw {
-        if skip.contains(&key.as_str()) || !has_env_reference(raw_value) {
-            continue;
-        }
-        match (resolved.get(key), wanted.get(key)) {
-            (resolved, wanted) if resolved == wanted => {
-                target.insert(key.clone(), raw_value.clone());
-            }
-            (Some(resolved), Some(wanted)) => {
-                if let Some(target) = target.get_mut(key) {
-                    keep_env_references(target, raw_value, resolved, wanted, &[]);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn json_items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
@@ -1720,6 +1523,33 @@ fn json_items_mut<'a>(value: &'a mut Value, key: &str) -> &'a mut [Value] {
 }
 
 fn json_name<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or_default() }
+
+/// Pairs each resolved entry with the raw entry of the same list: by the
+/// identity `key` when the raw entry carries it as plain text, else by
+/// position. Preparation can sort a list, so position alone pairs the
+/// wrong raw entry with a resolved one whenever the file order differs.
+fn pair_entries<'a>(raw_items: &'a [Value], resolved_items: &'a [Value], key: &str) -> Vec<(&'a Value, &'a Value)> {
+    let mut used = vec![false; raw_items.len()];
+    let mut pairs = Vec::new();
+    for (index, resolved) in resolved_items.iter().enumerate() {
+        let identity = json_name(resolved, key);
+        let found = raw_items.iter().enumerate().find(|(raw_index, item)| {
+            !used[*raw_index] && {
+                let raw_name = json_name(item, key);
+                !raw_name.is_empty() && raw_name == identity && !raw_name.contains("${env:")
+            }
+        });
+        let candidate = found
+            .map(|(raw_index, _)| raw_index)
+            .or_else(|| raw_items.get(index).map(|_| index).filter(|raw_index| !used[*raw_index]))
+            .or_else(|| used.iter().position(|taken| !taken));
+        if let Some(raw_index) = candidate {
+            used[raw_index] = true;
+            pairs.push((&raw_items[raw_index], resolved));
+        }
+    }
+    pairs
+}
 
 /// Builds the config to write: the wanted config with the env references
 /// of the file. `raw` is the file as written, `resolved` the same file with
@@ -1735,21 +1565,23 @@ fn config_for_write(
     let wanted = prepared_json(wanted)?;
     keep_env_references(&mut result, raw, &resolved, &wanted, &["server", "user", "plans"]);
 
-    let servers: HashMap<&str, (&Value, &Value)> = json_items(&resolved, "server")
-        .iter()
-        .zip(json_items(raw, "server"))
-        .map(|(server, raw)| (json_name(server, "name"), (raw, server)))
-        .collect();
+    let servers: HashMap<&str, (&Value, &Value)> =
+        pair_entries(json_items(raw, "server"), json_items(&resolved, "server"), "name")
+            .into_iter()
+            .map(|(raw, server)| (json_name(server, "name"), (raw, server)))
+            .collect();
     for (target, wanted) in json_items_mut(&mut result, "server").iter_mut().zip(json_items(&wanted, "server")) {
         if let Some((raw, resolved)) = servers.get(json_name(wanted, "name")) {
             keep_env_references(target, raw, resolved, wanted, &[]);
         }
     }
 
-    let blocks: Vec<(&Value, &Value)> = json_items(raw, "user").iter().zip(json_items(&resolved, "user")).collect();
+    let blocks: Vec<(&Value, &Value)> = pair_entries(json_items(raw, "user"), json_items(&resolved, "user"), "target");
     let accounts: HashMap<&str, (&Value, &Value)> = blocks
         .iter()
-        .flat_map(|(raw, block)| json_items(raw, "credentials").iter().zip(json_items(block, "credentials")))
+        .flat_map(|(raw, block)| {
+            pair_entries(json_items(raw, "credentials"), json_items(block, "credentials"), "username")
+        })
         .map(|(raw, account)| (json_name(account, "username"), (raw, account)))
         .collect();
     for (index, (target, wanted)) in
@@ -1906,14 +1738,40 @@ fn read_legacy_api_proxy_plans(api_proxy_file: &str, resolve_env: bool) -> Optio
 }
 
 pub async fn save_main_config(file_path: &str, backup_dir: &str, config: &ConfigDto) -> Result<(), TuliproxError> {
-    write_config_file(file_path, backup_dir, config, "config.yml").await
+    env_references::save_preserving_env(
+        file_path,
+        backup_dir,
+        config,
+        "config.yml",
+        "config",
+        Arc::new(|dto: &mut ConfigDto| {
+            let _ = dto.prepare(false);
+        }),
+    )
+    .await
 }
 
-async fn save_sources_config<T>(file_path: &str, backup_dir: &str, config: &T) -> Result<(), TuliproxError>
-where
-    T: ?Sized + Serialize,
-{
-    write_config_file(file_path, backup_dir, config, "source.yml").await
+async fn save_sources_config(
+    file_path: &str,
+    backup_dir: &str,
+    config: &SourcesConfigDto,
+    prepared_templates: Option<&[PatternTemplate]>,
+) -> Result<(), TuliproxError> {
+    // Both sides prepare with the templates of the save path. Without them
+    // an input that uses a template from template.yml stops the preparation
+    // of every later input.
+    let templates = prepared_templates.map(<[PatternTemplate]>::to_vec);
+    env_references::save_preserving_env(
+        file_path,
+        backup_dir,
+        config,
+        "source.yml",
+        "sources-config",
+        Arc::new(move |dto: &mut SourcesConfigDto| {
+            let _ = dto.prepare(false, None, templates.as_deref());
+        }),
+    )
+    .await
 }
 
 pub async fn save_templates_config(
@@ -1928,6 +1786,37 @@ pub async fn save_templates_config(
 /// `source.yml` there, or `None` when there is nothing to move. The templates the file already holds
 /// stay, and `${env:VAR}` references are kept as written.
 /// The templates of the sources file with their env references. The other sections stay unread: an env reference in
+/// The prepared templates of the save path: template.yml, the inline
+/// templates of the sources file or of `dto`, and the mapping templates.
+async fn prepared_templates_for_sources_persist(
+    app_config: &Arc<AppConfig>,
+    dto: &SourcesConfigDto,
+) -> Result<(Option<Vec<PatternTemplate>>, Option<Vec<PatternTemplate>>), TuliproxError> {
+    let config = app_config.config.load();
+    let paths = app_config.paths.load();
+    let existing_source_inline_templates =
+        match parse_sources_file_from_path(Path::new(paths.sources_file_path.as_str()), true).await {
+            Ok(existing_sources) => existing_sources.templates,
+            Err(err) => {
+                warn!("Failed to read existing source.yml for template migration '{}': {err}", paths.sources_file_path);
+                None
+            }
+        };
+    let mapping_inline_templates = if let Some(mapping_file_path) = paths.mapping_file_path.as_ref() {
+        read_mappings_file_unprepared(mapping_file_path, true)?
+            .map(|(_, mapping)| mapping)
+            .and_then(|mapping| mapping.mappings.templates)
+    } else {
+        None
+    };
+    let source_inline_templates =
+        if dto.templates.is_some() { dto.templates.as_deref() } else { existing_source_inline_templates.as_deref() };
+    let template_file_path = paths.template_file_path.as_deref().or(config.template_path.as_deref());
+    let template_bundle =
+        read_templates(template_file_path, true, source_inline_templates, mapping_inline_templates.as_deref())?;
+    Ok((template_bundle.prepared, existing_source_inline_templates))
+}
+
 /// a number does not fit the type of its field before it is resolved.
 async fn read_raw_inline_templates(sources_file: &Path) -> Result<Vec<PatternTemplate>, TuliproxError> {
     #[derive(serde::Deserialize)]
@@ -1948,38 +1837,13 @@ async fn read_raw_inline_templates(sources_file: &Path) -> Result<Vec<PatternTem
 async fn build_templates_to_persist(
     app_config: &Arc<AppConfig>,
     dto: &SourcesConfigDto,
-) -> Result<Option<TemplateDefinitionDto>, TuliproxError> {
+) -> Result<(Option<TemplateDefinitionDto>, Option<Vec<PatternTemplate>>), TuliproxError> {
     let mut new_dto = dto.clone();
     let config = app_config.config.load();
     let paths = app_config.paths.load();
-
-    let existing_source_inline_templates =
-        match parse_sources_file_from_path(Path::new(paths.sources_file_path.as_str()), true).await {
-            Ok(existing_sources) => existing_sources.templates,
-            Err(err) => {
-                warn!("Failed to read existing source.yml for template migration '{}': {err}", paths.sources_file_path);
-                None
-            }
-        };
-
-    let mapping_inline_templates = if let Some(mapping_file_path) = paths.mapping_file_path.as_ref() {
-        read_mappings_file_unprepared(mapping_file_path, true)?
-            .map(|(_, mapping)| mapping)
-            .and_then(|mapping| mapping.mappings.templates)
-    } else {
-        None
-    };
-
-    let source_inline_templates = if new_dto.templates.is_some() {
-        new_dto.templates.as_deref()
-    } else {
-        existing_source_inline_templates.as_deref()
-    };
-
+    let (prepared_templates, existing_source_inline_templates) =
+        prepared_templates_for_sources_persist(app_config, dto).await?;
     let template_file_path = paths.template_file_path.as_deref().or(config.template_path.as_deref());
-    let template_bundle =
-        read_templates(template_file_path, true, source_inline_templates, mapping_inline_templates.as_deref())?;
-    let prepared_templates = template_bundle.prepared;
 
     new_dto.prepare(true, config.get_hdhr_device_overview().as_ref(), prepared_templates.as_deref())?;
 
@@ -1991,19 +1855,19 @@ async fn build_templates_to_persist(
         None => Vec::new(),
     };
     if moved.is_empty() {
-        return Ok(None);
+        return Ok((None, prepared_templates));
     }
     let template_file = utils::resolve_template_persist_file_path(template_file_path, &paths.config_path);
     let mut templates =
         read_templates_file(&template_file, false)?.map(|(_, definition)| definition.templates).unwrap_or_default();
     templates.extend(moved);
-    Ok(Some(TemplateDefinitionDto { templates }))
+    Ok((Some(TemplateDefinitionDto { templates }), prepared_templates))
 }
 
 pub async fn validate_source_config_for_persist(
     app_config: &Arc<AppConfig>,
     dto: &SourcesConfigDto,
-) -> Result<Option<TemplateDefinitionDto>, TuliproxError> {
+) -> Result<(Option<TemplateDefinitionDto>, Option<Vec<PatternTemplate>>), TuliproxError> {
     build_templates_to_persist(app_config, dto).await
 }
 
@@ -2032,8 +1896,29 @@ pub async fn replace_source_config_from_user_edit(
     source_file_path: Option<&Path>,
     doc: SourcesConfigDto,
 ) -> Result<SourcesConfigDto, TuliproxError> {
+    let (prepared_templates, _) = prepared_templates_for_sources_persist(app_config, &doc).await?;
+    replace_source_config_from_user_edit_with_templates(
+        app_config,
+        source_file_path,
+        doc,
+        prepared_templates.as_deref(),
+    )
+    .await
+}
+
+/// Like [`replace_source_config_from_user_edit`], with the prepared templates
+/// of the save path already loaded. The caller loaded them once for the
+/// validation and the template move, so the save must not read them again:
+/// after the move the template file holds them and a second read of the
+/// inline templates would duplicate every moved name.
+pub async fn replace_source_config_from_user_edit_with_templates(
+    app_config: &Arc<AppConfig>,
+    source_file_path: Option<&Path>,
+    doc: SourcesConfigDto,
+    prepared_templates: Option<&[PatternTemplate]>,
+) -> Result<SourcesConfigDto, TuliproxError> {
     let source_config = sanitize_sources_for_persist(doc.clone()).await;
-    persist_sanitized_source_config(app_config, source_file_path, doc, &source_config).await
+    persist_sanitized_source_config(app_config, source_file_path, doc, &source_config, prepared_templates).await
 }
 
 async fn persist_sanitized_source_config(
@@ -2041,6 +1926,7 @@ async fn persist_sanitized_source_config(
     source_file_path: Option<&Path>,
     doc: SourcesConfigDto,
     source_config: &SourcesConfigDto,
+    prepared_templates: Option<&[PatternTemplate]>,
 ) -> Result<SourcesConfigDto, TuliproxError> {
     let source_file = {
         source_file_path.and_then(|p| p.to_str()).map_or_else(
@@ -2056,7 +1942,7 @@ async fn persist_sanitized_source_config(
         config.get_backup_dir().to_string()
     };
 
-    save_sources_config(&source_file, &backup_dir, source_config).await?;
+    save_sources_config(&source_file, &backup_dir, source_config, prepared_templates).await?;
     Ok(doc)
 }
 
@@ -2831,9 +2717,14 @@ sources:
         let dto = super::parse_sources_file_from_path(&path, false).await.unwrap();
         let expected = dto.sources[0].targets[0].curation.clone();
         let sanitized = sanitize_sources_for_persist(dto).await;
-        super::save_sources_config(path.to_str().unwrap(), dir.path().join("backup").to_str().unwrap(), &sanitized)
-            .await
-            .unwrap();
+        super::save_sources_config(
+            path.to_str().unwrap(),
+            dir.path().join("backup").to_str().unwrap(),
+            &sanitized,
+            None,
+        )
+        .await
+        .unwrap();
         let restored = super::parse_sources_file_from_path(&path, false).await.unwrap();
         assert_eq!(restored.sources[0].targets[0].curation, expected);
         let yaml = tokio::fs::read_to_string(&path).await.unwrap();
@@ -4421,7 +4312,7 @@ plans:
     }
 
     #[tokio::test]
-    async fn a_reference_that_fits_no_yaml_style_leaves_the_file_untouched() {
+    async fn a_block_scalar_reference_with_both_quotes_survives_save() {
         let dir = tempdir().expect("temp dir");
         std::env::set_var("TULIPROX_TEST_SAVE_NO_STYLE", "a\"b'c #1");
         let yaml = ALICE_YAML.replace("alicepass", "|-\n          ${env:TULIPROX_TEST_SAVE_NO_STYLE}");
@@ -4430,10 +4321,14 @@ plans:
         let mut api_proxy = loaded_api_proxy(&app_config).await;
         std::sync::Arc::make_mut(&mut api_proxy.user[0].credentials[0]).comment = Some("a note".to_string());
 
-        let error = super::save_api_users(&app_config, &api_proxy).await.expect_err("no style fits");
+        super::save_api_users(&app_config, &api_proxy).await.expect("block style fits");
 
-        assert!(!error.to_string().contains("b'c"), "{error}");
-        assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), yaml);
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_NO_STYLE}"), "{text}");
+        assert!(!text.contains("b'c #1"), "{text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(loaded.user[0].credentials[0].password, "a\"b'c #1");
+        assert_eq!(loaded.user[0].credentials[0].comment.as_deref(), Some("a note"));
         std::env::remove_var("TULIPROX_TEST_SAVE_NO_STYLE");
     }
 
@@ -5255,10 +5150,11 @@ plans:
         app_config.paths.store(Arc::new(paths));
 
         // The web UI sends the sources without templates.
-        let templates = super::validate_source_config_for_persist(&app_config, &SourcesConfigDto::default())
-            .await
-            .expect("valid sources")
-            .expect("inline templates to move");
+        let (templates, _prepared) =
+            super::validate_source_config_for_persist(&app_config, &SourcesConfigDto::default())
+                .await
+                .expect("valid sources");
+        let templates = templates.expect("inline templates to move");
         std::env::remove_var("TULIPROX_TEST_TEMPLATE_LIMIT");
         super::persist_templates_config(&app_config, &templates).await.expect("templates saved");
 
@@ -5356,5 +5252,995 @@ plans:
 
         assert!(result.is_err(), "merged duplicate must fail the strict read: {result:?}");
         assert!(!plans_path.exists(), "a rejected strict read writes no plans file");
+    }
+
+    async fn save_ui_config(dir: &Path, yaml: &str, mutate: impl Fn(&mut serde_json::Value)) -> String {
+        let file = dir.join("config.yml");
+        std::fs::write(&file, yaml).expect("write config.yml");
+        let resolved = super::read_config_file(file.to_str().expect("utf-8 path"), true, false).expect("read back");
+        let mut json = serde_json::to_value(&resolved).expect("to json");
+        mutate(&mut json);
+        let mut wanted: shared::model::ConfigDto = serde_json::from_value(json).expect("from json");
+        wanted.prepare(false).expect("prepare wanted");
+        super::save_main_config(
+            file.to_str().expect("utf-8 path"),
+            dir.join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("save config");
+        tokio::fs::read_to_string(&file).await.expect("read written config")
+    }
+
+    async fn save_ui_sources(dir: &Path, yaml: &str, mutate: impl Fn(&mut serde_json::Value)) -> String {
+        let file = dir.join("source.yml");
+        tokio::fs::write(&file, yaml).await.expect("write source.yml");
+        let mut resolved = super::parse_sources_file_from_path(&file, true).await.expect("read back");
+        let _ = resolved.prepare(false, None, None);
+        super::prepare_sources_batch(&mut resolved, false).await.expect("prepare batch");
+        let mut json = serde_json::to_value(&resolved).expect("to json");
+        mutate(&mut json);
+        let dto: SourcesConfigDto = serde_json::from_value(json).expect("from json");
+        let sanitized = super::sanitize_sources_for_persist(dto).await;
+        super::save_sources_config(
+            file.to_str().expect("utf-8 path"),
+            dir.join("backup").to_str().expect("utf-8"),
+            &sanitized,
+            None,
+        )
+        .await
+        .expect("save sources");
+        tokio::fs::read_to_string(&file).await.expect("read written sources")
+    }
+
+    fn raw_input_passwords(text: &str) -> Vec<(String, String)> {
+        let raw: serde_json::Value = shared::utils::yaml_from_str(text).expect("parse written sources");
+        raw["inputs"]
+            .as_array()
+            .expect("inputs")
+            .iter()
+            .map(|input| {
+                (
+                    input["name"].as_str().expect("name").to_string(),
+                    input["password"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    const UI_CONFIG_YAML: &str = "api:\n  host: 127.0.0.1\n  port: ${env:TPXU1_PORT}\nprocess_parallel: ${env:TPXU1_BOOL}\nstorage_dir: /tmp/tpxu1-storage\ndefault_user_agent: \"Agent-${env:TPXU1_AGENT}-x\"\nweb_ui:\n  auth:\n    issuer: test\n    secret: ${env:TPXU1_WEB_SECRET}\nreverse_proxy:\n  rewrite_secret: ${env:TPXU1_REWRITE}\n  geoip:\n    enabled: false\nmessaging:\n  telegram:\n    bot_token: ${env:TPXU1_BOT}\n    chat_ids: [\"1\"]\n";
+
+    fn set_ui_config_env() {
+        std::env::set_var("TPXU1_PORT", "18971");
+        std::env::set_var("TPXU1_BOOL", "true");
+        std::env::set_var("TPXU1_AGENT", "agent-1");
+        std::env::set_var("TPXU1_WEB_SECRET", "web-secret-value-1");
+        std::env::set_var("TPXU1_REWRITE", "0123456789abcdef0123456789abcdef");
+        std::env::set_var("TPXU1_BOT", "bot-token-value-1");
+    }
+
+    fn clear_ui_config_env() {
+        for name in ["TPXU1_PORT", "TPXU1_BOOL", "TPXU1_AGENT", "TPXU1_WEB_SECRET", "TPXU1_REWRITE", "TPXU1_BOT"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_config_save_keeps_env_references_of_unchanged_secrets() {
+        set_ui_config_env();
+        let dir = tempdir().expect("temp dir");
+        let text = save_ui_config(dir.path(), UI_CONFIG_YAML, |json| {
+            json["reverse_proxy"]["geoip"]["enabled"] = serde_json::json!(true);
+        })
+        .await;
+        for reference in ["TPXU1_PORT", "TPXU1_BOOL", "TPXU1_WEB_SECRET", "TPXU1_REWRITE", "TPXU1_BOT"] {
+            assert!(text.contains(&format!("${{env:{reference}}}")), "reference {reference} lost: {text}");
+        }
+        assert!(text.contains("${env:TPXU1_AGENT}"), "part reference lost: {text}");
+        for resolved in
+            ["web-secret-value-1", "bot-token-value-1", "Agent-agent-1-x", "0123456789abcdef0123456789abcdef"]
+        {
+            assert!(!text.contains(resolved), "resolved value written: {text}");
+        }
+        assert!(text.contains("enabled: true"), "the unrelated change is written: {text}");
+        let reread = super::read_config_file(dir.path().join("config.yml").to_str().expect("utf-8"), true, false)
+            .expect("reread");
+        assert_eq!(reread.web_ui.expect("web ui").auth.expect("auth").secret, "web-secret-value-1");
+        assert_eq!(reread.messaging.expect("messaging").telegram.expect("telegram").bot_token, "bot-token-value-1");
+        clear_ui_config_env();
+    }
+
+    #[tokio::test]
+    async fn a_changed_config_secret_is_written_as_entered() {
+        for (name, value) in [
+            ("TPXU2_PORT", "18971"),
+            ("TPXU2_BOOL", "true"),
+            ("TPXU2_AGENT", "agent-1"),
+            ("TPXU2_WEB_SECRET", "web-secret-value-1"),
+            ("TPXU2_REWRITE", "0123456789abcdef0123456789abcdef"),
+            ("TPXU2_BOT", "bot-token-value-1"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let yaml = UI_CONFIG_YAML.replace("TPXU1", "TPXU2");
+        let dir = tempdir().expect("temp dir");
+        let text = save_ui_config(dir.path(), &yaml, |json| {
+            json["messaging"]["telegram"]["bot_token"] = serde_json::json!("changed-token-9");
+            json["api"]["port"] = serde_json::json!(18972);
+            json["process_parallel"] = serde_json::json!(false);
+        })
+        .await;
+        assert!(text.contains("changed-token-9"), "changed secret missing: {text}");
+        assert!(!text.contains("TPXU2_BOT"), "changed secret kept its reference: {text}");
+        assert!(!text.contains("TPXU2_PORT"), "changed port kept its reference: {text}");
+        assert!(!text.contains("TPXU2_BOOL"), "changed bool kept its reference: {text}");
+        assert!(text.contains("18972"), "changed port missing: {text}");
+        assert!(text.contains("${env:TPXU2_WEB_SECRET}"), "unchanged secret lost its reference: {text}");
+        for name in ["TPXU2_PORT", "TPXU2_BOOL", "TPXU2_AGENT", "TPXU2_WEB_SECRET", "TPXU2_REWRITE", "TPXU2_BOT"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_config_secret_with_special_characters_keeps_its_reference() {
+        std::env::set_var("TPXU3_BOT", "p#ss: word 'x'");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpxu3-storage\nmessaging:\n  telegram:\n    bot_token: \"${env:TPXU3_BOT}\"\n    chat_ids: [\"1\"]\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["process_parallel"] = serde_json::json!(true);
+        })
+        .await;
+        assert!(text.contains("${env:TPXU3_BOT}"), "reference lost: {text}");
+        assert!(!text.contains("p#ss: word"), "resolved value written: {text}");
+        let reread = super::read_config_file(dir.path().join("config.yml").to_str().expect("utf-8"), true, false)
+            .expect("reread");
+        assert_eq!(reread.messaging.expect("messaging").telegram.expect("telegram").bot_token, "p#ss: word 'x'");
+        std::env::remove_var("TPXU3_BOT");
+    }
+
+    #[tokio::test]
+    async fn an_old_flat_key_reference_moves_to_its_block() {
+        std::env::set_var("TPXU4_PATH", "/srv/tpxu4-responses");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpxu4-storage\ncustom_stream_response_path: ${env:TPXU4_PATH}\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["process_parallel"] = serde_json::json!(true);
+        })
+        .await;
+        assert!(text.contains("${env:TPXU4_PATH}"), "flat reference lost: {text}");
+        assert!(!text.contains("custom_stream_response_path"), "flat key written twice: {text}");
+        assert!(!text.contains("/srv/tpxu4-responses"), "resolved path written: {text}");
+        let reread = super::read_config_file(dir.path().join("config.yml").to_str().expect("utf-8"), true, false)
+            .expect("reread");
+        assert_eq!(reread.custom_stream_response.path.as_deref(), Some("/srv/tpxu4-responses"));
+        std::env::remove_var("TPXU4_PATH");
+    }
+
+    #[tokio::test]
+    async fn a_config_save_keeps_a_reference_with_an_unset_variable() {
+        std::env::remove_var("TPXU5_UNSET");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpxu5-storage\nweb_ui:\n  auth:\n    issuer: test\n    secret: \"${env:TPXU5_UNSET}\"\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["process_parallel"] = serde_json::json!(true);
+        })
+        .await;
+        assert!(text.contains("${env:TPXU5_UNSET}"), "unset reference lost: {text}");
+    }
+
+    #[tokio::test]
+    async fn a_config_save_refuses_an_unparseable_file_without_showing_a_value() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nweb_ui:\n  auth:\n    secret: \"plainsecret9\n";
+        tokio::fs::write(&file, yaml).await.expect("write config");
+        let mut wanted = shared::model::ConfigDto::default();
+        wanted.api.host = "127.0.0.1".to_string();
+        let error = super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect_err("an unparseable file must not be overwritten");
+        assert!(!error.to_string().contains("plainsecret9"), "secret in the error: {error}");
+        assert!(error.to_string().contains("config.yml"), "file missing in the error: {error}");
+        assert_eq!(tokio::fs::read_to_string(&file).await.expect("read config"), yaml);
+    }
+
+    #[tokio::test]
+    async fn a_first_config_save_writes_a_missing_file_as_wanted() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let mut wanted = shared::model::ConfigDto::default();
+        wanted.api.host = "127.0.0.1".to_string();
+        wanted.api.port = 18973;
+        super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("first save");
+        let text = tokio::fs::read_to_string(&file).await.expect("read config");
+        assert!(text.contains("18973"), "wanted config missing: {text}");
+    }
+
+    const UI_SOURCES_YAML: &str = "epg_sources:\n  - name: guide1\n    url: ${env:TPXS_EPG_URL}\ninputs:\n  - name: alpha\n    type: xtream\n    url: ${env:TPXS_ALPHA_URL}\n    username: ${env:TPXS_ALPHA_USER}\n    password: ${env:TPXS_ALPHA_PASS}\n    panel_api:\n      url: ${env:TPXS_PANEL_URL}\n      api_key: ${env:TPXS_PANEL_KEY}\n    epg:\n      sources:\n        - url: ${env:TPXS_EPG_SRC_URL}\n          priority: 1\n    aliases:\n      - name: alpha2\n        url: ${env:TPXS_ALIAS_URL}\n        username: ${env:TPXS_ALIAS_USER}\n        password: ${env:TPXS_ALIAS_PASS}\n  - name: beta\n    type: xtream\n    url: https://beta.example/b.m3u\n    username: betauser\n    password: ${env:TPXS_BETA_PASS}\nsources: []\n";
+
+    fn set_ui_sources_env() {
+        for (name, value) in [
+            ("TPXS_EPG_URL", "https://epg.example/guide.xml"),
+            ("TPXS_ALPHA_URL", "https://alpha.example/x"),
+            ("TPXS_ALPHA_USER", "alpha-user-1"),
+            ("TPXS_ALPHA_PASS", "alpha-pass-1"),
+            ("TPXS_PANEL_URL", "https://panel.example/api"),
+            ("TPXS_PANEL_KEY", "panel-key-1"),
+            ("TPXS_EPG_SRC_URL", "https://epg.example/alpha.xml"),
+            ("TPXS_ALIAS_URL", "https://alias.example/x"),
+            ("TPXS_ALIAS_USER", "alias-user-1"),
+            ("TPXS_ALIAS_PASS", "alias-pass-1"),
+            ("TPXS_BETA_PASS", "beta-pass-1"),
+        ] {
+            std::env::set_var(name, value);
+        }
+    }
+
+    fn clear_ui_sources_env() {
+        for name in [
+            "TPXS_EPG_URL",
+            "TPXS_ALPHA_URL",
+            "TPXS_ALPHA_USER",
+            "TPXS_ALPHA_PASS",
+            "TPXS_PANEL_URL",
+            "TPXS_PANEL_KEY",
+            "TPXS_EPG_SRC_URL",
+            "TPXS_ALIAS_URL",
+            "TPXS_ALIAS_USER",
+            "TPXS_ALIAS_PASS",
+            "TPXS_BETA_PASS",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sources_save_keeps_env_references_of_inputs_aliases_panel_and_epg() {
+        set_ui_sources_env();
+        let dir = tempdir().expect("temp dir");
+        let text = save_ui_sources(dir.path(), UI_SOURCES_YAML, |json| {
+            json["inputs"][1]["enabled"] = serde_json::json!(false);
+        })
+        .await;
+        for reference in [
+            "TPXS_EPG_URL",
+            "TPXS_ALPHA_URL",
+            "TPXS_ALPHA_USER",
+            "TPXS_ALPHA_PASS",
+            "TPXS_PANEL_URL",
+            "TPXS_PANEL_KEY",
+            "TPXS_EPG_SRC_URL",
+            "TPXS_ALIAS_URL",
+            "TPXS_ALIAS_USER",
+            "TPXS_ALIAS_PASS",
+            "TPXS_BETA_PASS",
+        ] {
+            assert!(text.contains(&format!("${{env:{reference}}}")), "reference {reference} lost: {text}");
+        }
+        for resolved in ["alpha-pass-1", "alias-pass-1", "beta-pass-1", "panel-key-1", "https://alpha.example/x"] {
+            assert!(!text.contains(resolved), "resolved value written: {text}");
+        }
+        clear_ui_sources_env();
+    }
+
+    fn three_input_yaml(prefix: &str) -> String {
+        format!(
+            "inputs:\n  - name: alpha\n    type: xtream\n    url: https://alpha.example/a.m3u\n    password: ${{env:{prefix}_A}}\n  - name: beta\n    type: xtream\n    url: https://beta.example/b.m3u\n    password: ${{env:{prefix}_B}}\n  - name: gamma\n    type: xtream\n    url: https://gamma.example/g.m3u\n    password: ${{env:{prefix}_G}}\nsources: []\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_sources_save_pairs_references_by_input_name() {
+        for name in ["TPXR_A", "TPXR_B", "TPXR_G"] {
+            std::env::set_var(name, format!("pw-{name}"));
+        }
+        let reorder_dir = tempdir().expect("temp dir");
+        let text = save_ui_sources(reorder_dir.path(), &three_input_yaml("TPXR"), |json| {
+            let inputs = json["inputs"].as_array().expect("inputs").clone();
+            json["inputs"] = serde_json::json!([inputs[2], inputs[0], inputs[1]]);
+        })
+        .await;
+        assert_eq!(
+            raw_input_passwords(&text),
+            [
+                ("gamma".to_string(), "${env:TPXR_G}".to_string()),
+                ("alpha".to_string(), "${env:TPXR_A}".to_string()),
+                ("beta".to_string(), "${env:TPXR_B}".to_string()),
+            ]
+        );
+
+        let remove_dir = tempdir().expect("temp dir");
+        let text = save_ui_sources(remove_dir.path(), &three_input_yaml("TPXR"), |json| {
+            json["inputs"].as_array_mut().expect("inputs").remove(1);
+        })
+        .await;
+        assert_eq!(
+            raw_input_passwords(&text),
+            [("alpha".to_string(), "${env:TPXR_A}".to_string()), ("gamma".to_string(), "${env:TPXR_G}".to_string())]
+        );
+
+        let add_dir = tempdir().expect("temp dir");
+        let text = save_ui_sources(add_dir.path(), &three_input_yaml("TPXR"), |json| {
+            let mut added = json["inputs"][1].clone();
+            added["name"] = serde_json::json!("delta");
+            added["password"] = serde_json::json!("delta-pw");
+            json["inputs"].as_array_mut().expect("inputs").insert(0, added);
+        })
+        .await;
+        assert_eq!(
+            raw_input_passwords(&text),
+            [
+                ("delta".to_string(), "delta-pw".to_string()),
+                ("alpha".to_string(), "${env:TPXR_A}".to_string()),
+                ("beta".to_string(), "${env:TPXR_B}".to_string()),
+                ("gamma".to_string(), "${env:TPXR_G}".to_string()),
+            ]
+        );
+
+        let rename_dir = tempdir().expect("temp dir");
+        let text = save_ui_sources(rename_dir.path(), &three_input_yaml("TPXR"), |json| {
+            json["inputs"][1]["name"] = serde_json::json!("beta2");
+        })
+        .await;
+        assert_eq!(
+            raw_input_passwords(&text),
+            [
+                ("alpha".to_string(), "${env:TPXR_A}".to_string()),
+                ("beta2".to_string(), "${env:TPXR_B}".to_string()),
+                ("gamma".to_string(), "${env:TPXR_G}".to_string()),
+            ]
+        );
+        for name in ["TPXR_A", "TPXR_B", "TPXR_G"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_inputs_with_the_same_password_keep_their_own_references() {
+        std::env::set_var("TPXQ_A", "shared-pw-1");
+        std::env::set_var("TPXQ_B", "shared-pw-1");
+        let yaml = "inputs:\n  - name: one\n    type: xtream\n    url: https://one.example/1.m3u\n    password: ${env:TPXQ_A}\n  - name: two\n    type: xtream\n    url: https://two.example/2.m3u\n    password: ${env:TPXQ_B}\nsources: []\n";
+        let dir = tempdir().expect("temp dir");
+        let text = save_ui_sources(dir.path(), yaml, |json| {
+            let inputs = json["inputs"].as_array().expect("inputs").clone();
+            json["inputs"] = serde_json::json!([inputs[1], inputs[0]]);
+        })
+        .await;
+        assert_eq!(
+            raw_input_passwords(&text),
+            [("two".to_string(), "${env:TPXQ_B}".to_string()), ("one".to_string(), "${env:TPXQ_A}".to_string())]
+        );
+        std::env::remove_var("TPXQ_A");
+        std::env::remove_var("TPXQ_B");
+    }
+
+    #[tokio::test]
+    async fn a_plugin_style_save_keeps_the_references_of_the_rest_of_the_file() {
+        std::env::set_var("TPXP_WEB_SECRET", "web-secret-value-9");
+        std::env::set_var("TPXP_REPO_URL", "https://repo.example/m.json");
+        std::env::set_var("TPXP_TOKEN", "plugin-token-9");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: ${env:TPXP_PORT}\nweb_ui:\n  auth:\n    issuer: test\n    secret: ${env:TPXP_WEB_SECRET}\nplugins:\n  repositories:\n    - id: first\n      name: First\n      url: ${env:TPXP_REPO_URL}\n  plugins:\n    - id: demo\n      settings:\n        token: ${env:TPXP_TOKEN}\n";
+        tokio::fs::write(&file, yaml).await.expect("write config");
+        std::env::set_var("TPXP_PORT", "18974");
+        let mut wanted = super::read_config_file(file.to_str().expect("utf-8"), true, false).expect("resolved read");
+        wanted.plugins.as_mut().expect("plugins").plugins[0]
+            .settings
+            .insert("endpoint".to_string(), serde_json::json!("https://new.example"));
+        super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("plugin style save");
+        let text = tokio::fs::read_to_string(&file).await.expect("read config");
+        for reference in ["TPXP_PORT", "TPXP_WEB_SECRET", "TPXP_REPO_URL", "TPXP_TOKEN"] {
+            assert!(text.contains(&format!("${{env:{reference}}}")), "reference {reference} lost: {text}");
+        }
+        assert!(!text.contains("web-secret-value-9"), "resolved secret written: {text}");
+        assert!(!text.contains("plugin-token-9"), "resolved plugin token written: {text}");
+        for name in ["TPXP_WEB_SECRET", "TPXP_REPO_URL", "TPXP_TOKEN", "TPXP_PORT"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn a_typed_port_reference_does_not_resolve_plugin_secrets_in_the_written_read() {
+        std::env::set_var("TPQ1_PORT", "18991");
+        std::env::set_var("TPQ1_TOKEN", "plugin-token-q1");
+        std::env::set_var("TPQ1_REPO", "https://repo.example/secret-repo.json");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: ${env:TPQ1_PORT}\nplugins:\n  repositories:\n    - id: first\n      name: First\n      url: ${env:TPQ1_REPO}\n  plugins:\n    - id: demo\n      settings:\n        token: ${env:TPQ1_TOKEN}\n";
+        std::fs::write(&file, yaml).expect("write config");
+        let dto = super::read_config_file_with_written_sections(file.to_str().expect("utf-8")).expect("written read");
+        assert_eq!(dto.api.port, 18991);
+        let plugins = dto.plugins.expect("plugins");
+        assert_eq!(plugins.plugins[0].settings["token"], serde_json::json!("${env:TPQ1_TOKEN}"));
+        assert_eq!(plugins.repositories[0].url, "${env:TPQ1_REPO}");
+        for name in ["TPQ1_PORT", "TPQ1_TOKEN", "TPQ1_REPO"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_max_connections_reference_does_not_break_the_written_sources_read() {
+        std::env::set_var("TPQ2_MAX", "3");
+        std::env::set_var("TPQ2_SIGN", "signing-secret-q2");
+        std::env::set_var("TPQ2_TOKEN", "plugin-cfg-token-q2");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("source.yml");
+        let yaml = "inputs:\n  - name: alpha\n    type: xtream\n    url: https://alpha.example/x\n    max_connections: ${env:TPQ2_MAX}\n    plugin: demo-plugin\n    plugin_config:\n      token: ${env:TPQ2_TOKEN}\n    options:\n      redirect_signing:\n        secret: ${env:TPQ2_SIGN}\nsources: []\n";
+        tokio::fs::write(&file, yaml).await.expect("write sources");
+        let dto = super::read_sources_file_with_written_sections(&file).expect("written sources read");
+        assert_eq!(dto.inputs[0].max_connections, 3);
+        assert_eq!(dto.inputs[0].plugin_config["token"], serde_json::json!("${env:TPQ2_TOKEN}"));
+        let signing = dto.inputs[0].options.as_ref().expect("options").redirect_signing.as_ref().expect("signing");
+        assert_eq!(signing.secret, "${env:TPQ2_SIGN}");
+        for name in ["TPQ2_MAX", "TPQ2_SIGN", "TPQ2_TOKEN"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reference_skipped_at_its_default_stays_in_the_file() {
+        std::env::set_var("TPQ3_BOOL", "false");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpq3-storage\nprocess_parallel: ${env:TPQ3_BOOL}\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["reverse_proxy"]["geoip"]["enabled"] = serde_json::json!(true);
+        })
+        .await;
+        assert!(text.contains("${env:TPQ3_BOOL}"), "reference lost: {text}");
+        std::env::remove_var("TPQ3_BOOL");
+    }
+
+    #[tokio::test]
+    async fn a_renamed_quota_key_moves_its_reference_next_to_an_equal_value() {
+        std::env::set_var("TPQ4_QUOTA", "1GiB");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpq4-storage\nvideo:\n  recording:\n    quota:\n      default_private_bytes: ${env:TPQ4_QUOTA}\n      shared: \"1GiB\"\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["process_parallel"] = serde_json::json!(true);
+        })
+        .await;
+        assert!(!text.contains("default_private_bytes"), "old key written: {text}");
+        let written: serde_json::Value = shared::utils::yaml_from_str(&text).expect("parse written config");
+        assert_eq!(written["video"]["recording"]["quota"]["default_private"], serde_json::json!("${env:TPQ4_QUOTA}"));
+        std::env::remove_var("TPQ4_QUOTA");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_field_does_not_come_back_with_its_reference() {
+        std::env::set_var("TPQ5_DIR", "/tmp/tpq5-storage");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: ${env:TPQ5_DIR}\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["storage_dir"] = serde_json::Value::Null;
+        })
+        .await;
+        assert!(!text.contains("TPQ5_DIR"), "deleted reference written back: {text}");
+        std::env::remove_var("TPQ5_DIR");
+    }
+
+    #[tokio::test]
+    async fn a_new_reference_loads_as_its_resolved_value_for_special_values() {
+        for (name, value) in
+            [("TPQ8_HASH", "secret #1"), ("TPQ8_COLON", "k: v"), ("TPQ8_QUOTE", "a\"b"), ("TPQ8_BACKSLASH", "a\\b")]
+        {
+            std::env::set_var(name, value);
+            let dir = tempdir().expect("temp dir");
+            let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpq8-storage\nmessaging:\n  telegram:\n    bot_token: old-token-8\n    chat_ids: [\"1\"]\n";
+            let reference = format!("${{env:{name}}}");
+            let text = save_ui_config(dir.path(), yaml, |json| {
+                json["messaging"]["telegram"]["bot_token"] = serde_json::json!(reference);
+            })
+            .await;
+            let reread = super::read_config_file(dir.path().join("config.yml").to_str().expect("utf-8"), true, false)
+                .expect("reread");
+            assert_eq!(
+                reread.messaging.expect("messaging").telegram.expect("telegram").bot_token,
+                value,
+                "written config loads as another value: {text}"
+            );
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugin_style_save_with_a_written_reference_loads_as_its_value() {
+        std::env::set_var("TPQ9_TOKEN", "k: v");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpq9-storage\nplugins:\n  plugins:\n    - id: demo\n      settings:\n        token: \"${env:TPQ9_TOKEN}\"\n";
+        tokio::fs::write(&file, yaml).await.expect("write config");
+        let mut wanted =
+            super::read_config_file_with_written_sections(file.to_str().expect("utf-8")).expect("written read");
+        wanted.plugins.as_mut().expect("plugins").plugins[0]
+            .settings
+            .insert("endpoint".to_string(), serde_json::json!("https://new.example"));
+        super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("plugin style save");
+        let text = tokio::fs::read_to_string(&file).await.expect("read config");
+        assert!(text.contains("${env:TPQ9_TOKEN}"), "reference lost: {text}");
+        let reread = super::read_config_file(file.to_str().expect("utf-8"), true, false).expect("reread");
+        let settings = &reread.plugins.expect("plugins").plugins[0].settings;
+        assert_eq!(settings["token"], serde_json::json!("k: v"), "{text}");
+        std::env::remove_var("TPQ9_TOKEN");
+    }
+
+    #[test]
+    fn a_list_entry_with_only_its_case_changed_is_written_as_entered() {
+        std::env::set_var("TPQ10_COUNTRY", "de");
+        let mut raw = serde_json::json!(["${env:TPQ10_COUNTRY}"]);
+        super::mark_env_scalars(&mut raw, &serde_json::json!(["de"]), "");
+        let mut target = serde_json::json!(["DE"]);
+        let wanted = target.clone();
+        super::keep_env_references(&mut target, &raw, &serde_json::json!(["de"]), &wanted, &[]);
+        assert_eq!(target, serde_json::json!(["DE"]));
+        std::env::remove_var("TPQ10_COUNTRY");
+    }
+
+    #[tokio::test]
+    async fn a_config_list_entry_with_only_its_case_changed_is_written_as_entered() {
+        std::env::set_var("TPQ11_PROVIDER", "MixedCase");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpq11-storage\nproxies:\n  - name: vpn\n    url: http://proxy.example:8080\n    providers: [\"${env:TPQ11_PROVIDER}\"]\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["proxies"][0]["providers"][0] = serde_json::json!("mixedcase");
+        })
+        .await;
+        assert!(text.contains("mixedcase"), "entered case lost: {text}");
+        assert!(!text.contains("TPQ11_PROVIDER"), "reference kept for a changed value: {text}");
+        std::env::remove_var("TPQ11_PROVIDER");
+    }
+
+    #[tokio::test]
+    async fn deleted_web_ui_auth_stays_deleted_while_web_ui_is_disabled() {
+        std::env::set_var("TPQ12_SECRET", "web-secret-q12");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tpq12-storage\nweb_ui:\n  enabled: false\n  auth:\n    issuer: tpq12-issuer\n    secret: ${env:TPQ12_SECRET}\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["web_ui"]["auth"] = serde_json::Value::Null;
+        })
+        .await;
+        assert!(!text.contains("tpq12-issuer"), "deleted auth written back: {text}");
+        assert!(!text.contains("TPQ12_SECRET"), "deleted auth reference written back: {text}");
+        std::env::remove_var("TPQ12_SECRET");
+    }
+
+    #[tokio::test]
+    async fn a_sources_save_prepares_with_the_templates_of_the_template_file() {
+        use std::sync::Arc;
+
+        std::env::set_var("TPQ13_A", "alpha-pass-13");
+        std::env::set_var("TPQ13_B", "beta-pass-13");
+        let dir = tempdir().expect("temp dir");
+        let template_file = dir.path().join("template.yml");
+        let sources_file = dir.path().join("source.yml");
+        tokio::fs::write(&template_file, "templates:\n  - name: prov_group\n    value: 'prov.example'\n")
+            .await
+            .expect("write template.yml");
+        let yaml = "inputs:\n  - name: alpha\n    type: m3u\n    url: http://alpha.example/a.m3u\n    password: ${env:TPQ13_A}\n    options:\n      resolve_filter: 'Group = \"!prov_group!\"'\n  - name: \" beta \"\n    type: m3u\n    url: http://beta.example/b.m3u\n    password: ${env:TPQ13_B}\nsources: []\n";
+        tokio::fs::write(&sources_file, yaml).await.expect("write source.yml");
+        let app_config = Arc::new(test_app_config_with_proxy(&dir.path().join("api-proxy.yml")));
+        let mut paths = app_config.paths.load_full().as_ref().clone();
+        paths.config_path = dir.path().to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        paths.template_file_path = Some(template_file.to_string_lossy().into_owned());
+        paths.mapping_file_path = None;
+        app_config.paths.store(Arc::new(paths));
+
+        let resolved_text = resolve_env_var(yaml);
+        let mut doc: SourcesConfigDto = shared::utils::yaml_from_reader(resolved_text.as_bytes()).expect("parse doc");
+        let bundle = super::read_templates(Some(template_file.to_str().expect("utf-8")), true, None, None)
+            .expect("read templates");
+        doc.prepare(false, None, bundle.prepared.as_deref()).expect("prepare doc");
+        super::replace_source_config_from_user_edit(&app_config, None, doc).await.expect("save sources");
+
+        let text = tokio::fs::read_to_string(&sources_file).await.expect("read sources");
+        assert!(text.contains("${env:TPQ13_A}"), "alpha reference lost: {text}");
+        assert!(text.contains("${env:TPQ13_B}"), "beta reference lost: {text}");
+        assert!(!text.contains("alpha-pass-13"), "resolved password written: {text}");
+        assert!(!text.contains("beta-pass-13"), "resolved password written: {text}");
+        std::env::remove_var("TPQ13_A");
+        std::env::remove_var("TPQ13_B");
+    }
+
+    fn insert_path(value: &mut serde_json::Value, path: &[&str], leaf: serde_json::Value) {
+        match path.first() {
+            None => *value = leaf,
+            Some(part) if *part == "*" => {
+                if !value.is_array() {
+                    *value = serde_json::json!([]);
+                }
+                let items = value.as_array_mut().expect("array");
+                if items.is_empty() {
+                    items.push(serde_json::json!({}));
+                }
+                insert_path(&mut items[0], &path[1..], leaf);
+            }
+            Some(part) => {
+                if !value.is_object() {
+                    *value = serde_json::json!({});
+                }
+                let fields = value.as_object_mut().expect("object");
+                let child = fields.entry((*part).to_string()).or_insert_with(|| serde_json::json!({}));
+                insert_path(child, &path[1..], leaf);
+            }
+        }
+    }
+
+    fn get_leaf<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
+        match path.first() {
+            None => Some(value),
+            Some(part) if *part == "*" => {
+                value.as_array().and_then(|items| items.first()).and_then(|item| get_leaf(item, &path[1..]))
+            }
+            Some(part) => value.get(*part).and_then(|child| get_leaf(child, &path[1..])),
+        }
+    }
+
+    #[test]
+    fn every_rename_entry_moves_its_reference_when_unchanged_and_drops_it_when_changed() {
+        assert_eq!(crate::env_references::ENV_RENAMES.len(), 24);
+        for (from, to) in crate::env_references::ENV_RENAMES {
+            let build = |wanted_leaf: &str| {
+                let mut raw = serde_json::Value::Null;
+                let mut resolved = serde_json::Value::Null;
+                let mut wanted = serde_json::Value::Null;
+                insert_path(&mut raw, from, serde_json::json!("${env:TPQ_RENAME}"));
+                insert_path(&mut resolved, to, serde_json::json!("resolved-value"));
+                insert_path(&mut wanted, to, serde_json::json!(wanted_leaf));
+                (raw, resolved, wanted)
+            };
+            let (raw, resolved, wanted) = build("resolved-value");
+            let mut target = wanted.clone();
+            super::keep_env_references(&mut target, &raw, &resolved, &wanted, &[]);
+            assert_eq!(
+                get_leaf(&target, to),
+                Some(&serde_json::json!("${env:TPQ_RENAME}")),
+                "rename {from:?} did not move its reference"
+            );
+            let (raw, resolved, wanted) = build("changed-value");
+            let mut target = wanted.clone();
+            super::keep_env_references(&mut target, &raw, &resolved, &wanted, &[]);
+            assert_eq!(
+                get_leaf(&target, to),
+                Some(&serde_json::json!("changed-value")),
+                "rename {from:?} kept its reference for a changed value"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rename_map_paths_match_the_dtos() {
+        let config_yaml = r#"api:
+  host: 127.0.0.1
+  port: 8901
+working_dir: /tmp/tpq-map-storage
+custom_stream_response_path: /tmp/tpq-map-resp
+custom_stream_response_timeout_secs: 41
+custom_stream_response_enabled: false
+custom_stream_response_error_status: 418
+interner_gc_interval_secs: 43
+interner_gc_min_pool_size: 44
+reverse_proxy:
+  rewrite_secret: 00112233445566778899aabbccddeeff
+  cache:
+    dir: /tmp/tpq-map-cache
+library:
+  supported_extensions: ["mkv", "mp4"]
+video:
+  recording:
+    quota:
+      default_private_bytes: "1GiB"
+      per_user_bytes:
+        "api:alice": "3GiB"
+      shared_bytes: "2GiB"
+schedules:
+  - schedule: "0 0 * * * * *"
+    task_type: library_scan
+"#;
+        let config: shared::model::ConfigDto =
+            shared::utils::yaml_from_reader(config_yaml.as_bytes()).expect("parse config");
+        let config_json = serde_json::to_value(&config).expect("to json");
+        assert_eq!(config_json["storage_dir"], "/tmp/tpq-map-storage");
+        assert_eq!(config_json["custom_stream_response"]["path"], "/tmp/tpq-map-resp");
+        assert_eq!(config_json["custom_stream_response"]["timeout_secs"], 41);
+        assert_eq!(config_json["custom_stream_response"]["enabled"], false);
+        assert_eq!(config_json["custom_stream_response"]["error_status"], 418);
+        assert_eq!(config_json["interner_gc"]["interval_secs"], 43);
+        assert_eq!(config_json["interner_gc"]["min_pool_size"], 44);
+        assert_eq!(config_json["reverse_proxy"]["cache"]["directory"], "/tmp/tpq-map-cache");
+        assert_eq!(config_json["library"]["supported_vod_extensions"], serde_json::json!(["mkv", "mp4"]));
+        assert_eq!(config_json["video"]["recording"]["quota"]["default_private"], "1GiB");
+        assert_eq!(config_json["video"]["recording"]["quota"]["per_user"], serde_json::json!({"api:alice": "3GiB"}));
+        assert_eq!(config_json["video"]["recording"]["quota"]["shared"], "2GiB");
+        assert_eq!(config_json["schedules"][0]["type"], "LibraryScan");
+
+        let sources_yaml = r#"inputs:
+  - name: alpha
+    type: xtream
+    url: https://alpha.example/x
+    options:
+      xtream_skip_live: true
+      xtream_skip_vod: true
+      xtream_skip_series: true
+      resolve_live: true
+      resolve_live_interval_hours: 7
+  - name: beta
+    type: xtream
+    url: https://beta.example/x
+    options:
+      stalker_skip_live: true
+      stalker_skip_vod: true
+      stalker_skip_series: true
+  - name: staged1
+    type: staged
+    staged:
+      provider: alpha
+sources:
+  - inputs: ["alpha"]
+    targets:
+      - name: default
+        output:
+          - type: xtream
+            trakt:
+              api:
+                key: trakt-key-marker
+"#;
+        let sources: SourcesConfigDto =
+            shared::utils::yaml_from_reader(sources_yaml.as_bytes()).expect("parse sources");
+        let sources_json = serde_json::to_value(&sources).expect("to json");
+        assert_eq!(sources_json["inputs"][0]["options"]["skip_live"], true);
+        assert_eq!(sources_json["inputs"][0]["options"]["skip_vod"], true);
+        assert_eq!(sources_json["inputs"][0]["options"]["skip_series"], true);
+        assert_eq!(sources_json["inputs"][0]["options"]["probe_live"], true);
+        assert_eq!(sources_json["inputs"][0]["options"]["probe_live_interval_hours"], 7);
+        assert_eq!(sources_json["inputs"][1]["options"]["skip_live"], true);
+        assert_eq!(sources_json["inputs"][1]["options"]["skip_vod"], true);
+        assert_eq!(sources_json["inputs"][1]["options"]["skip_series"], true);
+        assert_eq!(sources_json["inputs"][2]["staged"]["for_input"], "alpha");
+        assert_eq!(
+            sources_json["sources"][0]["targets"][0]["output"][0]["trakt"]["api"]["api_key"],
+            "trakt-key-marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typed_reference_in_a_new_field_is_written_quoted() {
+        std::env::set_var("NEWREF_SECRET", "secret #1");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/newref-storage\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["messaging"] =
+                serde_json::json!({"telegram": {"bot_token": "${env:NEWREF_SECRET}", "chat_ids": ["1"]}});
+        })
+        .await;
+        let reread = super::read_config_file(dir.path().join("config.yml").to_str().expect("utf-8"), true, false)
+            .expect("reread");
+        assert_eq!(
+            reread.messaging.expect("messaging").telegram.expect("telegram").bot_token,
+            "secret #1",
+            "written config loads as another value: {text}"
+        );
+        assert!(text.contains("${env:NEWREF_SECRET}"), "reference lost: {text}");
+        std::env::remove_var("NEWREF_SECRET");
+    }
+
+    #[tokio::test]
+    async fn a_typed_reference_on_first_save_is_written_quoted() {
+        std::env::set_var("FIRSTREF_SECRET", "k: v");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let mut wanted = shared::model::ConfigDto::default();
+        wanted.api.host = "127.0.0.1".to_string();
+        wanted.api.port = 8901;
+        wanted.messaging = Some(shared::model::MessagingConfigDto {
+            telegram: Some(shared::model::TelegramMessagingConfigDto {
+                bot_token: "${env:FIRSTREF_SECRET}".to_string(),
+                chat_ids: vec!["1".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("first save");
+        let text = tokio::fs::read_to_string(&file).await.expect("read config");
+        let reread = super::read_config_file(file.to_str().expect("utf-8"), true, false).expect("reread");
+        assert_eq!(
+            reread.messaging.expect("messaging").telegram.expect("telegram").bot_token,
+            "k: v",
+            "written config loads as another value: {text}"
+        );
+        assert!(text.contains("${env:FIRSTREF_SECRET}"), "reference lost: {text}");
+        std::env::remove_var("FIRSTREF_SECRET");
+    }
+
+    #[tokio::test]
+    async fn a_typed_reference_in_a_new_list_entry_is_written_quoted() {
+        std::env::set_var("LISTREF_SECRET", "p#ss: word");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/listref-storage\n";
+        let text = save_ui_config(dir.path(), yaml, |json| {
+            json["proxies"] = serde_json::json!([{"name": "vpn", "url": "http://proxy.example:8080", "providers": ["${env:LISTREF_SECRET}"]}]);
+        })
+        .await;
+        let reread = super::read_config_file(dir.path().join("config.yml").to_str().expect("utf-8"), true, false)
+            .expect("reread");
+        let proxies = reread.proxies.expect("proxies");
+        assert_eq!(proxies[0].providers, vec!["p#ss: word".to_string()], "written config differs: {text}");
+        assert!(text.contains("${env:LISTREF_SECRET}"), "reference lost: {text}");
+        std::env::remove_var("LISTREF_SECRET");
+    }
+
+    #[test]
+    fn written_read_resolves_a_plugin_update_policy_reference() {
+        std::env::set_var("POLICY_REF", "pinned");
+        std::env::set_var("POLICY_TOKEN", "token-value-pol");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nplugins:\n  plugins:\n    - id: demo\n      update_policy: ${env:POLICY_REF}\n      settings:\n        token: ${env:POLICY_TOKEN}\n";
+        std::fs::write(&file, yaml).expect("write config");
+        let dto = super::read_config_file_with_written_sections(file.to_str().expect("utf-8")).expect("written read");
+        let plugins = dto.plugins.expect("plugins");
+        assert_eq!(
+            serde_json::to_value(plugins.plugins[0].update_policy).expect("policy"),
+            serde_json::json!("pinned")
+        );
+        assert_eq!(plugins.plugins[0].settings["token"], serde_json::json!("${env:POLICY_TOKEN}"));
+        std::env::remove_var("POLICY_REF");
+        std::env::remove_var("POLICY_TOKEN");
+    }
+
+    #[test]
+    fn written_read_keeps_a_typed_plugin_setting_reference_as_written() {
+        std::env::set_var("PIN_REF", "123456");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nplugins:\n  plugins:\n    - id: demo\n      settings:\n        pin: ${env:PIN_REF}\n";
+        std::fs::write(&file, yaml).expect("write config");
+        let dto = super::read_config_file_with_written_sections(file.to_str().expect("utf-8")).expect("written read");
+        let plugins = dto.plugins.expect("plugins");
+        assert_eq!(plugins.plugins[0].settings["pin"], serde_json::json!("${env:PIN_REF}"));
+        std::env::remove_var("PIN_REF");
+    }
+
+    #[tokio::test]
+    async fn a_plugin_setting_list_reference_stays_on_save() {
+        std::env::set_var("TAGS_REF", "[\"alpha\", \"beta\"]");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/tagref-storage\nplugins:\n  plugins:\n    - id: demo\n      settings:\n        tags: ${env:TAGS_REF}\n        endpoint: https://old.example\n";
+        tokio::fs::write(&file, yaml).await.expect("write config");
+        let mut wanted =
+            super::read_config_file_with_written_sections(file.to_str().expect("utf-8")).expect("written read");
+        wanted.plugins.as_mut().expect("plugins").plugins[0]
+            .settings
+            .insert("endpoint".to_string(), serde_json::json!("https://new.example"));
+        super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("save");
+        let text = tokio::fs::read_to_string(&file).await.expect("read config");
+        assert!(text.contains("${env:TAGS_REF}"), "list reference lost: {text}");
+        let reread = super::read_config_file(file.to_str().expect("utf-8"), true, false).expect("reread");
+        assert_eq!(
+            reread.plugins.expect("plugins").plugins[0].settings["tags"],
+            serde_json::json!(["alpha", "beta"]),
+            "{text}"
+        );
+        std::env::remove_var("TAGS_REF");
+    }
+
+    #[tokio::test]
+    async fn a_block_scalar_reference_with_a_quote_survives_save() {
+        std::env::set_var("BLOCK_REF", "a\"b");
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: /tmp/blockref-storage\nplugins:\n  plugins:\n    - id: demo\n      settings:\n        token: |\n          ${env:BLOCK_REF}\n        endpoint: https://old.example\n";
+        tokio::fs::write(&file, yaml).await.expect("write config");
+        let mut wanted =
+            super::read_config_file_with_written_sections(file.to_str().expect("utf-8")).expect("written read");
+        wanted.plugins.as_mut().expect("plugins").plugins[0]
+            .settings
+            .insert("endpoint".to_string(), serde_json::json!("https://new.example"));
+        super::save_main_config(
+            file.to_str().expect("utf-8"),
+            dir.path().join("backup").to_str().expect("utf-8"),
+            &wanted,
+        )
+        .await
+        .expect("save");
+        let text = tokio::fs::read_to_string(&file).await.expect("read config");
+        assert!(text.contains("${env:BLOCK_REF}"), "block reference lost: {text}");
+        let reread = super::read_config_file(file.to_str().expect("utf-8"), true, false).expect("reread");
+        let token = reread.plugins.expect("plugins").plugins[0].settings["token"].as_str().expect("token").to_string();
+        assert_eq!(token.trim(), "a\"b", "{text}");
+        std::env::remove_var("BLOCK_REF");
+    }
+
+    #[tokio::test]
+    async fn a_curation_trakt_key_reference_moves_to_api_key() {
+        std::env::set_var("TRAKT_REF", "trakt-key-value");
+        let dir = tempdir().expect("temp dir");
+        let yaml = "inputs:\n  - name: alpha\n    type: m3u\n    url: http://alpha.example/a.m3u\nsources:\n  - inputs: [alpha]\n    targets:\n      - name: default\n        curation:\n          trakt:\n            api:\n              key: ${env:TRAKT_REF}\n            lists:\n              - user: alice\n                list_slug: mine\n                content_type: both\n        output:\n          - type: m3u\n";
+        let text = save_ui_sources(dir.path(), yaml, |json| {
+            json["inputs"][0]["url"] = serde_json::json!("http://alpha.example/a.m3u");
+        })
+        .await;
+        assert!(text.contains("${env:TRAKT_REF}"), "curation reference lost: {text}");
+        assert!(!text.contains("trakt-key-value"), "resolved key written: {text}");
+        let written: serde_json::Value = shared::utils::yaml_from_str(&text).expect("parse written sources");
+        assert_eq!(
+            written["sources"][0]["targets"][0]["curation"]["trakt"]["api"]["api_key"],
+            serde_json::json!("${env:TRAKT_REF}"),
+            "{text}"
+        );
+        std::env::remove_var("TRAKT_REF");
+    }
+
+    #[tokio::test]
+    async fn a_blank_sources_file_is_an_empty_config() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("source.yml");
+        tokio::fs::write(&file, "\n").await.expect("write blank sources");
+        let parsed = super::parse_sources_file_from_path(&file, true).await.expect("blank parse");
+        assert!(parsed.inputs.is_empty() && parsed.sources.is_empty(), "blank file not empty: {parsed:?}");
+        let written = super::read_sources_file_with_written_sections(&file).expect("blank written read");
+        assert!(written.inputs.is_empty() && written.sources.is_empty(), "blank written read not empty: {written:?}");
+    }
+
+    #[tokio::test]
+    async fn an_api_proxy_list_entry_edited_is_written_as_entered() {
+        std::env::set_var("APIPROXY_CC_REF", "DE");
+        let dir = tempdir().expect("temp dir");
+        let yaml = format!(
+            "{ALICE_YAML}        network_access:\n          allowed_countries:\n            - ${{env:APIPROXY_CC_REF}}\n"
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let live = loaded_api_proxy(&app_config).await;
+        let mut wanted = shared::model::ApiProxyConfigDto::from(&live);
+        wanted.user[0].credentials[0].network_access.as_mut().expect("network access").allowed_countries =
+            Some(vec!["AT".to_string()]);
+        super::save_api_proxy_preserving_env(&proxy_path.to_string_lossy(), &dir.path().to_string_lossy(), &wanted)
+            .await
+            .expect("save");
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(!text.contains("APIPROXY_CC_REF"), "reference kept for an edited entry: {text}");
+        let written: serde_json::Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse written");
+        assert_eq!(
+            written["user"][0]["credentials"][0]["network_access"]["allowed_countries"],
+            serde_json::json!(["AT"]),
+            "{text}"
+        );
+        std::env::remove_var("APIPROXY_CC_REF");
     }
 }

@@ -741,6 +741,122 @@ fn restore_subsonic_secrets_from_written(incoming: &mut ConfigDto, written: &Con
     }
 }
 
+/// Resolves the references of the fields that save checks strictly
+/// (`rewrite_secret`, the proxy urls and `trusted_proxies`), for the copy
+/// that is checked on save. The saved config keeps the references.
+fn resolve_checked_field_refs(cfg: &mut ConfigDto) {
+    if let Some(reverse_proxy) = cfg.reverse_proxy.as_mut() {
+        reverse_proxy.rewrite_secret = tuliprox_core::utils::resolve_env_var(&reverse_proxy.rewrite_secret);
+        if let Some(trusted) = reverse_proxy.trusted_proxies.as_mut() {
+            for entry in trusted {
+                *entry = tuliprox_core::utils::resolve_env_var(entry);
+            }
+        }
+    }
+    if let Some(proxy) = cfg.proxy.as_mut() {
+        proxy.url = tuliprox_core::utils::resolve_env_var(&proxy.url);
+    }
+    if let Some(proxies) = cfg.proxies.as_mut() {
+        for proxy in proxies {
+            if let Some(url) = proxy.url.as_mut() {
+                *url = tuliprox_core::utils::resolve_env_var(url);
+            }
+        }
+    }
+}
+
+/// Puts the reference text of the checked fields back into the prepared
+/// copy, so the copy that gets saved is prepared everywhere else and
+/// keeps the references in these fields.
+fn restore_checked_field_refs(prepared: &mut ConfigDto, written: &ConfigDto) {
+    if let (Some(prepared_proxy), Some(written_proxy)) =
+        (prepared.reverse_proxy.as_mut(), written.reverse_proxy.as_ref())
+    {
+        if written_proxy.rewrite_secret.contains("${env:") {
+            prepared_proxy.rewrite_secret.clone_from(&written_proxy.rewrite_secret);
+        }
+        if let (Some(entries), Some(written_entries)) =
+            (prepared_proxy.trusted_proxies.as_mut(), written_proxy.trusted_proxies.as_ref())
+        {
+            if entries.len() == written_entries.len() {
+                for (entry, written_entry) in entries.iter_mut().zip(written_entries) {
+                    if written_entry.contains("${env:") {
+                        entry.clone_from(written_entry);
+                    }
+                }
+            } else {
+                for entry in entries.iter_mut() {
+                    if let Some(written_entry) = written_entries
+                        .iter()
+                        .find(|candidate| tuliprox_core::utils::resolve_env_var(candidate).trim() == entry.trim())
+                    {
+                        entry.clone_from(written_entry);
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(prepared_proxy), Some(written_proxy)) = (prepared.proxy.as_mut(), written.proxy.as_ref()) {
+        if written_proxy.url.contains("${env:") {
+            prepared_proxy.url.clone_from(&written_proxy.url);
+        }
+    }
+    if let (Some(proxies), Some(written_proxies)) = (prepared.proxies.as_mut(), written.proxies.as_ref()) {
+        for (proxy, written_proxy) in proxies.iter_mut().zip(written_proxies) {
+            if let (Some(url), Some(written_url)) = (proxy.url.as_mut(), written_proxy.url.as_ref()) {
+                if written_url.contains("${env:") {
+                    url.clone_from(written_url);
+                }
+            }
+        }
+    }
+}
+
+/// The host of a resolved proxy url, for error texts that name only
+/// scheme, host and port.
+fn proxy_url_host(resolved: &str) -> Option<String> {
+    url::Url::parse(resolved.trim()).ok().and_then(|url| url.host_str().map(str::to_string))
+}
+
+/// The checked fields that hold a reference, with the resolved text.
+/// The error answer names the field only when its resolved text ended
+/// up in the prepare error, so no resolved secret reaches the answer.
+/// A proxy url error holds only scheme, host and port, so for the two
+/// url fields the host of the parsed resolved url counts as a match.
+fn checked_ref_field(cfg: &ConfigDto, error_text: &str) -> Option<&'static str> {
+    let mut fields: Vec<(&'static str, String, bool)> = Vec::new();
+    if let Some(reverse_proxy) = cfg.reverse_proxy.as_ref() {
+        fields.push(("reverse_proxy.rewrite_secret", reverse_proxy.rewrite_secret.clone(), false));
+        if let Some(trusted) = reverse_proxy.trusted_proxies.as_ref() {
+            for entry in trusted {
+                fields.push(("reverse_proxy.trusted_proxies", entry.clone(), false));
+            }
+        }
+    }
+    if let Some(proxy) = cfg.proxy.as_ref() {
+        fields.push(("proxy.url", proxy.url.clone(), true));
+    }
+    if let Some(proxies) = cfg.proxies.as_ref() {
+        for proxy in proxies {
+            if let Some(url) = proxy.url.as_ref() {
+                fields.push(("proxies.url", url.clone(), true));
+            }
+        }
+    }
+    fields
+        .iter()
+        .find(|(_, text, is_url)| {
+            text.contains("${env:") && {
+                let resolved = tuliprox_core::utils::resolve_env_var(text);
+                let resolved = resolved.trim();
+                !resolved.is_empty()
+                    && (error_text.contains(resolved)
+                        || (*is_url && proxy_url_host(resolved).is_some_and(|host| error_text.contains(&host))))
+            }
+        })
+        .map(|(name, _, _)| *name)
+}
+
 fn is_env_reference(text: &str) -> bool {
     shared::utils::CONSTANTS.re_env_var.find(text).is_some_and(|found| found.start() == 0 && found.end() == text.len())
 }
@@ -791,6 +907,45 @@ fn value_contains_redacted_secret(val: &serde_json::Value) -> bool {
 
 /// Puts the signing secret back as written into the resolved copy that goes out, so an
 /// `${env:VAR}` reference stays a reference; filtering masks a literal afterwards.
+/// Puts the written signing secrets and plugin configs of `source.yml`
+/// into the answer config and masks the literal plugin config values. A
+/// missing file counts as no written values; a file that exists and cannot
+/// be read is an error, so resolved secrets never reach the answer.
+async fn restore_written_sources_in_answer(
+    app_config: &mut shared::model::AppConfigDto,
+    app_state: &Arc<AppState>,
+    sources_file_path: &str,
+) -> Result<(), TuliproxError> {
+    let read_path = sources_file_path.to_string();
+    let written_sources = tokio::task::spawn_blocking(move || {
+        crate::config_loader::read_sources_file_with_written_sections(Path::new(&read_path))
+    })
+    .await;
+    let written_sources = match written_sources {
+        Ok(Ok(written_sources)) => written_sources,
+        Ok(Err(err)) => {
+            if sources_file_path.is_empty() || confirmed_missing(Path::new(sources_file_path)).await {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(TuliproxError::Config(err.to_string())),
+    };
+    restore_written_signing_secrets(&mut app_config.sources, &written_sources);
+    mask_sources_plugin_config(&mut app_config.sources, &written_sources, |id| {
+        #[cfg(feature = "plugins")]
+        {
+            app_state.plugins.as_ref().and_then(|p| p.input_form_secret_paths(id))
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            let _ = id;
+            None
+        }
+    });
+    Ok(())
+}
+
 fn restore_written_signing_secrets(
     read: &mut shared::model::SourcesConfigDto,
     written: &shared::model::SourcesConfigDto,
@@ -1005,24 +1160,26 @@ async fn save_config_main(
         return response;
     }
 
-    // A client that echoes a redacted secret back means "keep what is
-    // stored". Without this the round-trip would write the mask over the
-    // real token and silently break the channel.
-    if let Some(incoming) = cfg.messaging.as_mut() {
-        let stored = app_state.app_config.config.load();
-        if let Some(current) = stored.messaging.as_ref() {
-            incoming.restore_redacted_secrets(&shared::model::MessagingConfigDto::from(current));
-        }
-    }
-
     // The page was filled from the env-resolved config and edits neither list:
     // the marketplace sources and the plugin entries keep their written form.
+    // A redacted messaging secret is restored from the messaging part of
+    // this same read, which is resolved everywhere except the written
+    // sections; the runtime config rewrites the headers and the token would
+    // land in the file as text. Without the restore the round-trip would
+    // write the mask over the real token and silently break the channel.
+    // This read does not prepare the config, so a broken file can be
+    // repaired by a valid save instead of being refused here.
     {
         let read_path = file_path.clone();
-        match tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
-            .await
-        {
+        let written = tokio::task::spawn_blocking(move || {
+            crate::config_loader::read_config_file_with_written_sections(&read_path)
+        })
+        .await;
+        match written {
             Ok(Ok(written)) => {
+                if let (Some(incoming), Some(stored)) = (cfg.messaging.as_mut(), written.messaging.as_ref()) {
+                    incoming.restore_redacted_secrets(stored);
+                }
                 restore_written_plugin_lists(&mut cfg, &written);
                 restore_subsonic_secrets_from_written(&mut cfg, &written);
                 restore_written_filters(&mut cfg, &written);
@@ -1057,9 +1214,19 @@ async fn save_config_main(
             .into_response();
     }
 
-    if let Err(err) = cfg.prepare(false) {
-        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+    // Fields that are checked strictly on save are checked on a copy with
+    // the references resolved, so a reference can be typed into them. The
+    // saved copy keeps the references.
+    let mut validation_cfg = cfg.clone();
+    resolve_checked_field_refs(&mut validation_cfg);
+    if let Err(err) = validation_cfg.prepare(false) {
+        let error_text = err.to_string();
+        let answer = checked_ref_field(&cfg, &error_text)
+            .map_or(error_text, |field| format!("The value behind the reference in {field} is not valid"));
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": answer}))).into_response();
     }
+    restore_checked_field_refs(&mut validation_cfg, &cfg);
+    cfg = validation_cfg;
     let config_with_filters = match compile_config_filters(&app_state, &cfg).await {
         Ok(config) => config,
         Err(err) => {
@@ -1203,10 +1370,31 @@ async fn save_config_sources(
         }
     };
 
-    let stored_sources: shared::model::SourcesConfigDto =
-        crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
-            .await
-            .unwrap_or_default();
+    // The stored values behind the redacted secrets, with the signing
+    // secrets and plugin configs as written. A missing file counts as no
+    // stored values; a file that exists and cannot be read is an error.
+    let stored_sources: shared::model::SourcesConfigDto = {
+        let read_path = sources_file_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::config_loader::read_sources_file_with_written_sections(Path::new(&read_path))
+        })
+        .await
+        {
+            Ok(Ok(stored)) => stored,
+            Ok(Err(err)) => {
+                if confirmed_missing(Path::new(&sources_file_path)).await {
+                    shared::model::SourcesConfigDto::default()
+                } else {
+                    error!("Failed to read source.yml '{sources_file_path}': {err}");
+                    return internal_server_error!();
+                }
+            }
+            Err(err) => {
+                error!("Failed to read source.yml '{sources_file_path}': {err}");
+                return internal_server_error!();
+            }
+        }
+    };
     if let Err(err) = restore_signing_secrets(&mut sources, &stored_sources) {
         error!("Failed to merge sources secrets: {err}");
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err}))).into_response();
@@ -1230,7 +1418,7 @@ async fn save_config_sources(
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
-    let templates_to_persist =
+    let (templates_to_persist, prepared_templates) =
         match crate::config_loader::validate_source_config_for_persist(&app_state.app_config, &sources).await {
             Ok(value) => value,
             Err(err) => {
@@ -1261,7 +1449,14 @@ async fn save_config_sources(
     // Derive lifecycle changes from the currently loaded configuration before it is replaced.
     let bouquet_mutations = build_bouquet_mutation_batch(&app_state, &sources);
 
-    match crate::config_loader::replace_source_config_from_user_edit(&app_state.app_config, None, sources).await {
+    match crate::config_loader::replace_source_config_from_user_edit_with_templates(
+        &app_state.app_config,
+        None,
+        sources,
+        prepared_templates.as_deref(),
+    )
+    .await
+    {
         Ok(_) => {}
         Err(err) => {
             error!("Failed to persist source.yml {err}");
@@ -1582,7 +1777,8 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
     // reach the page resolved. `save_config_main` restores both from the file.
     let written = {
         let read_path = config_file_path.clone();
-        tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false)).await
+        tokio::task::spawn_blocking(move || crate::config_loader::read_config_file_with_written_sections(&read_path))
+            .await
     };
     let written = match written {
         Ok(Ok(written)) => written,
@@ -1600,22 +1796,9 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
             restore_written_plugin_lists(&mut app_config.config, &written);
             restore_written_scrobbling(&mut app_config.config, &written);
             restore_written_filters(&mut app_config.config, &written);
-            if let Ok(written_sources) =
-                crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
-                    .await
-            {
-                restore_written_signing_secrets(&mut app_config.sources, &written_sources);
-                mask_sources_plugin_config(&mut app_config.sources, &written_sources, |id| {
-                    #[cfg(feature = "plugins")]
-                    {
-                        app_state.plugins.as_ref().and_then(|p| p.input_form_secret_paths(id))
-                    }
-                    #[cfg(not(feature = "plugins"))]
-                    {
-                        let _ = id;
-                        None
-                    }
-                });
+            if let Err(err) = restore_written_sources_in_answer(&mut app_config, app_state, &sources_file_path).await {
+                error!("Failed to read source.yml '{sources_file_path}': {err}");
+                return internal_server_error!();
             }
             if let Err(err) = prepare_sources_batch(&mut app_config.sources, false).await {
                 error!("Failed to prepare sources batch: {err}");
@@ -5294,5 +5477,679 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "a source template from the broken mapping file must not lock the Web UI");
         assert!(body["mappings"].is_null(), "mappings must be null: {body}");
         assert_sources_unchanged(&body);
+    }
+
+    #[tokio::test]
+    async fn a_main_save_after_a_page_round_trip_keeps_env_references() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{MessagingConfigDto, TelegramMessagingConfigDto};
+        use tower::ServiceExt;
+
+        std::env::set_var("TPH1_PORT", "18981");
+        std::env::set_var("TPH1_WEB_SECRET", "web-secret-handler-1");
+        std::env::set_var("TPH1_REWRITE", "0123456789abcdef0123456789abcdef");
+        std::env::set_var("TPH1_BOT", "bot-token-handler-1");
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let yaml = format!(
+            "api:\n  host: 127.0.0.1\n  port: ${{env:TPH1_PORT}}\nstorage_dir: {}\nbackup_dir: {}\nweb_ui:\n  auth:\n    issuer: test\n    secret: ${{env:TPH1_WEB_SECRET}}\nreverse_proxy:\n  rewrite_secret: ${{env:TPH1_REWRITE}}\n  geoip:\n    enabled: false\nmessaging:\n  telegram:\n    bot_token: ${{env:TPH1_BOT}}\n    chat_ids: [\"1\"]\n",
+            temp.path().to_string_lossy(),
+            temp.path().join("backup").to_string_lossy()
+        );
+        tokio::fs::write(&config_file, yaml).await.unwrap();
+        tokio::fs::write(&sources_file, "inputs: []\nsources: []\n").await.unwrap();
+        let messaging_dto = MessagingConfigDto {
+            telegram: Some(TelegramMessagingConfigDto {
+                bot_token: "bot-token-handler-1".to_string(),
+                chat_ids: vec!["1".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            messaging: Some(crate::model::MessagingConfig::from(&messaging_dto)),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(live);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        paths.api_proxy_file_path = temp.path().join("api-proxy.yml").to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let (status, mut body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK);
+        body["config"]["reverse_proxy"]["geoip"]["enabled"] = serde_json::json!(true);
+
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(config_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["config"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        for reference in ["TPH1_PORT", "TPH1_WEB_SECRET", "TPH1_REWRITE", "TPH1_BOT"] {
+            assert!(text.contains(&format!("${{env:{reference}}}")), "reference {reference} lost: {text}");
+        }
+        for resolved in ["web-secret-handler-1", "bot-token-handler-1", "0123456789abcdef0123456789abcdef"] {
+            assert!(!text.contains(resolved), "resolved value written: {text}");
+        }
+        let reread =
+            crate::config_loader::read_config_file(config_file.to_str().unwrap(), true, false).expect("reread");
+        assert!(reread.is_geoip_enabled(), "the unrelated change is written: {text}");
+        assert_eq!(reread.messaging.expect("messaging").telegram.expect("telegram").bot_token, "bot-token-handler-1");
+        for name in ["TPH1_PORT", "TPH1_WEB_SECRET", "TPH1_REWRITE", "TPH1_BOT"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sources_save_after_a_page_round_trip_keeps_env_references() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        for (name, value) in [
+            ("TPH2_ALPHA_URL", "https://alpha.example/x"),
+            ("TPH2_ALPHA_USER", "alpha-user-2"),
+            ("TPH2_ALPHA_PASS", "alpha-pass-2"),
+            ("TPH2_ALIAS_URL", "https://alias.example/x"),
+            ("TPH2_ALIAS_USER", "alias-user-2"),
+            ("TPH2_ALIAS_PASS", "alias-pass-2"),
+            ("TPH2_BETA_PASS", "beta-pass-2"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        tokio::fs::write(&config_file, "api:\n  host: 127.0.0.1\n  port: 8901\n").await.unwrap();
+        let yaml = "inputs:\n  - name: alpha\n    type: xtream\n    url: ${env:TPH2_ALPHA_URL}\n    username: ${env:TPH2_ALPHA_USER}\n    password: ${env:TPH2_ALPHA_PASS}\n    aliases:\n      - name: alpha2\n        url: ${env:TPH2_ALIAS_URL}\n        username: ${env:TPH2_ALIAS_USER}\n        password: ${env:TPH2_ALIAS_PASS}\n  - name: beta\n    type: xtream\n    url: https://beta.example/x\n    username: betauser\n    password: ${env:TPH2_BETA_PASS}\nsources: []\n";
+        tokio::fs::write(&sources_file, yaml).await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(live);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        paths.api_proxy_file_path = temp.path().join("api-proxy.yml").to_string_lossy().into_owned();
+        paths.template_file_path = Some(temp.path().join("template.yml").to_string_lossy().into_owned());
+        paths.mapping_file_path = Some(temp.path().join("mapping.yml").to_string_lossy().into_owned());
+        app.app_config.paths.store(Arc::new(paths));
+        super::ConfigFile::load_sources(&app).await.unwrap();
+
+        let (status, mut body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK);
+        let inputs = body["sources"]["inputs"].as_array().expect("inputs").clone();
+        body["sources"]["inputs"] = serde_json::json!([inputs[1], inputs[0]]);
+
+        let router = axum::Router::new()
+            .route("/config/sources", axum::routing::post(super::save_config_sources))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/sources")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["sources"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&sources_file).await.unwrap();
+        for reference in [
+            "TPH2_ALPHA_URL",
+            "TPH2_ALPHA_USER",
+            "TPH2_ALPHA_PASS",
+            "TPH2_ALIAS_URL",
+            "TPH2_ALIAS_USER",
+            "TPH2_ALIAS_PASS",
+            "TPH2_BETA_PASS",
+        ] {
+            assert!(text.contains(&format!("${{env:{reference}}}")), "reference {reference} lost: {text}");
+        }
+        for resolved in ["alpha-pass-2", "alias-pass-2", "beta-pass-2", "https://alpha.example/x"] {
+            assert!(!text.contains(resolved), "resolved value written: {text}");
+        }
+        let raw: serde_json::Value = shared::utils::yaml_from_str(&text).expect("parse written sources");
+        assert_eq!(raw["inputs"][0]["name"], "beta");
+        assert_eq!(raw["inputs"][0]["password"], "${env:TPH2_BETA_PASS}");
+        assert_eq!(raw["inputs"][1]["password"], "${env:TPH2_ALPHA_PASS}");
+        assert_eq!(raw["inputs"][1]["aliases"][0]["password"], "${env:TPH2_ALIAS_PASS}");
+        for name in [
+            "TPH2_ALPHA_URL",
+            "TPH2_ALPHA_USER",
+            "TPH2_ALPHA_PASS",
+            "TPH2_ALIAS_URL",
+            "TPH2_ALIAS_USER",
+            "TPH2_ALIAS_PASS",
+            "TPH2_BETA_PASS",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+
+    fn app_state(temp: &tempfile::TempDir, live: crate::model::Config) -> Arc<crate::api::model::AppState> {
+        let app = crate::api::model::create_test_app_state(live);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = temp.path().join("config.yml").to_string_lossy().into_owned();
+        paths.sources_file_path = temp.path().join("source.yml").to_string_lossy().into_owned();
+        paths.api_proxy_file_path = temp.path().join("api-proxy.yml").to_string_lossy().into_owned();
+        paths.template_file_path = Some(temp.path().join("template.yml").to_string_lossy().into_owned());
+        paths.mapping_file_path = Some(temp.path().join("mapping.yml").to_string_lossy().into_owned());
+        app.app_config.paths.store(Arc::new(paths));
+        app
+    }
+
+    #[tokio::test]
+    async fn get_config_does_not_resolve_plugin_secrets_with_a_typed_port_reference() {
+        for (name, value) in [
+            ("TPHQ1_PORT", "18992"),
+            ("TPHQ1_TOKEN", "plugin-token-hq1"),
+            ("TPHQ1_REPO", "https://repo.example/hq1.json"),
+            ("TPHQ1_MAX", "3"),
+            ("TPHQ1_PTOKEN", "plugin-cfg-hq1"),
+            ("TPHQ1_SIGN", "signing-secret-hq1"),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "api:\n  host: 127.0.0.1\n  port: ${{env:TPHQ1_PORT}}\nstorage_dir: {}\nbackup_dir: {}\nplugins:\n  repositories:\n    - id: first\n      name: First\n      url: ${{env:TPHQ1_REPO}}\n  plugins:\n    - id: demo\n      settings:\n        token: ${{env:TPHQ1_TOKEN}}\n",
+            temp.path().to_string_lossy(),
+            temp.path().join("backup").to_string_lossy()
+        );
+        tokio::fs::write(temp.path().join("config.yml"), yaml).await.unwrap();
+        let sources_yaml = "inputs:\n  - name: alpha\n    type: plugin\n    max_connections: ${env:TPHQ1_MAX}\n    plugin: demo\n    plugin_config:\n      token: ${env:TPHQ1_PTOKEN}\n    options:\n      redirect_signing:\n        secret: ${env:TPHQ1_SIGN}\nsources: []\n";
+        tokio::fs::write(temp.path().join("source.yml"), sources_yaml).await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+
+        let (status, body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["config"]["api"]["port"], 18992);
+        assert_eq!(body["config"]["plugins"]["plugins"][0]["settings"]["token"], "${env:TPHQ1_TOKEN}");
+        assert_eq!(body["config"]["plugins"]["repositories"][0]["url"], "${env:TPHQ1_REPO}");
+        assert_eq!(body["sources"]["inputs"][0]["plugin_config"]["token"], "${env:TPHQ1_PTOKEN}");
+        assert_eq!(body["sources"]["inputs"][0]["options"]["redirect_signing"]["secret"], "${env:TPHQ1_SIGN}");
+        let text = body.to_string();
+        for resolved in ["plugin-token-hq1", "hq1.json", "plugin-cfg-hq1", "signing-secret-hq1"] {
+            assert!(!text.contains(resolved), "resolved value in the answer: {text}");
+        }
+        for name in ["TPHQ1_PORT", "TPHQ1_TOKEN", "TPHQ1_REPO", "TPHQ1_MAX", "TPHQ1_PTOKEN", "TPHQ1_SIGN"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn save_config_restores_the_messaging_header_from_the_file() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{MessagingConfigDto, RestMessagingConfigDto};
+        use tower::ServiceExt;
+
+        std::env::set_var("TPHQ5_TOKEN", "tok-hq5-secret");
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        let yaml = format!(
+            "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: {}\nbackup_dir: {}\nmessaging:\n  rest:\n    url: http://hook.example\n    headers:\n      - \"Authorization:Bearer ${{env:TPHQ5_TOKEN}}\"\n",
+            temp.path().to_string_lossy(),
+            temp.path().join("backup").to_string_lossy()
+        );
+        tokio::fs::write(&config_file, yaml).await.unwrap();
+        tokio::fs::write(temp.path().join("source.yml"), "inputs: []\nsources: []\n").await.unwrap();
+        let messaging_dto = MessagingConfigDto {
+            rest: Some(RestMessagingConfigDto {
+                url: "http://hook.example".to_string(),
+                headers: vec!["Authorization:Bearer tok-hq5-secret".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            messaging: Some(crate::model::MessagingConfig::from(&messaging_dto)),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+
+        let (status, body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(config_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["config"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(text.contains("${env:TPHQ5_TOKEN}"), "reference lost: {text}");
+        assert!(!text.contains("tok-hq5-secret"), "resolved token written: {text}");
+        std::env::remove_var("TPHQ5_TOKEN");
+    }
+
+    #[tokio::test]
+    async fn save_config_accepts_references_in_the_checked_fields() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        std::env::set_var("TPHQ9_REWRITE", "0123456789abcdef0123456789abcdef");
+        std::env::set_var("TPHQ9_TRUSTED", "10.0.0.0/8");
+        std::env::set_var("TPHQ9_PURL", "http://proxy.example:8080");
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        let yaml = format!(
+            "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: {}\nbackup_dir: {}\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n",
+            temp.path().to_string_lossy(),
+            temp.path().join("backup").to_string_lossy()
+        );
+        tokio::fs::write(&config_file, yaml).await.unwrap();
+        tokio::fs::write(temp.path().join("source.yml"), "inputs: []\nsources: []\n").await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+
+        let (status, mut body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["config"]["reverse_proxy"]["rewrite_secret"] = serde_json::json!("${env:TPHQ9_REWRITE}");
+        body["config"]["reverse_proxy"]["trusted_proxies"] = serde_json::json!(["${env:TPHQ9_TRUSTED}"]);
+        body["config"]["proxies"] = serde_json::json!([{"name": "vpn", "url": "${env:TPHQ9_PURL}"}]);
+
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(config_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["config"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        for reference in ["TPHQ9_REWRITE", "TPHQ9_TRUSTED", "TPHQ9_PURL"] {
+            assert!(text.contains(&format!("${{env:{reference}}}")), "reference {reference} lost: {text}");
+        }
+        for resolved in ["0123456789abcdef0123456789abcdef", "10.0.0.0/8", "proxy.example"] {
+            assert!(!text.contains(resolved), "resolved value written: {text}");
+        }
+        for name in ["TPHQ9_REWRITE", "TPHQ9_TRUSTED", "TPHQ9_PURL"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    async fn post_config_main(
+        app: &Arc<crate::api::model::AppState>,
+        config_file: &std::path::Path,
+        mutate: &(dyn Fn(&mut serde_json::Value) + Sync),
+    ) -> (StatusCode, String) {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let (status, mut body) = config_endpoint_body(app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        mutate(&mut body["config"]);
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(app));
+        let revision = super::read_file_revision(config_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["config"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn checked_fields_app(
+        yaml: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, Arc<crate::api::model::AppState>) {
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        tokio::fs::write(&config_file, yaml).await.unwrap();
+        tokio::fs::write(temp.path().join("source.yml"), "inputs: []\nsources: []\n").await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+        (temp, config_file, app)
+    }
+
+    #[tokio::test]
+    async fn save_config_keeps_trusted_proxies_with_only_a_reference() {
+        std::env::set_var("TPHQ10_TRUSTED", "10.0.0.0/8");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["trusted_proxies"] = serde_json::json!(["${env:TPHQ10_TRUSTED}"]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(text.contains("${env:TPHQ10_TRUSTED}"), "trusted reference lost: {text}");
+        assert!(!text.contains("10.0.0.0/8"), "resolved trusted entry written: {text}");
+        std::env::remove_var("TPHQ10_TRUSTED");
+    }
+
+    #[tokio::test]
+    async fn save_config_fills_a_library_name_when_rewrite_secret_is_a_reference() {
+        std::env::set_var("TPHQ11_REWRITE", "0123456789abcdef0123456789abcdef");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\nlibrary:\n  enabled: true\n  scan_directories:\n    - path: /media/movies\n";
+        let (temp, config_file, app) = checked_fields_app(yaml).await;
+        let movie_path = temp.path().join("movies");
+        tokio::fs::create_dir(&movie_path).await.unwrap();
+        let movie_path = movie_path.to_string_lossy().into_owned();
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["rewrite_secret"] = serde_json::json!("${env:TPHQ11_REWRITE}");
+            config["library"] = serde_json::json!({"enabled": true, "scan_directories": [{"path": movie_path}]});
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(text.contains("${env:TPHQ11_REWRITE}"), "rewrite reference lost: {text}");
+        assert!(text.contains("name: movies"), "library name not filled: {text}");
+        std::env::remove_var("TPHQ11_REWRITE");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_for_a_reference_holds_no_resolved_value() {
+        std::env::set_var("TPHQ12_TRUSTED", "not-a-cidr-secret-value");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["trusted_proxies"] = serde_json::json!(["${env:TPHQ12_TRUSTED}"]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("reverse_proxy.trusted_proxies"), "field name missing: {body}");
+        assert!(!body.contains("not-a-cidr-secret-value"), "resolved value in answer: {body}");
+        std::env::remove_var("TPHQ12_TRUSTED");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_for_a_global_proxy_reference_holds_no_host_or_secret() {
+        std::env::set_var("TPHQ20_PROXY", "ftp://user:secret@internal-proxy.corp:2121");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["proxy"] = serde_json::json!({"url": "${env:TPHQ20_PROXY}"});
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("proxy.url"), "field name missing: {body}");
+        assert!(!body.contains("internal-proxy.corp"), "resolved host in answer: {body}");
+        assert!(!body.contains("secret"), "resolved secret in answer: {body}");
+        std::env::remove_var("TPHQ20_PROXY");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_for_a_named_proxy_reference_holds_no_host_or_secret() {
+        std::env::set_var("TPHQ21_PROXY", "ftp://user:secret@internal-proxy.corp:2121");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["proxies"] = serde_json::json!([{"name": "vpn", "url": "${env:TPHQ21_PROXY}"}]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("proxies.url"), "field name missing: {body}");
+        assert!(!body.contains("internal-proxy.corp"), "resolved host in answer: {body}");
+        assert!(!body.contains("secret"), "resolved secret in answer: {body}");
+        std::env::remove_var("TPHQ21_PROXY");
+    }
+
+    #[tokio::test]
+    async fn save_sources_with_a_typed_reference_restores_the_signing_secret() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        for (name, value) in [("TPHQD_MAX", "3"), ("TPHQD_PASS", "alpha-pass-hqd")] {
+            std::env::set_var(name, value);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp.path().join("config.yml"), "api:\n  host: 127.0.0.1\n  port: 8901\n").await.unwrap();
+        let sources_file = temp.path().join("source.yml");
+        let sources_yaml = "inputs:\n  - name: alpha\n    type: xtream\n    url: https://alpha.example/x\n    username: alphauser\n    password: ${env:TPHQD_PASS}\n    max_connections: ${env:TPHQD_MAX}\n    options:\n      redirect_signing:\n        secret: signing-secret-hqd\nsources: []\n";
+        tokio::fs::write(&sources_file, sources_yaml).await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+        super::ConfigFile::load_sources(&app).await.unwrap();
+
+        let (status, body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let router = axum::Router::new()
+            .route("/config/sources", axum::routing::post(super::save_config_sources))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/sources")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["sources"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&sources_file).await.unwrap();
+        assert!(text.contains("signing-secret-hqd"), "masked signing secret was not restored: {text}");
+        assert!(text.contains("${env:TPHQD_MAX}"), "typed reference lost: {text}");
+        assert!(text.contains("${env:TPHQD_PASS}"), "password reference lost: {text}");
+        assert!(!text.contains("alpha-pass-hqd"), "resolved password written: {text}");
+        for name in ["TPHQD_MAX", "TPHQD_PASS"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sources_save_with_inline_templates_and_a_password_reference_succeeds() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        std::env::set_var("INLINE_PASS", "inline-pass-value");
+        let temp = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp.path().join("config.yml"), "api:\n  host: 127.0.0.1\n  port: 8901\n").await.unwrap();
+        let sources_file = temp.path().join("source.yml");
+        let sources_yaml = "inputs:\n  - name: alpha\n    type: xtream\n    url: https://alpha.example/x\n    username: alphauser\n    password: old-pass\nsources:\n  - inputs: [alpha]\n    targets:\n      - name: default\n        output:\n          - type: m3u\n";
+        tokio::fs::write(&sources_file, sources_yaml).await.unwrap();
+        tokio::fs::write(temp.path().join("template.yml"), "templates: []\n").await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+        super::ConfigFile::load_sources(&app).await.unwrap();
+
+        let (status, body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut sources_body = body["sources"].clone();
+        sources_body["templates"] = serde_json::json!([{"name": "inline_group", "value": "Sports"}]);
+        sources_body["inputs"][0]["password"] = serde_json::json!("${env:INLINE_PASS}");
+
+        let router = axum::Router::new()
+            .route("/config/sources", axum::routing::post(super::save_config_sources))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/sources")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&sources_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&sources_file).await.unwrap();
+        assert!(text.contains("${env:INLINE_PASS}"), "password reference lost: {text}");
+        assert!(!text.contains("inline-pass-value"), "resolved password written: {text}");
+        let template_text = tokio::fs::read_to_string(temp.path().join("template.yml")).await.unwrap();
+        assert!(template_text.contains("inline_group"), "inline template not moved: {template_text}");
+        assert!(!text.contains("inline_group"), "inline template duplicated in sources: {text}");
+        std::env::remove_var("INLINE_PASS");
+    }
+
+    #[tokio::test]
+    async fn a_main_save_repairs_a_broken_config_file() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        std::env::set_var("REPAIR_BOT", "repair-bot-token");
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        let yaml = format!(
+            "api:\n  host: 127.0.0.1\n  port: 8901\nstorage_dir: {}\nbackup_dir: {}\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\nmessaging:\n  telegram:\n    bot_token: ${{env:REPAIR_BOT}}\n    chat_ids: [\"1\"]\n",
+            temp.path().to_string_lossy(),
+            temp.path().join("backup").to_string_lossy()
+        );
+        tokio::fs::write(&config_file, &yaml).await.unwrap();
+        tokio::fs::write(temp.path().join("source.yml"), "inputs: []\nsources: []\n").await.unwrap();
+        let live = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = app_state(&temp, live);
+
+        let (status, mut body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["config"]["reverse_proxy"] = serde_json::json!({"rewrite_secret": "0123456789abcdef0123456789abcdef"});
+        body["config"]["messaging"] = serde_json::json!({"telegram": {"bot_token": "********", "chat_ids": ["1"]}});
+        // The file breaks after the page was loaded; the save must still go
+        // through and write the repaired values.
+        let broken = yaml.replace("00112233445566778899aabbccddeeff", "short");
+        tokio::fs::write(&config_file, broken).await.unwrap();
+
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let revision = super::read_file_revision(config_file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body["config"]).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let text = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(text.contains("0123456789abcdef0123456789abcdef"), "repair not written: {text}");
+        assert!(text.contains("${env:REPAIR_BOT}"), "bot reference lost: {text}");
+        assert!(!text.contains("repair-bot-token"), "resolved token written: {text}");
+        std::env::remove_var("REPAIR_BOT");
     }
 }

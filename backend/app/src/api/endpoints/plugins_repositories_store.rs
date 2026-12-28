@@ -1,8 +1,8 @@
 //! Reading and writing `plugins.repositories` in `config.yml` for the
 //! marketplace API.
 //!
-//! The same as-written pattern as `plugins_settings_api::persist_entry_in`: the
-//! file is read with `${env:VAR}` references unresolved, only the repository
+//! The same pattern as `plugins_settings_api::persist_entry_in`: the
+//! file is read with the plugin section as written, only the repository
 //! list changes, and the result goes through `save_main_config` (backup kept).
 //! The runtime config then takes the change with the urls as configured; they
 //! are resolved at fetch time (`PluginRepository::resolved_url`). A resolved
@@ -95,13 +95,13 @@ fn replace_runtime(plugins: &mut PluginsConfig, list: &[PluginRepositoryDto]) {
 
 async fn read_written(app_config: &AppConfig) -> Result<shared::model::ConfigDto, TuliproxError> {
     let read_path = app_config.paths.load().config_file_path.clone();
-    tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
+    tokio::task::spawn_blocking(move || crate::config_loader::read_config_file_with_written_sections(&read_path))
         .await
         .map_err(|err| TuliproxError::Config(format!("Could not read config.yml: {err}")))?
 }
 
-/// The `plugins.repositories` list as `config.yml` has it, `${env:VAR}`
-/// references unresolved.
+/// The `plugins.repositories` list as `config.yml` has it, with text
+/// references as written.
 ///
 /// # Errors
 /// When `config.yml` cannot be read or parsed.
@@ -243,6 +243,38 @@ mod tests {
             persist_repositories(&app_config, RepositoryChange::Remove("first-repo".to_string())).await.unwrap();
         assert_eq!(saved.repositories.len(), first + 1);
         assert_eq!(written_repositories(&app_config).await.unwrap(), defaults_with(&[second]));
+    }
+
+    #[tokio::test]
+    async fn a_repository_save_keeps_typed_references_of_the_rest_of_the_file() {
+        std::env::set_var("TPTEST_REPO_PORT", "18995");
+        std::env::set_var("TPTEST_REPO_SECRET", "repo-secret-value");
+        let dir = TempDir::new().unwrap();
+        let yaml = "api:\n  host: 127.0.0.1\n  port: ${env:TPTEST_REPO_PORT}\nweb_ui:\n  auth:\n    issuer: test\n    secret: ${env:TPTEST_REPO_SECRET}\nplugins:\n  repositories:\n    - id: first-repo\n      name: First\n      url: https://a.test/m.json\n";
+        let (app_config, file) = app_config_for(&dir, yaml);
+        persist_repositories(&app_config, RepositoryChange::Add(repo("second-repo", "https://b.test/m.json")))
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("${env:TPTEST_REPO_PORT}"), "{text}");
+        assert!(text.contains("${env:TPTEST_REPO_SECRET}"), "{text}");
+        assert!(!text.contains("repo-secret-value"), "{text}");
+        assert!(text.contains("second-repo"), "{text}");
+        std::env::remove_var("TPTEST_REPO_PORT");
+        std::env::remove_var("TPTEST_REPO_SECRET");
+    }
+
+    #[tokio::test]
+    async fn written_repositories_keep_references_with_a_typed_port() {
+        std::env::set_var("TPQR1_PORT", "18994");
+        std::env::set_var("TPQR1_URL", "https://repo.example/secret-r1.json");
+        let dir = TempDir::new().unwrap();
+        let yaml = "api:\n  host: 127.0.0.1\n  port: ${env:TPQR1_PORT}\nplugins:\n  repositories:\n    - id: first-repo\n      name: First\n      url: ${env:TPQR1_URL}\n";
+        let (app_config, _file) = app_config_for(&dir, yaml);
+        let written = written_repositories(&app_config).await.unwrap();
+        assert_eq!(written[0].url, "${env:TPQR1_URL}");
+        std::env::remove_var("TPQR1_PORT");
+        std::env::remove_var("TPQR1_URL");
     }
 
     #[tokio::test]
