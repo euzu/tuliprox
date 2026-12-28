@@ -358,7 +358,7 @@ fn match_batch(
         warn!("`{input}`: the host clock reading {now} is outside the calendar, nothing is matched");
         return Ok(MatchReport { input: input.to_string(), generated_at: now, streams: Vec::new() });
     };
-    let leagues = if source.leagues.is_empty() { settings.league_codes() } else { source.leagues.clone() };
+    let leagues = super::source_leagues(Some(source), settings);
     let lifecycle = settings.lifecycle();
     let days = window_days(settings, &tz, now);
     let (events, complete_schedule) = cached_pool(settings, &leagues, &tz, now);
@@ -368,6 +368,7 @@ fn match_batch(
     match_cache::invalidate_on_feed_terms_change(&feed_terms_fingerprint(settings))?;
     let stored_cache = match_cache::load(input)?;
     let keywords = DetectionKeywords::builtin();
+    let data_fingerprint = cache::data_fingerprint(&leagues, &days);
     let config = MatcherConfig {
         group_id: state::stable_id(input),
         generation: run.generation,
@@ -376,7 +377,7 @@ fn match_batch(
         sport_durations: lifecycle.timing.sport_durations.clone(),
         feed_home_terms: lifecycle.feed_separation.home_terms.clone(),
         feed_away_terms: lifecycle.feed_separation.away_terms.clone(),
-        data_fingerprint: cache::data_fingerprint(&config_leagues(source, settings), &days),
+        data_fingerprint,
         // A failure produced against a pool with missing days is not evidence
         // about the schedules: it must not be remembered.
         negative_cache_enabled: complete_schedule,
@@ -440,15 +441,6 @@ fn match_batch(
         merged.retain(|key, _| pass_keys.contains(key));
     }
     Ok(MatchReport { input: input.to_string(), generated_at: now, streams: merged.into_values().collect() })
-}
-
-/// The leagues a source searches: its own list, else the configured leagues.
-fn config_leagues(source: &SourceSettings, settings: &Settings) -> Vec<String> {
-    if source.leagues.is_empty() {
-        settings.league_codes()
-    } else {
-        source.leagues.clone()
-    }
 }
 
 /// The `playlist.loaded` body with the production limits. The channels are

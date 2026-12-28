@@ -436,6 +436,64 @@ impl TeamCandidateIndex {
     }
 }
 
+/// The event type most of the searched leagues carry. Unknown league codes
+/// count as team-vs-team, the safest default.
+pub(crate) fn dominant_event_type(search_leagues: &[String]) -> Option<EventType> {
+    let mut team = 0usize;
+    let mut card = 0usize;
+    let mut event = 0usize;
+    for league in search_leagues {
+        match league_event_type(league) {
+            Some(EventType::EventCard) => card += 1,
+            Some(EventType::Event) => event += 1,
+            _ => team += 1,
+        }
+    }
+    if card > team && card >= event {
+        Some(EventType::EventCard)
+    } else if event > team && event > card {
+        Some(EventType::Event)
+    } else {
+        Some(EventType::TeamVsTeam)
+    }
+}
+
+/// The dominant sport among the group's event-typed leagues.
+pub(crate) fn dominant_event_sport(search_leagues: &[String]) -> Option<&'static str> {
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for league in search_leagues {
+        if league_event_type(league) == Some(EventType::Event) {
+            if let Some(sport) = league_sport(league) {
+                *counts.entry(sport).or_default() += 1;
+            }
+        }
+    }
+    counts.into_iter().max_by_key(|(_, count)| *count).map(|(sport, _)| sport)
+}
+
+/// Classification options that know a source's dominant league shape.
+#[must_use]
+pub(crate) fn classify_options_for<'a>(
+    target_date: NaiveDate,
+    search_leagues: &[String],
+    keywords: &'a DetectionKeywords,
+    custom_regex: Option<&'a CustomRegexConfig>,
+    feed_home_terms: &'a [String],
+    feed_away_terms: &'a [String],
+) -> ClassifyOptions<'a> {
+    let mut options = ClassifyOptions::new(target_date).with_keywords(keywords);
+    if let Some(custom_regex) = custom_regex {
+        options = options.with_custom_regex(custom_regex);
+    }
+    if let Some(sport) = dominant_event_sport(search_leagues) {
+        options = options.with_event_league_sport(sport);
+    }
+    if let Some(event_type) = dominant_event_type(search_leagues) {
+        options = options.with_event_type(event_type);
+    }
+    options.with_feed_terms(feed_home_terms, feed_away_terms)
+}
+
 impl<'a> StreamMatcher<'a> {
     /// Builds a matcher and teaches its identity index the teams of the events
     /// in hand: a team with a game in a league plays in that league, under the
@@ -558,55 +616,15 @@ impl<'a> StreamMatcher<'a> {
         self.config.search_leagues.iter().filter(|league| is_tennis_league(league)).cloned().collect()
     }
 
-    /// Classification options that know the group's dominant league shape.
     fn classify_options(&self, target_date: NaiveDate) -> ClassifyOptions<'_> {
-        let mut options = ClassifyOptions::new(target_date).with_keywords(self.keywords);
-        if let Some(custom_regex) = self.custom_regex.as_ref() {
-            options = options.with_custom_regex(custom_regex);
-        }
-        if let Some(sport) = self.dominant_event_sport() {
-            options = options.with_event_league_sport(sport);
-        }
-        if let Some(event_type) = self.dominant_event_type() {
-            options = options.with_event_type(event_type);
-        }
-        options = options.with_feed_terms(&self.config.feed_home_terms, &self.config.feed_away_terms);
-        options
-    }
-
-    /// The event type most of the searched leagues carry. Unknown league codes
-    /// count as team-vs-team, the safest default.
-    fn dominant_event_type(&self) -> Option<EventType> {
-        let mut team = 0usize;
-        let mut card = 0usize;
-        let mut event = 0usize;
-        for league in &self.config.search_leagues {
-            match league_event_type(league) {
-                Some(EventType::EventCard) => card += 1,
-                Some(EventType::Event) => event += 1,
-                _ => team += 1,
-            }
-        }
-        if card > team && card >= event {
-            Some(EventType::EventCard)
-        } else if event > team && event > card {
-            Some(EventType::Event)
-        } else {
-            Some(EventType::TeamVsTeam)
-        }
-    }
-
-    /// The dominant sport among the group's event-typed leagues.
-    fn dominant_event_sport(&self) -> Option<&'static str> {
-        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for league in &self.config.search_leagues {
-            if league_event_type(league) == Some(EventType::Event) {
-                if let Some(sport) = league_sport(league) {
-                    *counts.entry(sport).or_default() += 1;
-                }
-            }
-        }
-        counts.into_iter().max_by_key(|(_, count)| *count).map(|(sport, _)| sport)
+        classify_options_for(
+            target_date,
+            &self.config.search_leagues,
+            self.keywords,
+            self.custom_regex.as_ref(),
+            &self.config.feed_home_terms,
+            &self.config.feed_away_terms,
+        )
     }
 
     fn apply_feed_side(&self, outcomes: &mut [MatchOutcome], classified: &ClassifiedStream) {

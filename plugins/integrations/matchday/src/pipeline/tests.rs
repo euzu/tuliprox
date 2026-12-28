@@ -1793,3 +1793,167 @@ fn a_live_correction_with_malformed_aliases_still_resolves_the_feed_side() {
     assert_eq!(stored.feed_side, Some(FeedSide::Away));
     assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
 }
+
+#[test]
+fn live_correction_tennis_feed_side_parity_between_loaded_and_reconcile() {
+    mock::reset();
+    mock::set_now(NOW);
+    let alcaraz = |id: &str| {
+        let mut player = team(id, "Carlos Alcaraz", "ALC");
+        player.short_name = "Alcaraz".to_string();
+        player.league = "atp".to_string();
+        player.sport = "tennis".to_string();
+        player
+    };
+    let sinner = |id: &str| {
+        let mut player = team(id, "Jannik Sinner", "SIN");
+        player.short_name = "Sinner".to_string();
+        player.league = "atp".to_string();
+        player.sport = "tennis".to_string();
+        player
+    };
+    let mut evt_a = event("evt-a", NOW + 1800);
+    evt_a.league = "atp".to_string();
+    evt_a.sport = "tennis".to_string();
+    evt_a.name = "Carlos Alcaraz vs Jannik Sinner".to_string();
+    evt_a.short_name = "Alcaraz vs Sinner".to_string();
+    evt_a.home = alcaraz("1");
+    evt_a.away = sinner("2");
+    let mut evt_b = event("evt-b", NOW + 2700);
+    evt_b.league = "atp".to_string();
+    evt_b.sport = "tennis".to_string();
+    evt_b.name = "Jannik Sinner vs Carlos Alcaraz".to_string();
+    evt_b.short_name = "Sinner vs Alcaraz".to_string();
+    evt_b.home = sinner("2");
+    evt_b.away = alcaraz("1");
+    cache::store("atp", DAY, &[evt_a, evt_b], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let cfg = settings(
+        r#"{
+            "leagues":["nba","atp"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"],"leagues":["atp"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let streams = vec![channel(0, "10", "Carlos Alcaraz vs Jannik Sinner (Alcaraz Feed)", "Sports", ItemType::Live)];
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+
+    crate::state::user::set_correction("Provider A", "10", Some("evt-b")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-b"));
+    assert!(!result.channels[0].id.contains("-feed-"), "{result:?}");
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+    assert!(!stored.id.contains("-feed-"), "{stored:?}");
+    let first_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    let first_stored = (stored.id.clone(), stored.feed_side, stored.feed_team_id.clone());
+
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the second hook succeeds");
+    let report = matches::load("Provider A").expect("the second report reads").expect("the second report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the second reconcile succeeds");
+    let second_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    assert_eq!(second_ids, first_ids);
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!((stored.id.clone(), stored.feed_side, stored.feed_team_id.clone()), first_stored);
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+}
+
+#[test]
+fn live_correction_ufc_feed_side_parity_between_loaded_and_reconcile() {
+    mock::reset();
+    mock::set_now(NOW);
+    let fighter_one = |id: &str| {
+        let mut fighter = team(id, "Fighter One", "F1");
+        fighter.short_name = "One".to_string();
+        fighter.league = "ufc".to_string();
+        fighter.sport = "mma".to_string();
+        fighter
+    };
+    let fighter_two = |id: &str| {
+        let mut fighter = team(id, "Fighter Two", "F2");
+        fighter.short_name = "Two".to_string();
+        fighter.league = "ufc".to_string();
+        fighter.sport = "mma".to_string();
+        fighter
+    };
+    let mut evt_a = event("evt-a", NOW + 2700);
+    evt_a.league = "ufc".to_string();
+    evt_a.sport = "mma".to_string();
+    evt_a.name = "UFC Fight Night: Fighter One vs Fighter Two".to_string();
+    evt_a.short_name = "Fighter One vs Fighter Two".to_string();
+    evt_a.home = fighter_one("1");
+    evt_a.away = fighter_two("2");
+    let mut evt_b = event("evt-b", NOW + 1800);
+    evt_b.league = "ufc".to_string();
+    evt_b.sport = "mma".to_string();
+    evt_b.name = "UFC Fight Night: Fighter Two vs Fighter One".to_string();
+    evt_b.short_name = "Fighter Two vs Fighter One".to_string();
+    evt_b.home = fighter_two("2");
+    evt_b.away = fighter_one("1");
+    cache::store("ufc", DAY, &[evt_a, evt_b], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let cfg = settings(
+        r#"{
+            "leagues":["ufc"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let streams = vec![channel(0, "10", "Fighter One vs Fighter Two (Fighter One Feed)", "Sports", ItemType::Live)];
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+
+    crate::state::user::set_correction("Provider A", "10", Some("evt-b")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-b"));
+    assert!(!result.channels[0].id.contains("-feed-"), "{result:?}");
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+    assert!(!stored.id.contains("-feed-"), "{stored:?}");
+    let first_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    let first_stored = (stored.id.clone(), stored.feed_side, stored.feed_team_id.clone());
+
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the second hook succeeds");
+    let report = matches::load("Provider A").expect("the second report reads").expect("the second report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the second reconcile succeeds");
+    let second_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    assert_eq!(second_ids, first_ids);
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!((stored.id.clone(), stored.feed_side, stored.feed_team_id.clone()), first_stored);
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+}

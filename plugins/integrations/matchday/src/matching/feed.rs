@@ -121,8 +121,11 @@ fn build_forms(team: &Team, event: &Event, aliases: &[UserAlias]) -> TeamForms {
             forms.add_text(&alias.alias);
         }
     }
-    // Built-in aliases whose canonical matches this team.
-    for form in [&name_norm, &short_norm, &location_norm] {
+    // Built-in aliases whose canonical matches this team. A location alone
+    // does not name the team: one city can host several teams, so an alias
+    // whose canonical is only the location would claim that alias for every
+    // team based there.
+    for form in [&name_norm, &short_norm] {
         if form.is_empty() {
             continue;
         }
@@ -680,9 +683,29 @@ fn capture_matches_team(captured: &str, team: &Team) -> bool {
     best_name_score(&norm, team) >= constants::HIGH_CONFIDENCE_THRESHOLD
 }
 
+fn exact_form_match(tokens: &[String], forms: &TeamForms) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    if forms.surfaces.iter().any(|surface| surface.as_slice() == tokens) {
+        return true;
+    }
+    tokens.len() == 1
+        && tokens[0].chars().count() >= 2
+        && !constants::is_abbreviation_stopword(&tokens[0])
+        && forms.codes.contains(&tokens[0])
+}
+
 fn match_feed_team_capture(captured: &str, event: &Event, aliases: &[UserAlias]) -> Option<FeedSide> {
     let mut home_forms = build_forms(&event.home, event, aliases);
     let mut away_forms = build_forms(&event.away, event, aliases);
+    let capture_tokens = tokens_of(captured);
+    match (exact_form_match(&capture_tokens, &home_forms), exact_form_match(&capture_tokens, &away_forms)) {
+        (true, false) => return Some(FeedSide::Home),
+        (false, true) => return Some(FeedSide::Away),
+        (true, true) => return None,
+        (false, false) => {}
+    }
     remove_shared(&mut home_forms, &mut away_forms);
     let translated = translate_cities(captured);
     let clauses = clauses_from_tokens(&parse_tokens(&translated));
@@ -1063,6 +1086,27 @@ mod tests {
         assert_eq!(classified.category, StreamCategory::TeamVsTeam, "{classified:?}");
         assert_eq!(classified.feed_team_hint.as_deref(), Some("Rockets"));
         assert_eq!(resolve_event_feed_side(&classified, &event, &[]), Some(FeedSide::Away));
+    }
+
+    #[test]
+    fn exact_form_match_prefers_punctuated_and_preserves_shared_ambiguity() {
+        let mut home = support_team("Miami (OH) RedHawks", "Miami (OH)", "M-OH", "college-football", "football");
+        home.location = Some("Miami (OH)".to_string());
+        let mut away = support_team("Miami Hurricanes", "Miami", "MIA", "college-football", "football");
+        away.location = Some("Miami".to_string());
+        let event = support_event("cfb-miami", home, away, 1_767_000_000, "college-football", "football");
+        assert_eq!(match_feed_team_capture("Miami (OH)", &event, &[]), Some(FeedSide::Home));
+        assert_eq!(match_feed_team_capture("Miami", &event, &[]), Some(FeedSide::Away));
+
+        let mut home = support_team("AC Milan", "Milan", "MIL", "ita.1", "soccer");
+        home.location = Some("Milan".to_string());
+        let mut away = support_team("FC Internazionale", "Inter", "INT", "ita.1", "soccer");
+        away.location = Some("Milan".to_string());
+        let event = support_event("ita-milan", home, away, 1_767_000_000, "ita.1", "soccer");
+        assert_eq!(match_feed_team_capture("Milan", &event, &[]), None);
+        assert_eq!(match_feed_team_capture("AC Milan", &event, &[]), Some(FeedSide::Home));
+        assert_eq!(match_feed_team_capture("Inter", &event, &[]), Some(FeedSide::Away));
+        assert_eq!(match_feed_team_capture("AC Milan Feed", &event, &[]), Some(FeedSide::Home));
     }
 
     #[test]

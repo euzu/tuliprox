@@ -14,7 +14,7 @@
 use super::{
     cached_events, channel_number,
     guide_titles::{match_titles, stream_of_event, LinearChannel, TitleMatchInput},
-    lifecycle_side, Renderer, MAX_CHANNELS, MAX_PROGRAMMES,
+    lifecycle_side, source_leagues, Renderer, MAX_CHANNELS, MAX_PROGRAMMES,
 };
 use crate::{
     cache,
@@ -24,10 +24,8 @@ use crate::{
     },
     logos,
     matching::{
-        classifier::{classify_stream, ClassifyOptions},
-        feed::resolve_event_feed_side,
-        result::MatchMethod,
-        team_matcher::UserAlias,
+        classifier::classify_stream, detection::DetectionKeywords, feed::resolve_event_feed_side,
+        matcher::classify_options_for, result::MatchMethod, team_matcher::UserAlias,
     },
     numbering,
     settings::FallbackStreams,
@@ -371,7 +369,7 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
             .map(|stream| (stream.stream_key.clone(), stream))
             .collect();
         let report = matches::load(input)?.unwrap_or_default();
-        let mut source: Option<Option<crate::settings::SourceSettings>> = None;
+        let mut source_context: Option<(Option<crate::settings::SourceSettings>, Vec<String>)> = None;
         for record in &report.streams {
             // A correction outlives the report that recorded it. Once the user
             // deletes it, the stored row describes a match nobody asked for any
@@ -422,18 +420,20 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
                             Vec::new()
                         }
                     });
-                    let source = source.get_or_insert_with(|| settings.source_for(input));
-                    let classified = {
-                        let base = ClassifyOptions::new(today).with_feed_terms(
-                            &lifecycle.feed_separation.home_terms,
-                            &lifecycle.feed_separation.away_terms,
-                        );
-                        let options = match &source {
-                            Some(source) => base.with_custom_regex(&source.custom_regex),
-                            None => base,
-                        };
-                        classify_stream(&item.name, &options)
-                    };
+                    let (source, leagues) = source_context.get_or_insert_with(|| {
+                        let source = settings.source_for(input);
+                        let leagues = source_leagues(source.as_ref(), settings);
+                        (source, leagues)
+                    });
+                    let options = classify_options_for(
+                        today,
+                        leagues,
+                        DetectionKeywords::builtin(),
+                        source.as_ref().map(|source| &source.custom_regex),
+                        &lifecycle.feed_separation.home_terms,
+                        &lifecycle.feed_separation.away_terms,
+                    );
+                    let classified = classify_stream(&item.name, &options);
                     feed_side = lifecycle_side(resolve_event_feed_side(&classified, event, alias_slice));
                 }
             }

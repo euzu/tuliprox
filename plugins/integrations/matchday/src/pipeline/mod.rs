@@ -54,6 +54,14 @@ pub const MAX_CHANNELS: usize = 10_000;
 /// The host caps one binding at 200,000 programmes.
 pub const MAX_PROGRAMMES: usize = 200_000;
 
+/// The leagues a source searches: its own list, else the configured leagues.
+pub(crate) fn source_leagues(source: Option<&crate::settings::SourceSettings>, settings: &Settings) -> Vec<String> {
+    match source {
+        Some(source) if !source.leagues.is_empty() => source.leagues.clone(),
+        _ => settings.league_codes(),
+    }
+}
+
 pub(crate) fn lifecycle_side(side: Option<ClassifierFeedSide>) -> Option<FeedSide> {
     side.map(|side| match side {
         ClassifierFeedSide::Home => FeedSide::Home,
