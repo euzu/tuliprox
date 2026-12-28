@@ -19,7 +19,7 @@ use crate::{
     filler::event::{EventFillerConfig, EventFillerGenerator, EventFillerInput, EventFillerOptions},
     lifecycle::{
         identity::FeedSide,
-        timing::{match_days, segment_start_unix, session_window_unix},
+        timing::{match_days, segment_start_unix},
         FeedLabelStyle, PlannedChannel,
     },
     model::{Event, StatusState, Team},
@@ -432,21 +432,21 @@ impl Renderer {
         let delete = channel.delete_at_unix.unwrap_or(stop).max(stop);
 
         let days = if channel.segment.is_none() { match_days(&channel.event) } else { Vec::new() };
-        if days.is_empty() {
+        let Some(last_day) = days.last() else {
             let mut programmes = vec![self.event_programme(channel, template, channel_id, start, stop)];
             programmes.extend(self.filler(channel, template, channel_id, (start, stop), (create, delete)));
             return programmes;
-        }
+        };
 
         // One programme per day of play. The time between two days is pregame of
-        // the next day; the postgame follows the last day only.
+        // the next day; the postgame follows the last day only. The lifecycle set
+        // the end of the last day, so its length, a custom one too, is that of every day.
+        let day_length = stop.saturating_sub(last_day.start_unix);
         let mut programmes = Vec::new();
         let mut free_from = create;
         for (index, day) in days.iter().enumerate() {
             let next = days.get(index + 1).map(|next| next.start_unix);
-            let day_stop = next.map_or(stop, |next| {
-                session_window_unix(&channel.event, &day.code, &self.timing.sport_durations).1.min(next)
-            });
+            let day_stop = next.map_or(stop, |next| day.start_unix.saturating_add(day_length).min(next));
             if day_stop <= day.start_unix {
                 continue;
             }

@@ -1568,7 +1568,8 @@ fn a_test_match_has_one_programme_per_day_and_filler_between_the_days() {
         })
         .collect();
     let home = test.home.name.clone();
-    let end = NOW + 2 * DAY + 7 * 3600;
+    // Eight hours a day, not the usual seven, as a custom duration sets it.
+    let end = NOW + 2 * DAY + 8 * 3600;
     let channel = crate::lifecycle::PlannedChannel {
         create_at_unix: NOW - 3600,
         end_at_unix: end,
@@ -1586,6 +1587,12 @@ fn a_test_match_has_one_programme_per_day_and_filler_between_the_days() {
     assert_eq!(programmes.last().map(|programme| programme.stop), Some(end + 3600));
     assert!(programmes.windows(2).all(|pair| pair[0].stop == pair[1].start), "no gap and no overlap");
     assert!(programmes.iter().all(|programme| !programme.is_live), "no day is on");
+    let lengths: Vec<i64> = programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref().is_some_and(|title| title.starts_with("Day ")))
+        .map(|programme| programme.stop - programme.start)
+        .collect();
+    assert_eq!(lengths, [8 * 3600; 3], "every day has the length of the last");
     let mut titles: Vec<String> = programmes.into_iter().filter_map(|programme| programme.title).collect();
     titles.dedup();
     assert_eq!(
