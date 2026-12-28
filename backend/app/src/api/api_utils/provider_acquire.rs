@@ -2865,7 +2865,7 @@ mod tests {
         notified.as_mut().enable();
         env.app_state.connection_manager.shutdown().await;
 
-        let outcome = reserve_shared_stream(&request, &mut derived, &mut opened)
+        let outcome = reserve_shared_stream(&request, &derived, &mut opened)
             .await
             .err()
             .expect("shutdown rejects subscriber cleanup reservation");

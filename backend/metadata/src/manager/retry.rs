@@ -282,11 +282,11 @@ impl InputWorker {
         current_generation: u64,
         input_name: &str,
     ) -> bool {
-        // Atomically remove processed key and reinsert it if it changed while in-flight.
-        if let Some((_k, removed_task)) = self.pending_tasks.remove(current_key) {
-            let latest_generation = removed_task.generation.load(Ordering::Relaxed);
+        // One lock over the check and the removal: a task merged in between must not be dropped or counted twice.
+        if let dashmap::Entry::Occupied(entry) = self.pending_tasks.entry(current_key.clone()) {
+            let latest_generation = entry.get().generation.load(Ordering::Relaxed);
             if latest_generation != current_generation {
-                self.pending_tasks.insert(current_key.clone(), removed_task);
+                drop(entry);
                 // The worker is the only receiver, so an awaited send on a
                 // full channel would block the worker that frees the slot.
                 // A full channel parks the key worker-locally instead; the
@@ -307,7 +307,8 @@ impl InputWorker {
                 self.queue_changed.bump();
                 return true;
             }
-            // Task finished and is not reinserted.
+            // Task finished and nothing changed meanwhile.
+            entry.remove();
             MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
             self.queue_changed.bump();
         }

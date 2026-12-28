@@ -479,7 +479,9 @@ fn take_moved_references(target: &mut Value, moved: &Value, own: Option<&Value>,
         (Value::Array(target), Value::Array(moved)) if target.len() == moved.len() => {
             let own = own.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
             let wanted = wanted.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-            let key = identity_key_for(own, own, wanted);
+            // Outputs have no name, but at most one of each type.
+            let by_type = || [own, wanted].iter().all(|list| identities_are_unique(list, "type")).then_some("type");
+            let key = identity_key_for(own, own, wanted).or_else(by_type);
             for (index, (target, moved)) in target.iter_mut().zip(moved).enumerate() {
                 let wanted = wanted.get(index);
                 let own = match key.zip(wanted) {
