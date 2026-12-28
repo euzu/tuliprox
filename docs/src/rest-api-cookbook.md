@@ -302,7 +302,8 @@ Notes:
 - Disabled-only targets download nothing and publish an empty result on every output (including EPG
   and cache cleanup). An enabled input that fails (due to a network error, HTTP error, refused
   account, empty response or quality gate) never empties a target: the replacing run fails and old
-  data remains active.
+  data remains active. Only a forced update, which skips the quality gate, accepts an empty response
+  as the new content.
 
 ## Example 10: Preview a Stalker live input in the Web UI playlist API
 
