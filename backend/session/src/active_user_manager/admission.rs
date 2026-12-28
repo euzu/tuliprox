@@ -1075,97 +1075,53 @@ impl ActiveUserManager {
         expected_transition_version: Option<u64>,
         remove_session_if_unbound: bool,
     ) {
-        let (connection_changed, user_removed, promotions, divergence_snapshot) = {
-            let mut user_connections = self.write_connections().await;
-            // Without the user or the session only an unfenced
-            // release may remove the binding: a versioned release
-            // cannot prove the standing binding is not a newer
-            // same-token staging, so it preserves it (it expires
-            // on its own). A live stream or a stale transition
-            // version below keeps it, behind the fence.
-            let session_missing = user_connections
-                .by_key
-                .get(username)
-                .is_none_or(|data| !data.sessions.iter().any(|session| session.token == session_token));
-            if session_missing {
-                if expected_transition_version.is_none() {
-                    user_connections.pending_member_bindings.remove(session_token);
-                }
-                return;
-            }
-            let (connection_changed, user_removed, promotions, divergence_snapshot, clear_pending_binding) = {
-                let Some(connection_data) = user_connections.by_key.get_mut(username) else {
-                    return;
-                };
+        self.release_unbound_session_reservation_inner(
+            username,
+            session_token,
+            None,
+            expected_transition_version,
+            remove_session_if_unbound,
+        )
+        .await;
+    }
 
-                if Self::session_has_stream(connection_data, session_token) {
-                    return;
-                }
+    pub async fn release_unbound_session_reservation_with_identity(
+        &self,
+        username: &str,
+        session_token: &str,
+        expected_identity: Option<SessionIdentity>,
+        expected_transition_version: Option<u64>,
+        remove_session_if_unbound: bool,
+    ) {
+        self.release_unbound_session_reservation_inner(
+            username,
+            session_token,
+            expected_identity,
+            expected_transition_version,
+            remove_session_if_unbound,
+        )
+        .await;
+    }
 
-                let Some(session_index) =
-                    connection_data.sessions.iter().position(|session| session.token == session_token)
-                else {
-                    return;
-                };
-
-                if expected_transition_version
-                    .is_some_and(|expected| connection_data.sessions[session_index].transition_version != expected)
-                {
-                    return;
-                }
-                let mut connection_changed = false;
-                if connection_data.sessions[session_index].lifecycle.is_counted() {
-                    let kind =
-                        connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal);
-                    connection_data.decrement_kind(kind);
-                    connection_data.sessions[session_index].expire();
-                    connection_changed = true;
-                }
-                connection_data.sessions[session_index].transition_version =
-                    connection_data.sessions[session_index].transition_version.saturating_add(1);
-
-                if remove_session_if_unbound {
-                    connection_data.sessions.swap_remove(session_index);
-                }
-
-                if connection_data.connections < connection_data.max_connections {
-                    connection_data.granted_grace = false;
-                    connection_data.grace_ts = 0;
-                }
-
-                let mut promotions = Vec::new();
-                while let Some(action) = connection_data.try_promote_soft_stream() {
-                    let promoted_stream =
-                        connection_data.streams.iter().find(|stream| stream.uid == action.uid).cloned();
-                    if let Some(stream) = promoted_stream.as_ref() {
-                        Self::promote_session_for_stream(connection_data, stream);
-                    }
-                    promotions.push(action);
-                }
-                while connection_data.try_promote_soft_session_reservation() {}
-
-                let user_removed = connection_data.connections == 0
-                    && connection_data.streams.is_empty()
-                    && connection_data.sessions.is_empty();
-                let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-
-                // Every fence passed to reach this point, so this
-                // release owns the token and its pending binding.
-                (connection_changed, user_removed, promotions, divergence_snapshot, true)
-            };
-
-            if clear_pending_binding {
-                user_connections.pending_member_bindings.remove(session_token);
-            }
-            if remove_session_if_unbound {
-                user_connections.prune_tp_bindings_for_removed(username, &[session_token.to_string()], &[]);
-            }
-            if user_removed {
-                user_connections.by_key.remove(username);
-                user_connections.retain_live_tp_bindings(username, current_time_secs());
-            }
-
-            (connection_changed, user_removed, promotions, divergence_snapshot)
+    async fn release_unbound_session_reservation_inner(
+        &self,
+        username: &str,
+        session_token: &str,
+        expected_identity: Option<SessionIdentity>,
+        expected_transition_version: Option<u64>,
+        remove_session_if_unbound: bool,
+    ) {
+        let Some((connection_changed, user_removed, promotions, divergence_snapshot)) = self
+            .release_unbound_session_reservation_locked(
+                username,
+                session_token,
+                expected_identity,
+                expected_transition_version,
+                remove_session_if_unbound,
+            )
+            .await
+        else {
+            return;
         };
 
         self.log_divergence_snapshot(divergence_snapshot).await;
@@ -1176,6 +1132,95 @@ impl ActiveUserManager {
         for action in promotions {
             self.emit_promotion_update(username, action).await;
         }
+    }
+
+    async fn release_unbound_session_reservation_locked(
+        &self,
+        username: &str,
+        session_token: &str,
+        expected_identity: Option<SessionIdentity>,
+        expected_transition_version: Option<u64>,
+        remove_session_if_unbound: bool,
+    ) -> Option<(bool, bool, Vec<PromotionAction>, Option<super::observability::DivergenceSnapshot>)> {
+        let mut user_connections = self.write_connections().await;
+        // Without the user or the session only an unfenced
+        // release may remove the binding: a fenced release
+        // cannot prove the standing binding is not a newer
+        // same-token staging, so it preserves it (it expires
+        // on its own). A live stream or a stale fence below
+        // keeps it.
+        let session_missing = user_connections
+            .by_key
+            .get(username)
+            .is_none_or(|data| !data.sessions.iter().any(|session| session.token == session_token));
+        if session_missing {
+            if expected_transition_version.is_none() && expected_identity.is_none() {
+                user_connections.pending_member_bindings.remove(session_token);
+            }
+            return None;
+        }
+
+        let (connection_changed, user_removed, promotions, divergence_snapshot) = {
+            let connection_data = user_connections.by_key.get_mut(username)?;
+            if Self::session_has_stream(connection_data, session_token) {
+                return None;
+            }
+            let session_index = connection_data.sessions.iter().position(|session| session.token == session_token)?;
+            let session = &connection_data.sessions[session_index];
+            if expected_identity.is_some_and(|identity| session.identity() != identity) {
+                return None;
+            }
+            if expected_transition_version.is_some_and(|expected| session.transition_version != expected) {
+                return None;
+            }
+
+            let mut connection_changed = false;
+            if connection_data.sessions[session_index].lifecycle.is_counted() {
+                let kind = connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal);
+                connection_data.decrement_kind(kind);
+                connection_data.sessions[session_index].expire();
+                connection_changed = true;
+            }
+            connection_data.sessions[session_index].transition_version =
+                connection_data.sessions[session_index].transition_version.saturating_add(1);
+
+            if remove_session_if_unbound {
+                connection_data.sessions.swap_remove(session_index);
+            }
+
+            if connection_data.connections < connection_data.max_connections {
+                connection_data.granted_grace = false;
+                connection_data.grace_ts = 0;
+            }
+
+            let mut promotions = Vec::new();
+            while let Some(action) = connection_data.try_promote_soft_stream() {
+                let promoted_stream = connection_data.streams.iter().find(|stream| stream.uid == action.uid).cloned();
+                if let Some(stream) = promoted_stream.as_ref() {
+                    Self::promote_session_for_stream(connection_data, stream);
+                }
+                promotions.push(action);
+            }
+            while connection_data.try_promote_soft_session_reservation() {}
+
+            let user_removed = connection_data.connections == 0
+                && connection_data.streams.is_empty()
+                && connection_data.sessions.is_empty();
+            let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
+            (connection_changed, user_removed, promotions, divergence_snapshot)
+        };
+
+        // Every fence passed to reach this point, so this release owns the token and its pending binding.
+        user_connections.pending_member_bindings.remove(session_token);
+        if remove_session_if_unbound {
+            user_connections.prune_tp_bindings_for_removed(username, &[session_token.to_string()], &[]);
+        }
+        if user_removed {
+            user_connections.by_key.remove(username);
+            user_connections.retain_live_tp_bindings(username, current_time_secs());
+        }
+
+        Some((connection_changed, user_removed, promotions, divergence_snapshot))
     }
 
     pub async fn release_session_streams_and_counted_reservation(&self, username: &str, session_token: &str) -> bool {

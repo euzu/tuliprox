@@ -2173,7 +2173,7 @@ async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation
         provider: "provider-a".intern(),
     };
     let winning_url: Arc<str> = "http://provider-a.example/live/201.ts".into();
-    let winning_identity = manager
+    let (winning_identity, winning_version) = manager
         .bind_member_and_provider_with_identity(
             &user.username,
             token,
@@ -2186,6 +2186,7 @@ async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation
         .expect("current identity must bind both member and provider");
     assert_eq!(winning_identity.incarnation, snapshot_identity.incarnation);
     assert!(winning_identity.binding_generation > snapshot_identity.binding_generation);
+    assert_eq!(winning_version, 2);
 
     // Concurrent request still holds snapshot_identity (same incarnation, older binding_generation).
     let stale_binding = crate::MemberBinding {
@@ -2251,7 +2252,7 @@ async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances
     };
     let member_url: Arc<str> = "http://provider-x.example/live/301.ts".into();
 
-    let updated_identity = manager
+    let (updated_identity, updated_version) = manager
         .bind_member_and_provider_with_identity(
             &user.username,
             token,
@@ -2265,12 +2266,14 @@ async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances
 
     assert_eq!(updated_identity.incarnation, snapshot_identity.incarnation);
     assert!(updated_identity.binding_generation > snapshot_identity.binding_generation);
+    assert_eq!(updated_version, 2);
 
     let session = manager.get_user_session(&user.username, token).await.expect("session exists");
     assert_eq!(session.member_binding, Some(binding));
     assert_eq!(session.provider.as_ref(), "provider-x");
     assert_eq!(session.stream_url.as_ref(), member_url.as_ref());
     assert_eq!(session.identity(), updated_identity);
+    assert_eq!(session.transition_version, updated_version);
 }
 
 #[tokio::test]

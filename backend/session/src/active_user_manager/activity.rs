@@ -548,8 +548,9 @@ impl ActiveUserManager {
 
     /// Atomically binds the failover group member and updates the session's provider + stream URL
     /// under a single write lock when the session still matches `expected_identity` (both
-    /// `incarnation` and `binding_generation`). Returns the updated identity, or `None` without
-    /// changing any state when the session is ended, missing, or its identity already differs.
+    /// `incarnation` and `binding_generation`). Returns the updated identity and transition
+    /// version read under that lock, or `None` without changing any state when the session is
+    /// ended, missing, or its identity already differs.
     pub async fn bind_member_and_provider_with_identity(
         &self,
         username: &str,
@@ -558,7 +559,7 @@ impl ActiveUserManager {
         provider: Arc<str>,
         stream_url: Arc<str>,
         expected_identity: SessionIdentity,
-    ) -> Option<SessionIdentity> {
+    ) -> Option<(SessionIdentity, u64)> {
         let mut user_connections = self.write_connections().await;
         if user_connections.is_token_ended(token) {
             return None;
@@ -570,7 +571,10 @@ impl ActiveUserManager {
             }
         }
         Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url);
-        self.apply_member_binding(&mut user_connections, username, token, binding)
+        let updated_identity = self.apply_member_binding(&mut user_connections, username, token, binding)?;
+        let updated_version =
+            user_connections.by_key.get(username)?.sessions.iter().find(|s| s.token == token)?.transition_version;
+        Some((updated_identity, updated_version))
     }
 
     fn apply_member_binding(
