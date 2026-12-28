@@ -458,6 +458,8 @@ instead speak from the team's point of view: `{team_name}`, `{team_abbrev}`, `{o
 `feed_separation` enabled, an event template renders once per feed and can name the feed with
 `{feed_team}`, `{feed_team_short}`, `{feed_team_abbrev}`, `{feed_home_away}` (Home or Away),
 `{broadcast_feed}` (`Home Team Feed` / `Away Team Feed`) and `{is_home_feed}` / `{is_away_feed}`.
+For a match over several days (a cricket Test), `{match_day}` is the day (`Day 2`), and the date and time variables
+follow that day.
 An unknown variable stays literal as `{name}`, so a typo is visible; a known variable without data renders empty.
 
 ### `teams[]`

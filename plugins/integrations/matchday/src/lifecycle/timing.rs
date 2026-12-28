@@ -671,6 +671,21 @@ pub fn local_hour_minute(tz: &Tz, unix: i64) -> Option<(u32, u32)> {
         .map(|local| (local.hour(), local.minute()))
 }
 
+/// The days of play (`day1` ..) of an event played over more than one day, such as
+/// a cricket Test, in order. Empty for every other event.
+#[must_use]
+pub fn match_days(event: &Event) -> Vec<&RacingSession> {
+    let is_day = |code: &str| {
+        code.strip_prefix("day").is_some_and(|day| !day.is_empty() && day.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let mut days: Vec<&RacingSession> = event.sessions.iter().filter(|session| is_day(&session.code)).collect();
+    if days.len() < 2 {
+        return Vec::new();
+    }
+    days.sort_by_key(|session| session.start_unix);
+    days
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

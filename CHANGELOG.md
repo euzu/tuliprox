@@ -34,6 +34,9 @@
 - **Matchday finds international cricket again.** `cricket-test`, `cricket-odi` and `cricket-t20i` answered http 404,
   because ESPN has no league for a whole class. The task now reads the current tours and collects their matches. A Test
   keeps its channel over all its days, and a stream that states a later day of a Test matches it.
+- **Matchday shows the days of a Test in the guide.** A Test was one programme from the first day to the end of the last.
+  Each day of play now has its own programme, and the time between two days is pregame of the next day. The new template
+  variable `{match_day}` names the day (`Day 2`).
 - **UI kit for plugin pages, delivered by the server.** Frame pages can load `_sdk/ui.css` and `_sdk/ui.js` next to
   `_sdk/bridge.js` and get the controls of the web UI in the theme of the app: buttons, icon buttons, inputs,
   checkboxes, selects (with optional search), tables, cards, tabs and dialogs as `tp-*` elements, with the web UI

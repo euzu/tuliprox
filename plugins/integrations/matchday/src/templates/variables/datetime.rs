@@ -81,6 +81,17 @@ pub fn game_time(_: &TemplateContext, game: Option<&GameContext>, s: &RenderSett
     format_time(event.start_unix, s)
 }
 
+/// "Day 2" for a match played over several days, else empty. The guide renders each
+/// day with the event anchored to the start of that day.
+pub fn match_day(_: &TemplateContext, game: Option<&GameContext>, _: &RenderSettings) -> String {
+    util::event(game)
+        .and_then(|event| {
+            crate::lifecycle::timing::match_days(event).into_iter().find(|day| day.start_unix == event.start_unix)
+        })
+        .map(|day| day.name.clone())
+        .unwrap_or_default()
+}
+
 pub fn days_until(_: &TemplateContext, game: Option<&GameContext>, s: &RenderSettings) -> String {
     let (Some(game_date), Some(now)) = (local(game, s), now_local(s)) else {
         return String::new();
