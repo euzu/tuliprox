@@ -283,36 +283,36 @@ impl InputWorker {
         input_name: &str,
     ) -> bool {
         // One lock over the check and the removal: a task merged in between must not be dropped or counted twice.
-        if let dashmap::Entry::Occupied(entry) = self.pending_tasks.entry(current_key.clone()) {
-            let latest_generation = entry.get().generation.load(Ordering::Relaxed);
-            if latest_generation != current_generation {
-                drop(entry);
-                // The worker is the only receiver, so an awaited send on a
-                // full channel would block the worker that frees the slot.
-                // A full channel parks the key worker-locally instead; the
-                // next wait picks it up without needing channel space.
-                match self.sender.try_send(current_key.clone()) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        self.park_key(current_key.clone());
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        if self.pending_tasks.remove(current_key).is_some() {
-                            MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
-                        }
-                        warn!("Failed to schedule merged task replay for input {input_name}");
-                        return false;
-                    }
-                }
-                self.queue_changed.bump();
-                return true;
-            }
-            // Task finished and nothing changed meanwhile.
-            entry.remove();
+        let unchanged = |_: &TaskKey, task: &super::task_queue::PendingTask| {
+            task.generation.load(Ordering::Relaxed) == current_generation
+        };
+        if self.pending_tasks.remove_if(current_key, unchanged).is_some() {
             MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
             self.queue_changed.bump();
+            return false;
         }
-        false
+        if !self.pending_tasks.contains_key(current_key) {
+            return false;
+        }
+        // The task changed while it ran. The worker is the only receiver, so an awaited send on a
+        // full channel would block the worker that frees the slot.
+        // A full channel parks the key worker-locally instead; the
+        // next wait picks it up without needing channel space.
+        match self.sender.try_send(current_key.clone()) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.park_key(current_key.clone());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                if self.pending_tasks.remove(current_key).is_some() {
+                    MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+                }
+                warn!("Failed to schedule merged task replay for input {input_name}");
+                return false;
+            }
+        }
+        self.queue_changed.bump();
+        true
     }
 
     fn retry_state_ttl_secs(runtime_settings: &MetadataUpdateRuntimeSettings) -> i64 {
