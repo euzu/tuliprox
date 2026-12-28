@@ -135,17 +135,18 @@ pub(super) fn config_file_path(app_state: &AppState) -> String {
     app_state.app_config.paths.load().config_file_path.clone()
 }
 
-/// The `plugins:` section as `config.yml` has it, `${env:VAR}` references
-/// unresolved. The runtime config is read with env resolution, so its settings
-/// hold resolved values: what the UI is shown, what an echoed secret sentinel
-/// restores and what a migration writes back must start from this instead, or
-/// a resolved secret reaches the UI or the file.
+/// The `plugins:` section as `config.yml` has it, with text references
+/// unresolved. The runtime config is read with env resolution, so its
+/// settings hold resolved values: what the UI is shown, what an echoed
+/// secret sentinel restores and what a migration writes back must start
+/// from this instead, or a resolved secret reaches the UI or the file.
 #[cfg(feature = "plugins")]
 pub(in crate::api) async fn written_plugins_config(app_config: &AppConfig) -> Result<PluginsConfig, TuliproxError> {
     let read_path = app_config.paths.load().config_file_path.clone();
-    let dto = tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
-        .await
-        .map_err(|err| TuliproxError::Config(format!("Could not read config.yml: {err}")))??;
+    let dto =
+        tokio::task::spawn_blocking(move || crate::config_loader::read_config_file_with_written_sections(&read_path))
+            .await
+            .map_err(|err| TuliproxError::Config(format!("Could not read config.yml: {err}")))??;
     Ok(dto.plugins.as_ref().map(PluginsConfig::from).unwrap_or_default())
 }
 
@@ -174,12 +175,13 @@ async fn persist_entry_in(
         let config = app_config.config.load();
         (paths.config_file_path.clone(), config.get_backup_dir().to_string())
     };
-    // The file as written, with `${env:VAR}` and every other value untouched,
-    // so only this plugin's entry changes.
+    // The file read with the plugin section as written, so only this
+    // plugin's entry changes; the save keeps the references of the rest.
     let read_path = file_path.clone();
-    let mut dto = tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
-        .await
-        .map_err(|err| TuliproxError::Config(format!("Could not read config.yml: {err}")))??;
+    let mut dto =
+        tokio::task::spawn_blocking(move || crate::config_loader::read_config_file_with_written_sections(&read_path))
+            .await
+            .map_err(|err| TuliproxError::Config(format!("Could not read config.yml: {err}")))??;
     apply_to_dto(dto.plugins.get_or_insert_with(PluginsConfigDto::default), id, &change);
     crate::config_loader::save_main_config(&file_path, &backup_dir, &dto).await?;
 
@@ -358,6 +360,87 @@ mod tests {
         let mut runtime = PluginsConfig::default();
         apply_to_runtime(&mut runtime, "demo-plugin", &EntryChange::Versioned(&settings, 2));
         assert_eq!((runtime.plugins[0].enabled, runtime.plugins[0].settings_version), (false, 2));
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn a_settings_save_keeps_typed_references_of_the_rest_of_the_file() {
+        std::env::set_var("TPTEST_SET_PORT", "18996");
+        std::env::set_var("TPTEST_SET_SECRET", "settings-secret-value");
+        std::env::set_var("TPTEST_SET_TOKEN", "other-token-value");
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: ${env:TPTEST_SET_PORT}\nweb_ui:\n  auth:\n    issuer: test\n    secret: ${env:TPTEST_SET_SECRET}\nplugins:\n  plugins:\n    - id: demo-plugin\n      settings:\n        endpoint: https://old.example\n    - id: other-plugin\n      settings:\n        token: ${env:TPTEST_SET_TOKEN}\n";
+        std::fs::write(&file, yaml).unwrap();
+        let config =
+            Config { backup_dir: Some(dir.path().join("backup").to_string_lossy().to_string()), ..Config::default() };
+        let app_config = crate::api::model::create_test_app_state(config).app_config.clone();
+        let mut paths = app_config.paths.load().as_ref().clone();
+        paths.config_file_path = file.to_string_lossy().to_string();
+        app_config.paths.store(Arc::new(paths));
+        let settings = settings_of(&serde_json::json!({"endpoint": "https://new.example"}));
+        persist_entry_in(&app_config, "demo-plugin", EntryChange::Versioned(&settings, 1)).await.unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("${env:TPTEST_SET_PORT}"), "{text}");
+        assert!(text.contains("${env:TPTEST_SET_SECRET}"), "{text}");
+        assert!(text.contains("${env:TPTEST_SET_TOKEN}"), "{text}");
+        assert!(text.contains("https://new.example"), "{text}");
+        assert!(!text.contains("settings-secret-value"), "{text}");
+        assert!(!text.contains("other-token-value"), "{text}");
+        for name in ["TPTEST_SET_PORT", "TPTEST_SET_SECRET", "TPTEST_SET_TOKEN"] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn written_plugins_config_keeps_references_with_a_typed_port() {
+        std::env::set_var("TPQS1_PORT", "18993");
+        std::env::set_var("TPQS1_TOKEN", "settings-token-s1");
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("config.yml");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: ${env:TPQS1_PORT}\nplugins:\n  plugins:\n    - id: demo-plugin\n      settings:\n        token: ${env:TPQS1_TOKEN}\n";
+        std::fs::write(&file, yaml).unwrap();
+        let config =
+            Config { backup_dir: Some(dir.path().join("backup").to_string_lossy().to_string()), ..Config::default() };
+        let app_config = crate::api::model::create_test_app_state(config).app_config.clone();
+        let mut paths = app_config.paths.load().as_ref().clone();
+        paths.config_file_path = file.to_string_lossy().to_string();
+        app_config.paths.store(Arc::new(paths));
+
+        let written = written_plugins_config(&app_config).await.unwrap();
+        assert_eq!(written.plugins[0].settings["token"], serde_json::json!("${env:TPQS1_TOKEN}"));
+        std::env::remove_var("TPQS1_PORT");
+        std::env::remove_var("TPQS1_TOKEN");
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn a_plugin_settings_save_keeps_a_special_value_reference_of_another_plugin() {
+        for value in ["k: v", "secret #1", "a\"b", "a\\b"] {
+            std::env::set_var("TPQS_TOKEN", value);
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("config.yml");
+            let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nplugins:\n  plugins:\n    - id: demo-plugin\n      settings:\n        endpoint: https://old.example\n    - id: other-plugin\n      settings:\n        token: '${env:TPQS_TOKEN}'\n";
+            std::fs::write(&file, yaml).unwrap();
+            let config = Config {
+                backup_dir: Some(dir.path().join("backup").to_string_lossy().to_string()),
+                ..Config::default()
+            };
+            let app_config = crate::api::model::create_test_app_state(config).app_config.clone();
+            let mut paths = app_config.paths.load().as_ref().clone();
+            paths.config_file_path = file.to_string_lossy().to_string();
+            app_config.paths.store(Arc::new(paths));
+            let settings = settings_of(&serde_json::json!({"endpoint": "https://new.example"}));
+            persist_entry_in(&app_config, "demo-plugin", EntryChange::Versioned(&settings, 1)).await.unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("${env:TPQS_TOKEN}"), "value {value:?}: {text}");
+            assert!(!text.contains(value), "resolved value written for {value:?}: {text}");
+            let reread = crate::config_loader::read_config_file(file.to_str().unwrap(), true, false).unwrap();
+            let other = &reread.plugins.expect("plugins").plugins[1].settings;
+            assert_eq!(other["token"], serde_json::json!(value), "{text}");
+        }
+        std::env::remove_var("TPQS_TOKEN");
     }
 
     #[tokio::test]

@@ -181,7 +181,9 @@ impl ReverseProxyConfigDto {
         if let Some(proxies) = self.trusted_proxies.as_mut() {
             let mut seen = std::collections::HashSet::new();
             let mut deduped = Vec::new();
-            for raw in proxies.drain(..) {
+            // Replace the list only after every entry checked out, so a
+            // failed entry leaves the list as written.
+            for raw in proxies.iter() {
                 let entry = raw.trim();
                 if entry.is_empty() {
                     continue;
@@ -206,7 +208,7 @@ impl ReverseProxyConfigDto {
 }
 
 /// Canonical CIDR form of one trusted-proxy entry: a CIDR stays a CIDR, a plain address becomes a host route.
-fn canonical_trusted_proxy(entry: &str) -> Option<String> {
+pub fn canonical_trusted_proxy(entry: &str) -> Option<String> {
     if entry.contains('/') {
         let network = crate::model::canonical_cidr(entry)?;
         // Addresses are compared as IPv4 when they are IPv4-mapped, so such a network has to be one too.
@@ -543,5 +545,22 @@ trusted_proxies:
         assert!(yaml.contains("trusted_proxies:"), "expected trusted_proxies block, got: {yaml}");
         let restored: ReverseProxyConfigDto = serde_saphyr::from_str(&yaml).expect("round trip should parse");
         assert_eq!(restored.trusted_proxies, cfg.trusted_proxies);
+    }
+
+    #[test]
+    fn trusted_proxies_prepare_failure_keeps_the_list_as_written() {
+        let mut cfg = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            trusted_proxies: Some(vec!["${env:TP_NEW}".to_string(), "10.0.0.2/32".to_string()]),
+            ..Default::default()
+        };
+
+        let err = cfg.prepare("storage").expect_err("a reference entry is not a CIDR");
+        assert!(err.to_string().contains("${env:TP_NEW}"), "error must name the entry: {err}");
+        assert_eq!(
+            cfg.trusted_proxies,
+            Some(vec!["${env:TP_NEW}".to_string(), "10.0.0.2/32".to_string()]),
+            "a failed prepare must not empty the list"
+        );
     }
 }

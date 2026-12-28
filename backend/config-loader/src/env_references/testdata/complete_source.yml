@@ -1,0 +1,220 @@
+templates:
+- name: fixture_all
+  value: Title ~ ".*"
+- name: fixture_news
+  value: Group = "News"
+provider:
+- name: prov-a
+  urls:
+  - https://prov-a.example/list.m3u
+  - https://prov-b.example/list.m3u
+- name: prov-b
+  urls:
+  - https://prov-c.example/list.m3u
+epg_sources:
+- name: epg-a
+  type: xmltv
+  url: https://epg.example/guide.xml
+- name: epg-b
+  type: xmltv
+  url: https://epg2.example/guide.xml
+inputs:
+- name: alpha
+  type: xtream
+  url: https://alpha.example/x
+  username: alpha-user
+  password: alpha-pass
+  headers:
+    User-Agent: Fixture/1.0
+    X-Fixture: 'yes'
+  priority: 3
+  max_connections: 4
+  exp_date: 1893456000
+  cache_duration: '7'
+  epg:
+    sources:
+    - type: xmltv
+      url: https://epg.example/guide.xml
+      priority: 1
+    smart_match:
+      enabled: true
+      fuzzy_matching: true
+      match_threshold: 71
+      best_match_threshold: 81
+  panel_api:
+    enabled: false
+    url: https://panel.example
+    api_key: fixture-api-key
+    credits: '77'
+  aliases:
+  - name: alias-a
+    url: https://alias-a.example/x
+    username: alias-user
+    password: alias-pass
+    priority: 1
+    max_connections: 2
+    exp_date: 1893456000
+    enabled: true
+  - name: alias-b
+    url: https://alias-b.example/x
+    username: alias-user-b
+    password: alias-pass-b
+    priority: 2
+    max_connections: 3
+    enabled: false
+  options:
+    skip_live: true
+    skip_vod: true
+    skip_series: true
+    probe_live: true
+    probe_live_interval_hours: 7
+    resolve_filter: Group = "Fixture"
+    probe_filter: Group = "Probe"
+    default_container_extension: ts
+    shared_burst_secs: 7
+    redirect_signing:
+      scheme: jwt
+      secret: fixture-signing-secret
+      ttl_secs: 777
+      token_param: t
+      expires_param: e
+      signature_param: s
+      template: https://sign.example/{token}
+      aud: fixture-aud
+      iss: fixture-iss
+      subject: username
+      bind_client_ip: true
+- name: beta
+  type: stalker
+  url: https://beta.example/x
+  username: beta-user
+  password: beta-pass
+  stalker: {}
+  options:
+    skip_live: false
+    skip_vod: true
+    skip_series: false
+    probe_live: true
+    probe_live_interval_hours: 7
+    resolve_filter: Group = "Fixture"
+    probe_filter: Group = "Probe"
+    default_container_extension: ts
+    shared_burst_secs: 7
+    redirect_signing:
+      scheme: jwt
+      secret: fixture-signing-secret
+      ttl_secs: 777
+      token_param: t
+      expires_param: e
+      signature_param: s
+      template: https://sign.example/{token}
+      aud: fixture-aud
+      iss: fixture-iss
+      subject: username
+      bind_client_ip: true
+- name: media
+  type: library
+  directories:
+  - movies
+  - music
+- name: tunes
+  type: music_library
+  directories:
+  - music
+- name: gamma
+  type: plugin
+  plugin: demo-plugin
+  plugin_config:
+    token: gamma-token
+    count: 3
+sources:
+- inputs:
+  - alpha
+  - beta
+  - tunes
+  targets:
+  - name: main
+    enabled: true
+    filter: Group = "News"
+    options:
+      ignore_logo: true
+      share_live_streams:
+        hls: true
+        mpeg_ts: true
+      remove_duplicates: true
+      epg_output:
+        clear_invalid_ids: true
+        adopt_guide_id_case: false
+        lowercase_ids: true
+        lowercase_xmltv_display_names: true
+        vod_catchup:
+          example.channel: 7
+    sort:
+      match_as_ascii: true
+      rules:
+      - target: channel
+        field: name
+        order: asc
+        natural: true
+        sequence:
+        - News
+        filter: Group = "News"
+    rename:
+    - field: name
+      pattern: fixture
+      new_name: Fixture
+    favourites:
+    - cluster: live
+      group: Favs
+      filter: Group = "News"
+      match_as_ascii: true
+    watch:
+    - pattern: News
+      'on':
+      - channels
+    mapping:
+    - alpha
+    - beta
+    curation:
+      enabled: false
+      catalog_selection: curated
+      include_xtream_base_categories: false
+      tmdb:
+        api:
+          access_token: fixture-tmdb-token
+        trending:
+        - kind: movie
+          time_window: week
+          limit: 101
+          category_name: Fixture Movies
+      trakt:
+        api:
+          api_key: fixture-trakt-key
+        lists:
+        - user: alice
+          list_slug: mine
+          category_name: Mine
+          create_xtream_category: false
+          content_type: both
+          fuzzy_match_threshold: 81
+    output:
+    - type: xtream
+      skip_live_direct_source: false
+    - type: m3u
+      filename: fixture.m3u
+    - type: hdhomerun
+      username: local
+      device: hdhr1
+    - type: subsonic
+  - name: second
+    enabled: false
+    output:
+    - type: m3u
+      filename: second.m3u
+- inputs:
+  - gamma
+  targets:
+  - name: third
+    output:
+    - type: m3u
+      filename: third.m3u

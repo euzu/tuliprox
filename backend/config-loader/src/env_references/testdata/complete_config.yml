@@ -1,0 +1,631 @@
+process_parallel: true
+api:
+  host: 127.0.0.1
+  port: 8902
+  web_root: fixture-web
+storage_dir: fixture-data
+default_user_agent: FixtureAgent/1.0
+backup_dir: fixture-backup
+user_config_dir: fixture-users
+mapping_path: fixture-mapping.yml
+template_path: fixture-template.yml
+failover_path: fixture-failover.yml
+custom_stream_response:
+  enabled: false
+  path: fixture-resources
+  timeout_secs: 7
+  error_status: 418
+event_channel_capacity: 77
+video:
+  extensions:
+  - mkv
+  - mp4
+  - avi
+  web_search: https://search.example/?q={}
+  recording:
+    headers:
+      Accept: video/*
+      User-Agent: FixtureRecorder/1.0
+    directory: fixture-recordings
+    organize_into_directories: true
+    episode_pattern: .*(?P<episode>[Ss]\d{1,2}(.*?)[Ee]\d{1,2}).*
+    priority: 3
+    reserve_slots_for_users: 2
+    max_background_per_provider: 2
+    retry_backoff_initial_secs: 4
+    retry_backoff_multiplier: 2.5
+    retry_backoff_max_secs: 31
+    retry_backoff_jitter_percent: 21
+    retry_max_attempts: 6
+    enabled: false
+    container_format: matroska
+    timezone: Europe/Paris
+    filename_template: '{channel}_{program_title}'
+    default_pre_roll_secs: 5
+    max_pre_roll_secs: 901
+    default_post_roll_secs: 6
+    max_post_roll_secs: 1801
+    fallback_bytes_per_minute: 8388609
+    retention:
+      keep_last_per_channel: 11
+      delete_after_days: 31
+      sweep_interval_secs: 3601
+    disk:
+      high_water_percent: 86
+      low_water_percent: 69
+      cleanup_interval_secs: 3601
+      safety_bytes: 1073741825
+    quota:
+      default_private: 51GB
+      shared: 501GB
+      per_user:
+        web:alice: 101GB
+    notifications:
+      outbox_buffer: 1025
+      max_attempts: 7
+      backoff_initial_secs: 6
+      backoff_max_secs: 901
+metadata_update:
+  cache_path: fixture-metadata-cache
+  log:
+    queue_interval: 7s
+    progress_interval: 8s
+  resolve:
+    max_retry_backoff: 70s
+    min_retry_base: 3s
+    exhaustion_reset_gap: 700s
+    max_attempts: 7
+  probe:
+    cooldown: 70s
+    retry_load_retry_delay: 3s
+    max_attempts: 7
+    backoff_jitter_percent: 21
+    user_priority: 3
+  ffprobe:
+    enabled: true
+    timeout: 7
+    analyze_duration: 7s
+    probe_size: 7MB
+    live_analyze_duration: 8s
+    live_probe_size: 8MB
+  tmdb:
+    enabled: true
+    api_key: fixture-tmdb-key
+    rate_limit_ms: 777
+    cache_duration_days: 31
+    language: de
+    cooldown: 7s
+    match_threshold: 71
+  deezer:
+    enabled: true
+    rate_limit_per_sec: 7
+    cache_days: 31
+    similar_artists: true
+  musicbrainz:
+    enabled: true
+    cache_days: 91
+  lastfm:
+    enabled: true
+    cache_days: 31
+    language: de
+  imdb:
+    enabled: true
+    url: https://imdb.example/title/
+    min_votes: 777
+    rating_source: imdb
+    replace_rating: true
+  retry_delay: 3s
+  worker_idle_timeout: 70s
+  max_queue_size: 777
+  no_change_cache_ttl_secs: 777
+  probe_fairness_resolve_burst: 7
+schedules:
+- schedule: 0 0 4 * * *
+  type: LibraryScan
+  targets:
+  - fixture-target
+  epg_sources:
+  - fixture-epg
+- schedule: 30 1 * * * *
+  type: PluginTask
+  plugin: demo-plugin
+  task: fixture-task
+log:
+  sanitize_sensitive_info: false
+  log_active_user: true
+  log_level: info
+  runtime_config_report_enabled: true
+  runtime_config_report_format: json
+  syslog:
+    enabled: true
+    host: syslog.example
+    port: 1514
+    format: rfc3164
+    facility: cron
+    app_name: fixture-app
+    hostname: fixture-host
+    log_level: info
+    queue_capacity: 99
+    max_message_len: 2048
+user_access_control: true
+connect_timeout_secs: 7
+interner_gc:
+  interval_secs: 181
+  min_pool_size: 99
+sleep_timer_mins: 7
+update_on_boot: true
+config_hot_reload: true
+disk_based_processing: true
+auto_write_config_files: false
+accept_insecure_ssl_certificates: true
+web_ui:
+  enabled: true
+  user_ui_enabled: false
+  player_api_enabled: true
+  content_security_policy:
+    enabled: false
+    custom-attributes:
+    - default-src 'none'
+  path: /fixture-ui
+  auth:
+    enabled: false
+    issuer: fixture
+    secret: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    token_ttl_mins: 7
+    userfile: fixture-user.txt
+    groupfile: fixture-group.txt
+  player_server: https://player.example
+  kick_secs: 7
+  combine_views_stats_streams: true
+  landing_page: stats
+  stream_info:
+    hide_group: true
+    hide_ip: true
+    hide_country: true
+    hide_shared: true
+    hide_duration: true
+    hide_bandwidth: true
+    hide_transferred: true
+    hide_player: true
+    hide_user_comment: true
+    hide_epg: true
+  expiry_days: 9
+messaging:
+  notify_on:
+  - started
+  telegram:
+    bot_token: fixture-bot-token
+    chat_ids:
+    - '111'
+    - '222'
+    markdown: true
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  rest:
+    url: https://hook.example/notify
+    method: POST
+    headers:
+    - 'Authorization: fixture-token'
+    signing_secret: fixture-signing
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  pushover:
+    url: https://pushover.example
+    token: fixture-token
+    user: fixture-user
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  discord:
+    url: https://discord.example/hook
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  ntfy:
+    url: https://ntfy.example
+    topic: fixture-topic
+    token: fixture-token
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  gotify:
+    url: https://gotify.example
+    token: fixture-token
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  slack:
+    url: https://slack.example/hook
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  command:
+    program: echo
+    args:
+    - fixture
+    timeout_secs: 7
+    templates:
+      started: Started fixture
+    routing:
+      notify_on:
+      - started
+      min_severity: info
+      quiet_hours: 22:00-06:00
+      max_per_hour: 7
+      dedup_window_secs: 70
+  disk_alert:
+    warn_percent: 71.5
+    critical_percent: 91.5
+    repeat_interval_secs: 777
+  expiry:
+    warn_days: 7
+    daily_summary: 07:30
+    summary_days: 8
+reverse_proxy:
+  resource_rewrite_disabled: true
+  rewrite_secret: 00112233445566778899aabbccddeeff
+  resource_retry:
+    max_attempts: 4
+    backoff_millis: 251
+    backoff_multiplier: 1.5
+    failover_redirect_patterns:
+    - fixture-pattern
+  disabled_header:
+    referer_header: true
+    x_header: true
+    cloudflare_header: true
+    custom_header:
+    - X-Fixture
+  stream:
+    retry: false
+    metrics_enabled: true
+    buffer:
+      enabled: true
+      size: 777
+      max_bytes_mb: 71
+      clusters: live
+    throttle: 7Mbps
+    grace_period_millis: 777
+    grace_period_timeout_secs: 7
+    grace_period_hold_stream: false
+    hls_session_ttl_secs: 777
+    catchup_session_ttl_secs: 777
+    provider_affinity_ttl_secs: 777
+  cache:
+    enabled: true
+    size: 701MB
+    directory: fixture-cache-dir
+  rate_limit:
+    enabled: true
+    period_millis: 777
+    burst_size: 77
+  geoip:
+    enabled: true
+    url: https://geoip.example/db.mmdb
+    unavailable_policy: allow
+  stream_history:
+    stream_history_enabled: true
+    stream_history_batch_size: 129
+    stream_history_retention_days: 31
+    stream_history_directory: fixture-history
+    filter: Group = "News"
+  qos_aggregation:
+    enabled: true
+    interval_secs: 301
+    compaction_interval_secs: 86401
+  hls_cache:
+    cache_path: fixture-hls-cache
+    cache_duration: 777
+    cache_bytes: 701MB
+    cache_bytes_per_session: 71MB
+    max_segments_prefetch: 7
+    max_concurrent_segment_fetches_per_session: 7
+    max_concurrent_segment_fetches_global: 77
+    origin_manifest_timeout_ms: 777
+    min_origin_target_duration_secs: 7
+    origin_segment_timeout_ms: 777
+    initial_manifest_wait_timeout_secs: 7
+    session_idle_timeout: 777
+  hls_origin_telemetry:
+    enabled: true
+    queue_capacity: 777
+    freshness_secs: 71
+    window_secs: 701
+  trusted_proxies:
+  - 10.0.0.0/8
+  - 192.168.0.0/16
+hdhomerun:
+  enabled: false
+  auth: true
+  ssdp_discovery: false
+  proprietary_discovery: false
+  devices:
+  - friendly_name: FixtureHD
+    manufacturer: Fixture
+    model_name: FixtureModel
+    model_number: M1
+    firmware_name: FixtureFW
+    firmware_version: '1.0'
+    device_id: fixture-device-id
+    device_type: HDHomeRun
+    device_udn: uuid-fixture-1
+    name: fixture-device
+    port: 1901
+    tuner_count: 3
+proxy:
+  url: http://proxy.example:8080
+  username: fixture-user
+  password: fixture-pass
+proxies:
+- name: vpn
+  url: http://vpn.example:8080
+  username: vpn-user
+  password: vpn-pass
+  direct: false
+  providers:
+  - prov-one
+  inputs:
+  - alpha
+  aliases:
+  - alias-one
+- name: direct-one
+  direct: true
+ipcheck:
+  url: https://ipcheck.example/ip
+library:
+  enabled: true
+  scan_directories:
+  - path: /media/movies
+    name: movies
+    content_type: movie
+    enabled: true
+    recursive: true
+    follow_symlinks: true
+    name_pattern: '{title}'
+  - path: /media/music
+    name: music
+    content_type: music
+    enabled: false
+    recursive: false
+    follow_symlinks: false
+  supported_vod_extensions:
+  - mkv
+  - mp4
+  supported_audio_extensions:
+  - mp3
+  - flac
+  metadata:
+    read_existing:
+      kodi: true
+      jellyfin: true
+      plex: true
+    fallback_to_filename: true
+    formats:
+    - nfo
+  playlist:
+    movie_category: Fixture Movies
+    series_category: Fixture Series
+    music_category: Fixture Music
+  thumbnails:
+    enabled: true
+    width: 321
+    height: 181
+  max_radio_transcodes: 7
+  max_channel_transcodes: 3
+failover_groups:
+  mode: manual
+  match_by: name
+  match_as_ascii: true
+  match_normalize:
+    strip_regex: fixture-.*
+    ignore_tokens:
+    - HD
+    aliases:
+      old: new
+  epg_conflict: ignore
+  name_strip_quality: true
+  keep_members: true
+  policy: priority
+  allow_provider_grace: false
+  start:
+    timeout_secs: 7
+    max_attempts: 3
+  failover:
+    enabled: true
+    no_data_timeout_secs: 7
+    slow_source_pct: 71
+    slow_source_secs: 7
+    max_outage_secs: 777
+    same_source_retries: 2
+    stable_after_secs: 71
+    max_switches: 7
+    max_switches_window_secs: 777
+    audio_language: require
+  circuit:
+    source_failures: 3
+    cooldown_secs: 71
+    cooldown_max_secs: 777
+    input_failures: 4
+    input_window_secs: 777
+  shared_burst_secs: 7
+mcp:
+  enabled: true
+  read_only: false
+  player_tools: write
+  allowed_origins:
+  - https://origin.example
+  max_response_bytes: 7777
+  plugin_tools: true
+plugins:
+  enabled: true
+  directory: fixture-plugins
+  directories:
+  - fixture-dir-a
+  - fixture-dir-b
+  max_total_memory: 513MB
+  max_memory: 129MB
+  max_exec: 6s
+  max_task_exec: 11m
+  stream_header_ttl: 2m
+  max_instances: 5
+  batch_size: 501
+  auto_update_on_boot: true
+  boot_update_budget: 31s
+  repositories:
+  - id: fixture-repo
+    name: Fixture Repo
+    url: https://repo.example/marketplace.json
+    enabled: true
+  - id: second-repo
+    name: Second Repo
+    url: https://repo2.example/marketplace.json
+    enabled: false
+  plugins:
+  - id: demo-plugin
+    enabled: false
+    priority: 101
+    settings:
+      token: fixture-token
+      count: 7
+      enabled: true
+    settings_version: 2
+    update_policy: manual
+  - id: other-plugin
+    enabled: true
+    priority: 102
+    settings:
+      endpoint: https://other.example
+    settings_version: 3
+    update_policy: pinned
+jobs:
+  playlist_update:
+    queue_size: 101
+    history_size: 51
+    max_parallel: 3
+    pending_ttl_secs: 71
+    per_source_limit: 4
+    per_plugin_limit: 6
+    persist_pending: true
+    persist_history: false
+    max_run_secs: 777
+    retry_attempts: 2
+    retry_backoff_secs: 7
+    wait_alert_secs: 71
+  library_scan:
+    queue_size: 102
+    history_size: 52
+    max_parallel: 4
+    pending_ttl_secs: 72
+    per_source_limit: 5
+    per_plugin_limit: 7
+    persist_pending: true
+    persist_history: false
+    max_run_secs: 778
+    retry_attempts: 3
+    retry_backoff_secs: 8
+    wait_alert_secs: 72
+  geoip_update:
+    queue_size: 103
+    history_size: 53
+    max_parallel: 5
+    pending_ttl_secs: 73
+    per_source_limit: 6
+    per_plugin_limit: 8
+    persist_pending: true
+    persist_history: false
+    max_run_secs: 779
+    retry_attempts: 4
+    retry_backoff_secs: 9
+    wait_alert_secs: 73
+  imdb_ratings_update:
+    queue_size: 104
+    history_size: 54
+    max_parallel: 6
+    pending_ttl_secs: 74
+    per_source_limit: 7
+    per_plugin_limit: 9
+    persist_pending: true
+    persist_history: false
+    max_run_secs: 780
+    retry_attempts: 5
+    retry_backoff_secs: 10
+    wait_alert_secs: 74
+  plugin_task:
+    queue_size: 105
+    history_size: 55
+    max_parallel: 7
+    pending_ttl_secs: 75
+    per_source_limit: 8
+    per_plugin_limit: 10
+    persist_pending: true
+    persist_history: false
+    max_run_secs: 781
+    retry_attempts: 6
+    retry_backoff_secs: 11
+    wait_alert_secs: 75
+subsonic:
+  enabled: true
+  legacy_plaintext_auth: true
+  ignored_articles: The|A|An
+  transcoding: false
+  max_transcodes: 5
+  scrobbling:
+    listenbrainz:
+      enabled: true
+      api_url: https://lb.example/api
+    lastfm:
+      enabled: true
+      api_key: fixture-lastfm-key
+      api_secret: fixture-lastfm-secret
+  artist_images:
+    theaudiodb_api_key: fixture-audiodb
+    fanart_api_key: fixture-fanart
+    cache_days: 31
+web_player:
+  max_streams: 11
+  max_conversions: 3
+  progress_filter: Group ~ "Movies"

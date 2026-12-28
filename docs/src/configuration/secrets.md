@@ -51,11 +51,26 @@ Variable names match `[a-zA-Z_][a-zA-Z0-9_]*`.
   ```
 
   This stays valid YAML before and after substitution.
-- **Use only for string fields.** Numbers (`exp_date`, ports, `token_ttl_mins`) and booleans (`enabled`) still belong
-  directly in the file; injecting them through env vars is fragile.
+- **Numbers and booleans work too**, as long as the expanded text parses as the field type, for example an unquoted
+  `port: ${env:PORT}` with `PORT=8901`, or `enabled: ${env:FEATURE_ON}` with `FEATURE_ON=true`.
 - **Not supported in `user.txt`.** Web UI credential files are read directly and must be written on the machine
   (see below).
 - **Also works in CLI paths:** any `--home` / `-c` / `-i` / `-a` argument can be `${env:...}` too.
+
+### Saving in the web UI
+
+Saving `config.yml` or `source.yml` in the web UI (or through a plugin settings, plugin update or marketplace save)
+keeps every `${env:VAR}` reference whose value was not changed: the reference goes back into the file as written,
+even when its entry was reordered or another entry was added or removed, and also in number and boolean fields.
+A value changed in the form is written exactly as entered, so type a new `${env:VAR}` reference to keep a secret out
+of the file; the reference is quoted when the expanded value needs it. Fields that are checked on save
+(`reverse_proxy.rewrite_secret`, the proxy urls and `reverse_proxy.trusted_proxies`) are checked with the reference
+resolved, so a reference can be typed into them as well. Before anything is written, the result is resolved and
+checked against the wanted config; a mismatch refuses the save and leaves the file unchanged.
+
+A secret that an earlier save already wrote in plain text is not turned back into a reference. Replace it by its
+`${env:VAR}` reference by hand, and rotate it if it was ever shared or committed. The setup wizard writes the
+values as entered, so add references after finishing it.
 
 ### `.env` file support
 

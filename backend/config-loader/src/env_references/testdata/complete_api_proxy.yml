@@ -1,0 +1,133 @@
+server:
+- name: default
+  protocol: http
+  host: 127.0.0.1
+  port: '8901'
+  timezone: Europe/Paris
+  message: Welcome fixture
+  path: /fixture/
+- name: external
+  protocol: https
+  host: localhost
+  port: '443'
+  timezone: Europe/Paris
+  message: Welcome external
+user:
+- target: iptv-org
+  credentials:
+  - username: local
+    password: localsecret
+    token: '77417'
+    proxy: reverse
+    server: default
+    epg_timeshift: +1h
+    epg_request_timeshift: -30m
+    exp_date: 1893456000
+    max_connections: 3
+    status: Active
+    output_clusters: live
+    ui_enabled: false
+    comment: fixture user
+    priority: 5
+    soft_connections: 2
+    soft_priority: 6
+    network_access:
+      allowed_countries:
+      - DE
+      - AT
+      allowed_networks:
+      - 10.0.0.0/8
+    plan: family
+    filter: Group = "News"
+    player_features:
+      source_switch: true
+      joinable_streams: true
+      recording: shared
+      recording_quota: 10GB
+      max_concurrent_recordings: 3
+      max_recording_rules: 4
+      free_shared_joins: true
+      max_free_shared_joins: 5
+      watch_progress: true
+      event_stream: true
+      plugin_rpc: true
+      sync: true
+      api_enabled: true
+      private_recordings: true
+      music: true
+      web_player: true
+    subsonic_password: music-secret
+    music_id: fixture-music-id
+    proxy_by_network:
+    - networks:
+      - 192.168.0.0/16
+      proxy: redirect
+    - networks:
+      - 10.0.0.0/8
+      proxy: reverse
+  - username: external
+    password: externalsecret
+    token: '77418'
+    proxy: reverse
+    server: external
+    epg_timeshift: +1h
+    epg_request_timeshift: -30m
+    exp_date: 1893456000
+    max_connections: 3
+    status: Active
+    output_clusters: live
+    ui_enabled: false
+    comment: fixture user
+    priority: 5
+    soft_connections: 2
+    soft_priority: 6
+    network_access:
+      allowed_countries:
+      - DE
+      - AT
+      allowed_networks:
+      - 10.0.0.0/8
+    plan: basic
+    filter: Group = "News"
+    player_features:
+      source_switch: true
+      joinable_streams: true
+      recording: shared
+      recording_quota: 10GB
+      max_concurrent_recordings: 3
+      max_recording_rules: 4
+      free_shared_joins: true
+      max_free_shared_joins: 5
+      watch_progress: true
+      event_stream: true
+      plugin_rpc: true
+      sync: true
+      api_enabled: true
+      private_recordings: true
+      music: true
+      web_player: true
+    subsonic_password: music-secret-2
+    music_id: fixture-music-id-2
+    proxy_by_network:
+    - networks:
+      - 192.168.0.0/16
+      proxy: redirect
+    - networks:
+      - 10.0.0.0/8
+      proxy: reverse
+auth_error_status: 401
+credential_generation:
+  username:
+    segments:
+    - length: 4
+      chars: a-z
+      exclude: x
+    - length: 4
+      chars: A-Z
+  password:
+    length: 9
+    chars: A-Za-z0-9
+    exclude: '9'
+  token:
+    length: 10
+    exclude: O
