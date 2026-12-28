@@ -1093,6 +1093,7 @@ mod tests {
             targets: None,
             plugin: Some("sports".to_string()),
             task: Some("refresh".to_string()),
+            replace_target_contents: false,
         }
     }
 

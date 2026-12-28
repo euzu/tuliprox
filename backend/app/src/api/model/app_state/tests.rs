@@ -99,6 +99,7 @@ fn schedules_changed_detects_task_type_changes() {
         targets: None,
         plugin: None,
         task: None,
+        replace_target_contents: false,
     }];
     let b = vec![ScheduleConfig {
         schedule: "0 0 3 * * * *".to_string(),
@@ -107,7 +108,23 @@ fn schedules_changed_detects_task_type_changes() {
         targets: None,
         plugin: None,
         task: None,
+        replace_target_contents: false,
     }];
+    assert!(schedules_changed(&a, &b));
+}
+
+#[test]
+fn schedules_changed_detects_replace_target_contents_changes() {
+    let a = vec![ScheduleConfig {
+        schedule: "0 0 3 * * * *".to_string(),
+        task_type: ScheduleTaskType::PlaylistUpdate,
+        epg_sources: None,
+        targets: None,
+        plugin: None,
+        task: None,
+        replace_target_contents: false,
+    }];
+    let b = vec![ScheduleConfig { replace_target_contents: true, ..a[0].clone() }];
     assert!(schedules_changed(&a, &b));
 }
 
@@ -121,6 +138,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
             targets: None,
             plugin: None,
             task: None,
+            replace_target_contents: false,
         },
         ScheduleConfig {
             schedule: "0 0 8 * * * *".to_string(),
@@ -129,6 +147,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
             targets: Some(vec!["a".to_string(), "b".to_string()]),
             plugin: None,
             task: None,
+            replace_target_contents: true,
         },
     ];
     let b = vec![
@@ -139,6 +158,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
             targets: Some(vec!["b".to_string(), "a".to_string()]),
             plugin: None,
             task: None,
+            replace_target_contents: true,
         },
         ScheduleConfig {
             schedule: "0 0 3 * * * *".to_string(),
@@ -147,6 +167,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
             targets: None,
             plugin: None,
             task: None,
+            replace_target_contents: false,
         },
     ];
     assert!(!schedules_changed(&a, &b));

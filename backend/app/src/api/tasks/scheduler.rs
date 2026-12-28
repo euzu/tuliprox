@@ -91,6 +91,8 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
             ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => {
                 let epg_refresh = (task_type == ScheduleTaskType::EpgUpdate)
                     .then(|| EpgRefresh { sources: schedule.epg_sources.clone().filter(|names| !names.is_empty()) });
+                let replace_target_contents =
+                    task_type == ScheduleTaskType::PlaylistUpdate && schedule.replace_target_contents;
                 // Each fire queues one job. A fire while this schedule's previous
                 // job still waits folds into it, so slow updates never pile up.
                 tokio::spawn(async move {
@@ -100,6 +102,7 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
                         &app_state_clone,
                         schedule_target_names,
                         epg_refresh,
+                        replace_target_contents,
                     )
                     .await;
                 });
@@ -127,6 +130,7 @@ async fn start_playlist_trigger(
     app_state: &Arc<AppState>,
     schedule_target_names: Option<Vec<String>>,
     epg_refresh: Option<EpgRefresh>,
+    replace_target_contents: bool,
 ) {
     match Schedule::from_str(expression) {
         Ok(schedule) => loop {
@@ -135,7 +139,13 @@ async fn start_playlist_trigger(
                     biased;
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
-                        queue_scheduled_playlist_update(app_state, expression, schedule_target_names.clone(), epg_refresh.clone());
+                        queue_scheduled_playlist_update(
+                            app_state,
+                            expression,
+                            schedule_target_names.clone(),
+                            epg_refresh.clone(),
+                            replace_target_contents,
+                        );
                     }
                 }
             }
@@ -149,11 +159,13 @@ fn queue_scheduled_playlist_update(
     expression: &str,
     targets: Option<Vec<String>>,
     epg_refresh: Option<EpgRefresh>,
+    replace_target_contents: bool,
 ) {
     let task_type = if epg_refresh.is_some() { ScheduleTaskType::EpgUpdate } else { ScheduleTaskType::PlaylistUpdate };
     let mut job = PlaylistUpdateJob::new(Arc::clone(&app_state.playlist_updates.forced_targets.load()));
     job.resolve_on_start = Some(ScheduleTargets(targets));
     job.epg_refresh = epg_refresh;
+    job.replace_target_contents = replace_target_contents;
     let source = JobSourceDto::with_id(JobSourceKind::Schedule, expression);
     match app_state.playlist_updates.queue.submit(source, job) {
         Ok(accepted) if accepted.merged => {
@@ -523,5 +535,27 @@ mod tests {
         let next = next_schedule_run(&schedule, &now).expect("next run");
         assert!(next > now, "next run {next} must not lie before {now}");
         assert_eq!(next.with_timezone(&chrono::Utc).to_rfc3339(), "2026-10-25T01:45:00+00:00");
+    }
+
+    #[tokio::test]
+    async fn scheduled_playlist_update_passes_replace_target_contents_and_keeps_normal_input_policy() {
+        use super::queue_scheduled_playlist_update;
+        use crate::model::Config;
+        use tokio::sync::mpsc;
+
+        let (sender, mut receiver) = mpsc::channel(4);
+        let app_state = crate::api::model::create_test_app_state_with_manual_update_sender(Config::default(), sender);
+
+        queue_scheduled_playlist_update(&app_state, "0 0 8 * * * *", Some(vec!["alpha".to_string()]), None, true);
+        let replacing = receiver.try_recv().expect("replacing job queued");
+        assert!(replacing.replace_target_contents);
+        assert_eq!(replacing.input_action, None);
+        assert_eq!(replacing.resolve_on_start, Some(super::ScheduleTargets(Some(vec!["alpha".to_string()]))));
+
+        queue_scheduled_playlist_update(&app_state, "0 0 9 * * * *", None, None, false);
+        let ordinary = receiver.try_recv().expect("ordinary job queued");
+        assert!(!ordinary.replace_target_contents);
+        assert_eq!(ordinary.input_action, None);
+        assert_eq!(ordinary.resolve_on_start, Some(super::ScheduleTargets(None)));
     }
 }

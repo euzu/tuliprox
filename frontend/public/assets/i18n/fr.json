@@ -915,7 +915,8 @@
       "TYPE": "Type de tâche à exécuter à l'heure planifiée (par ex. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Plugin installé qui possède la tâche planifiée.",
       "PLUGIN_TASK": "Tâche déclarée dans le manifeste du plugin sélectionné à exécuter selon la planification.",
-      "EPG_SOURCES": "Sources EPG nommées (`epg_sources` dans source.yml) à télécharger selon la planification. Sans sélection, toutes les sources EPG sont téléchargées, y compris les sources avec leur propre URL dans une entrée. Avec une sélection, seules les sources nommées sont téléchargées, plus tout guide jamais stocké, nommé ou non, car la cible le perdrait sinon."
+      "EPG_SOURCES": "Sources EPG nommées (`epg_sources` dans source.yml) à télécharger selon la planification. Sans sélection, toutes les sources EPG sont téléchargées, y compris les sources avec leur propre URL dans une entrée. Avec une sélection, seules les sources nommées sont téléchargées, plus tout guide jamais stocké, nommé ou non, car la cible le perdrait sinon.",
+      "REPLACE_TARGET_CONTENTS": "Disponible uniquement pour PlaylistUpdate. Remplace toutes les sorties de chaque cible après une mise à jour réussie, y compris en publiant un résultat vide lorsque toutes les entrées de cette cible sont désactivées. Une entrée activée qui échoue ne vide jamais une cible."
     },
     "STAGED_INPUT": {
       "HEADERS": "En-têtes HTTP personnalisés envoyés lors de la récupération de cette configuration intermédiaire.",
@@ -4003,6 +4004,9 @@
       "FAIL": "La mise à jour de la playlist a échoué !",
       "FORCE_CONFIRM": "L'entrée sera rechargée indépendamment de son cache. La qualité de mise à jour configurée est contournée pour cette exécution. Un résultat vide techniquement réussi du fournisseur peut vider les clusters sélectionnés. Les données existantes restent actives après des erreurs réseau, d'analyse, de persistance ou de publication.",
       "FORCE_REPLACE_CONFIRM": "L'entrée sera rechargée sans son cache. La qualité de mise à jour configurée est contournée pour cette exécution. Après une mise à jour réussie, toutes les sorties des cibles sélectionnées seront remplacées. Un résultat vide réussi peut vider complètement ces cibles. Les données existantes restent actives si la mise à jour ou la publication échoue.",
+      "DISABLED_REPLACE_CONFIRM": "Toutes les entrées des cibles sélectionnées sont désactivées. Le remplacement du contenu des cibles videra toutes leurs sorties, et chaque cible restera vide jusqu'à ce qu'une entrée soit de nouveau active.",
+      "DISABLED_REPLACE_DESCRIPTION": "Vider toutes les sorties des cibles sélectionnées dont toutes les entrées sont désactivées. Rien n'est téléchargé.",
+      "DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT": "Aucune cible sélectionnable n'a toutes ses entrées désactivées. Les cibles ayant une entrée active ne peuvent être remplacées que depuis une entrée activée.",
       "IDENTICAL_POPULATION": "Population identique",
       "INPUT_ACCEPTED": "{action} démarré pour {input}.",
       "INPUT_BUSY": "Une autre mise à jour est déjà en cours ou en file d'attente. {action} pour {input} n'a pas été démarré.",

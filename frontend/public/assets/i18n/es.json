@@ -907,7 +907,8 @@
       "TYPE": "El tipo de tarea a realizar en el momento programado (p. ej. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Complemento instalado al que pertenece la tarea programada.",
       "PLUGIN_TASK": "Tarea declarada en el manifiesto del complemento seleccionado.",
-      "EPG_SOURCES": "Fuentes EPG con nombre (`epg_sources` en source.yml) para descargar según lo programado. Sin selección se descargan todas las fuentes EPG, incluidas las fuentes con su propia URL en una entrada. Con selección solo se descargan las fuentes con nombre, más cualquier guía que nunca se haya almacenado, con nombre o sin él, porque el destino la perdería en caso contrario."
+      "EPG_SOURCES": "Fuentes EPG con nombre (`epg_sources` en source.yml) para descargar según lo programado. Sin selección se descargan todas las fuentes EPG, incluidas las fuentes con su propia URL en una entrada. Con selección solo se descargan las fuentes con nombre, más cualquier guía que nunca se haya almacenado, con nombre o sin él, porque el destino la perdería en caso contrario.",
+      "REPLACE_TARGET_CONTENTS": "Disponible solo para PlaylistUpdate. Reemplaza todas las salidas de cada destino tras una actualización correcta, incluso publicando un resultado vacío cuando todas las entradas de ese destino están desactivadas. Una entrada activada que falla nunca vacía un destino."
     },
     "STAGED_INPUT": {
       "HEADERS": "Cabeceras HTTP personalizadas enviadas al obtener esta configuración por etapas.",
@@ -3995,6 +3996,9 @@
       "FAIL": "¡La actualización de la lista de reproducción falló!",
       "FORCE_CONFIRM": "La entrada se recargará sin tener en cuenta su caché. La calidad de actualización configurada se omite en esta ejecución. Un resultado vacío del proveedor que sea técnicamente correcto puede vaciar los clústeres seleccionados. Los datos existentes siguen activos ante errores de red, de análisis, de guardado o de publicación.",
       "FORCE_REPLACE_CONFIRM": "La entrada se volverá a cargar sin usar la caché. En esta ejecución se omite la comprobación de calidad configurada. Tras una actualización correcta, se reemplazarán todas las salidas de los destinos seleccionados. Un resultado vacío correcto puede vaciar por completo esos destinos. Los datos existentes siguen activos si falla la actualización o la publicación.",
+      "DISABLED_REPLACE_CONFIRM": "Todas las entradas de los destinos seleccionados están desactivadas. Reemplazar el contenido de los destinos vaciará todas sus salidas y cada destino permanecerá vacío hasta que haya una entrada activa de nuevo.",
+      "DISABLED_REPLACE_DESCRIPTION": "Vaciar todas las salidas de los destinos seleccionados cuyas entradas estén todas desactivadas. No se descarga nada.",
+      "DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT": "Ningún destino seleccionable tiene todas sus entradas desactivadas. Los destinos con una entrada activa solo se pueden reemplazar desde una entrada activada.",
       "IDENTICAL_POPULATION": "Contenido idéntico",
       "INPUT_ACCEPTED": "{action} iniciado para {input}.",
       "INPUT_BUSY": "Ya hay otra actualización en curso o en cola. {action} para {input} no se ha iniciado.",

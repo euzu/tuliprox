@@ -126,6 +126,11 @@ impl ConfigDto {
         if self.web_player.as_ref().is_some_and(crate::model::WebPlayerConfigDto::is_empty) {
             self.web_player = None;
         }
+        if let Some(schedules) = &self.schedules {
+            for schedule in schedules {
+                schedule.prepare()?;
+            }
+        }
 
         Ok(())
     }

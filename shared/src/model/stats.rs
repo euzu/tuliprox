@@ -145,7 +145,7 @@ pub struct SourceStats {
 
 impl SourceStats {
     pub fn try_new(inputs: Vec<InputStats>, targets: Vec<TargetStats>) -> Option<Self> {
-        if inputs.is_empty() || targets.is_empty() {
+        if targets.is_empty() {
             None
         } else {
             Some(Self { inputs, targets })

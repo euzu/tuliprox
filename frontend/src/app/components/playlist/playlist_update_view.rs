@@ -468,7 +468,7 @@ pub fn PlaylistUpdateView() -> Html {
                                     connection_context: request_connection_context,
                                     run_id,
                                     input_ids,
-                                    refresh_policy: InputRefreshPolicy::NORMAL,
+                                    refresh_policy: Some(InputRefreshPolicy::NORMAL),
                                 },
                             ));
                         }
@@ -841,7 +841,7 @@ mod tests {
             connection_context: context,
             run_id: "mixed".into(),
             input_ids: scope.visible_input_ids,
-            refresh_policy: InputRefreshPolicy::NORMAL,
+            refresh_policy: Some(InputRefreshPolicy::NORMAL),
         }));
         for (input_id, outcome, message) in [
             (41, PlaylistUpdateState::Success, "M3U completed"),
@@ -903,7 +903,7 @@ mod tests {
                 connection_context: context,
                 run_id: "r2".into(),
                 input_ids: vec![41],
-                refresh_policy: InputRefreshPolicy::NORMAL,
+                refresh_policy: Some(InputRefreshPolicy::NORMAL),
             }));
             state = reduce_event(
                 state,
@@ -954,7 +954,7 @@ mod tests {
                 connection_context: context,
                 run_id: "r1".into(),
                 input_ids: vec![41],
-                refresh_policy: InputRefreshPolicy::NORMAL,
+                refresh_policy: Some(InputRefreshPolicy::NORMAL),
             }));
             state = reduce_event(
                 state,
@@ -1041,7 +1041,7 @@ mod tests {
             connection_context: runtime_b,
             run_id: r2.clone(),
             input_ids: vec![7],
-            refresh_policy: InputRefreshPolicy::NORMAL,
+            refresh_policy: Some(InputRefreshPolicy::NORMAL),
         }));
         let state = reduce_event(
             state,
@@ -1080,7 +1080,7 @@ mod tests {
             connection_context: runtime_a,
             run_id: r1.clone(),
             input_ids: vec![7],
-            refresh_policy: InputRefreshPolicy::NORMAL,
+            refresh_policy: Some(InputRefreshPolicy::NORMAL),
         }));
         let state = reduce_event(
             state,

@@ -146,6 +146,16 @@ pub(super) async fn playlist_update(
     }
 }
 
+fn target_has_enabled_input(sources: &SourcesConfig, target_id: u16) -> bool {
+    sources.sources.iter().any(|source| {
+        source.targets.iter().any(|target| target.id == target_id)
+            && source
+                .inputs
+                .iter()
+                .any(|input_name| sources.get_input_by_name(input_name).is_some_and(|input| input.enabled))
+    })
+}
+
 pub(in crate::api) fn resolve_manual_playlist_update_targets(
     sources: &SourcesConfig,
     request: &PlaylistUpdateRequestDto,
@@ -156,7 +166,7 @@ pub(in crate::api) fn resolve_manual_playlist_update_targets(
         if request.target_ids.as_ref().is_none_or(Vec::is_empty) {
             return Err(TuliproxError::ConfigSource("Replacing target contents requires explicit target IDs"));
         }
-        if !matches!(manual_action.map(|manual| manual.action), Some(InputUpdateAction::Provider(_))) {
+        if manual_action.is_some_and(|manual| !matches!(manual.action, InputUpdateAction::Provider(_))) {
             return Err(TuliproxError::ConfigSource("Replacing target contents requires a provider update policy"));
         }
     }
@@ -209,6 +219,12 @@ pub(in crate::api) fn resolve_manual_playlist_update_targets(
         if request.replace_target_contents && !target.enabled {
             return Err(TuliproxError::ConfigSource(format!(
                 "Target '{}' must be active to replace its contents",
+                target.name
+            )));
+        }
+        if request.replace_target_contents && manual_input.is_none() && target_has_enabled_input(sources, *target_id) {
+            return Err(TuliproxError::ConfigSource(format!(
+                "Target '{}' has an enabled input; replacing target contents requires a provider update policy",
                 target.name
             )));
         }
