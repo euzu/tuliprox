@@ -80,6 +80,42 @@ const tp: Tuliprox = window.tuliprox;
 `test/usage.ts` in this package touches every member of `Tuliprox` and every
 message type.
 
+## UI kit
+
+The server also delivers a UI kit for frame pages, next to the bridge:
+`_sdk/ui.css` (the web UI component styles for a frame, with the theme of
+the app) and `_sdk/ui.js` (custom elements in the light DOM that render the
+web UI class names), plus the font at `_sdk/montserrat-regular.woff`. Load
+them like the bridge:
+
+```html
+<link rel="stylesheet" href="_sdk/ui.css" />
+<script src="_sdk/bridge.js"></script>
+<script src="_sdk/ui.js"></script>
+<script src="menu.js"></script>
+```
+
+The script defines `tp-button`, `tp-icon-button`, `tp-checkbox`, `tp-input`,
+`tp-select`, `tp-table`, `tp-card`, `tp-tabs` and `tp-dialog`, and
+`window.tuliproxUi` with `registerIcon(name, {viewBox, path})` for page icons
+on top of the built-in set (`BuiltinIconName` in `index.d.ts`). Element
+names, attribute names, property names and event names are stable across
+server versions. This package types every element (`TpButtonElement` and so
+on, also in `HTMLElementTagNameMap`, so `document.createElement("tp-input")`
+returns the right type) and `TuliproxUi`.
+
+```ts
+const input = document.createElement("tp-input");
+input.label = "Search";
+input.value = "";
+const select = document.createElement("tp-select");
+select.options = [{ value: "a", label: "Alpha" }];
+select.addEventListener("change", () => apply(select.value));
+```
+
+See the UI kit section of the Custom UI page in the tuliprox documentation
+for the full element, attribute, property and event list.
+
 ## Version policy
 
 The package version follows the host ABI:

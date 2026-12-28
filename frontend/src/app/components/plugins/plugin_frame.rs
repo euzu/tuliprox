@@ -61,7 +61,7 @@ const COLOR_SCHEME_TOKEN: &str = "--color-scheme";
 /// The CSS custom properties a frame receives as its theme. A fixed list: the
 /// frame sees the semantic tokens it needs to match the app, not the whole
 /// computed style.
-pub const THEME_TOKENS: [&str; 41] = [
+pub const THEME_TOKENS: [&str; 66] = [
     "--theme-brand-page",
     "--theme-brand-surface",
     "--theme-brand-surface-soft",
@@ -103,6 +103,32 @@ pub const THEME_TOKENS: [&str; 41] = [
     "--font-size-sm",
     "--font-size-norm",
     "--border-radius",
+    // Tones the plugin UI kit (plugin_ui.scss) needs beyond the brand aliases.
+    "--theme-text-card",
+    "--theme-text-disabled",
+    "--theme-text-disabled-surface",
+    "--theme-text-disabled-border",
+    "--theme-primary-text",
+    "--theme-border-popup",
+    "--theme-backdrop",
+    "--theme-backdrop-strong",
+    "--theme-shadow-popup",
+    "--theme-primary-hover-soft",
+    "--theme-primary-active-soft",
+    "--theme-secondary-soft",
+    "--theme-secondary-hover",
+    "--theme-secondary-border",
+    "--theme-accent-soft",
+    "--theme-accent-soft-hover",
+    "--theme-accent-border",
+    "--theme-accent-text",
+    "--theme-accent-text-soft",
+    "--theme-success-solid",
+    "--theme-success-bright",
+    "--theme-danger-strong",
+    "--theme-chip-container-text",
+    "--theme-text-menu-warn",
+    "--theme-text-menu-warn-strong",
 ];
 
 // ---------------------------------------------------------------------------
@@ -893,10 +919,19 @@ mod tests {
     fn the_theme_allowlist_is_a_fixed_list_of_theme_properties() {
         let unique: BTreeSet<&str> = THEME_TOKENS.iter().copied().collect();
         assert_eq!(unique.len(), THEME_TOKENS.len(), "no duplicates");
-        let scss = include_str!("../../../../scss/_theme.scss");
+        let mut scss = include_str!("../../../../scss/_theme.scss").to_owned();
+        scss.push_str(include_str!("../../../../scss/_sizes.scss"));
+        let themes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scss/themes");
+        if let Ok(entries) = std::fs::read_dir(&themes_dir) {
+            for entry in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    scss.push_str(&text);
+                }
+            }
+        }
         for name in THEME_TOKENS {
             assert!(name.starts_with("--"), "{name}");
-            assert!(scss.contains(&format!("{name}:")), "{name} is not defined in _theme.scss");
+            assert!(scss.contains(&format!("{name}:")), "{name} is not defined in the theme styles");
         }
     }
 

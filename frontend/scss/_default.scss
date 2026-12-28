@@ -1,5 +1,8 @@
 @use "./size" as size;
 
+// Pages of plugins keep the look of their own headings, lists and texts.
+$plain-elements: true !default;
+
 @keyframes tp__pulse-bg {
   0% {
     background-color: var(--pulse-color-1);
@@ -56,9 +59,11 @@
   }
 }
 
-h1 {
-  font-size: var(--font-size-xl);
-  font-weight: bold;
+@if $plain-elements {
+  h1 {
+    font-size: var(--font-size-xl);
+    font-weight: bold;
+  }
 }
 
 button {
@@ -83,12 +88,14 @@ select option {
   border-color: var(--popup-border-color);
 }
 
-:not(input[type="text"]) {
-  caret-color: transparent;
-}
+@if $plain-elements {
+  :not(input[type="text"]) {
+    caret-color: transparent;
+  }
 
-input[type="text"] {
-  caret-color: auto;
+  input[type="text"] {
+    caret-color: auto;
+  }
 }
 
 option {
@@ -117,15 +124,17 @@ option {
   width: 1.3rem;
 }
 
-ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  background: transparent;
-}
+@if $plain-elements {
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    background: transparent;
+  }
 
-li {
-  background: transparent;
+  li {
+    background: transparent;
+  }
 }
 
 .tp__full-width {

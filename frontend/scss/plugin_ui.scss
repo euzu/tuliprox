@@ -1,0 +1,216 @@
+// Styles for plugin frame pages, served by the server as _sdk/ui.css.
+// The component rules are the web UI rules. The bridge sets the theme
+// variables of plugin_frame.rs (THEME_TOKENS) on the root element; the
+// mapping below gives the component rules the semantic variables they use
+// in the web UI, following _theme.scss.
+@use "sizes";
+@use "default" with (
+  $plain-elements: false
+);
+@use "app/components/text_button";
+@use "app/components/icon_button";
+@use "app/components/input" with (
+  $field-selector: ":where(.tp__input, .tp__popup-menu) input:not([type=checkbox], [type=radio])"
+);
+@use "app/components/checkbox";
+@use "app/components/select";
+@use "app/components/menu_item";
+@use "app/components/drop_down_icon_button";
+@use "app/components/popup_menu";
+@use "app/components/table";
+@use "app/components/card";
+@use "app/components/tabset";
+@use "app/components/custom_dialog";
+@use "app/components/dialog";
+
+@font-face {
+  font-family: "Montserrat";
+  font-style: normal;
+  font-weight: normal;
+  src: local("Montserrat"), url("montserrat-regular.woff") format("woff");
+}
+
+:root {
+  --text-color: var(--theme-brand-text);
+  --modest-text-color: var(--theme-brand-text-muted);
+  --menu-icon-color: var(--theme-brand-text-muted);
+  --card-color: var(--theme-text-card);
+  --menu-item-hover-color: var(--theme-brand-text);
+  --menu-text-color: var(--theme-brand-text-menu);
+  --menu-item-hover-background-color: var(--theme-primary-hover-soft);
+  --icon-button-color: var(--theme-brand-text);
+  --icon-button-hover-color: var(--theme-brand-text);
+  --icon-button-hover-background-color: var(--theme-primary-hover-soft);
+  --toggle-switch-toggle-color: var(--theme-brand-text-inverse);
+  --toggle-switch-on-background-color: var(--theme-success-solid);
+  --popup-color: var(--theme-brand-text);
+  --popup-background-color: var(--theme-brand-surface);
+  --popup-border-color: var(--theme-border-popup);
+  --popup-shadow: var(--theme-shadow-popup);
+  --hint-color: var(--theme-brand-text-soft);
+  --border-color: var(--theme-brand-border);
+  --input-border-color: var(--theme-brand-border);
+  --input-focus-border-color: var(--theme-brand-border-focus);
+  --input-background-color: var(--theme-brand-surface-input);
+  --input-autofill-background-color: transparent;
+  --card-background-color: var(--theme-brand-surface);
+  --tag-color: var(--theme-text-card);
+  --attention-color: var(--theme-brand-danger);
+  --warn-color: var(--theme-brand-warning);
+  --active-color: var(--theme-success-bright);
+  --error-color: var(--theme-brand-danger);
+  --theme-text: var(--theme-brand-text);
+  --theme-surface-soft: var(--theme-brand-surface-soft);
+  --text-button-background-color: var(--theme-brand-surface-menu);
+  --text-button-color: var(--theme-brand-text-menu);
+  --text-button-hover-color: var(--theme-brand-text);
+  --text-button-hover-background-color: var(--theme-brand-primary-hover);
+  --text-button-border-color: var(--theme-brand-primary-soft);
+  --text-button-primary-background-color: var(--theme-brand-primary);
+  --text-button-primary-color: var(--theme-primary-text);
+  --text-button-primary-hover-background-color: var(--theme-brand-primary-hover-strong);
+  --text-button-primary-hover-color: var(--theme-brand-text-inverse);
+  --text-button-primary-border-color: var(--theme-brand-primary-border);
+  --text-button-secondary-background-color: var(--theme-secondary-soft);
+  --text-button-secondary-color: color-mix(in srgb, var(--theme-danger-strong) 62%, var(--theme-brand-text));
+  --text-button-secondary-hover-background-color: var(--theme-secondary-hover);
+  --text-button-secondary-hover-color: color-mix(in srgb, var(--theme-danger-strong) 40%, var(--theme-brand-text));
+  --text-button-secondary-border-color: var(--theme-secondary-border);
+  --text-button-tertiary-background-color: var(--theme-accent-soft);
+  --text-button-tertiary-color: var(--theme-accent-text);
+  --text-button-tertiary-hover-background-color: var(--theme-accent-soft-hover);
+  --text-button-tertiary-hover-color: var(--theme-accent-text-soft);
+  --text-button-tertiary-border-color: var(--theme-accent-border);
+  --text-button-active-background-color: light-dark(
+    color-mix(in srgb, var(--theme-brand-positive) 20%, transparent),
+    color-mix(in srgb, var(--theme-brand-positive) 22%, transparent)
+  );
+  --text-button-active-color: color-mix(in srgb, var(--theme-brand-positive) 25%, var(--theme-brand-text));
+  --text-button-active-hover-background-color: var(--theme-brand-positive-soft);
+  --text-button-active-hover-color: color-mix(
+    in srgb,
+    var(--theme-brand-positive-title) 45%,
+    var(--theme-brand-text)
+  );
+  --text-button-active-border-color: var(--theme-brand-positive-border);
+  --text-button-disabled-background-color: var(--theme-text-disabled-surface);
+  --text-button-disabled-color: var(--theme-text-disabled);
+  --text-button-disabled-border-color: var(--theme-text-disabled-border);
+  --table-header-background-color: var(--theme-brand-surface-table);
+  --table-alternate-background-color: var(--theme-brand-surface-toolbar);
+  --tab-active-border-color: var(--theme-brand-primary-tab-border);
+  --segment-track-background-color: light-dark(
+    color-mix(in srgb, var(--theme-brand-text) 10%, var(--theme-brand-page)),
+    color-mix(in srgb, var(--theme-brand-text) 40%, var(--theme-brand-page))
+  );
+  --playlist-stats-link-color: var(--theme-chip-container-text);
+  --menu-button-warn-color: var(--theme-text-menu-warn);
+  --menu-button-warn-hover-color: var(--theme-text-menu-warn-strong);
+  --custom-dialog-backdrop-color: var(--theme-backdrop-strong);
+  --dialog-backdrop-color: var(--theme-backdrop);
+  --scrollbar-width: 6px;
+  --scrollbar-handle-color: color-mix(in srgb, var(--theme-brand-text-muted) 35%, transparent);
+  --scrollbar-handle-hover-color: color-mix(in srgb, var(--theme-brand-text-muted) 70%, transparent);
+  --pulse-color-1: var(--theme-brand-text-muted);
+  --pulse-color-2: var(--theme-brand-surface);
+  --z-index-menu: 1200;
+  --z-index-overlay: 1000;
+
+  // Layout variables that scripts set on individual elements. The defaults
+  // keep every rule valid before a script positions an element.
+  --popup-top: 0px;
+  --popup-left: 0px;
+  --popup-anchor-width: auto;
+  --table-header-size: 0px;
+  --table-columns-top: 0px;
+  --table-columns-left: auto;
+  --table-columns-inline-end: 0px;
+  --table-columns-max-width: 100vw;
+  --table-columns-max-height: 100dvh;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+
+body {
+  color: var(--text-color);
+  font-family: "Montserrat", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: var(--font-size-base);
+  line-height: 1.45;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+// Rules with a display value would show hidden elements and a closed dialog.
+[hidden],
+dialog:not([open]) {
+  display: none !important;
+}
+
+tp-button button:disabled,
+tp-icon-button button:disabled,
+tp-input[disabled] .tp__input-wrapper,
+tp-select[disabled] .tp__select-wrapper,
+tp-checkbox[disabled] .tp__checkbox {
+  opacity: 0.5;
+  filter: grayscale(1);
+  cursor: not-allowed;
+}
+
+tp-button,
+tp-icon-button,
+tp-checkbox {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+tp-input,
+tp-select,
+tp-table,
+tp-dialog {
+  display: block;
+  min-width: 0;
+}
+
+tp-checkbox .tp__checkbox {
+  gap: var(--gap-default);
+}
+
+// The list is a popover; the browser would center it.
+.tp__popup-menu[popover] {
+  margin: 0;
+  right: auto;
+  bottom: auto;
+}
+
+.tp__input--error .tp__select-wrapper {
+  border-color: var(--error-color);
+}
+
+// The web UI puts the label of a select in a form field.
+.tp__select > label {
+  color: var(--modest-text-color);
+  font-weight: bold;
+  font-size: var(--font-size-norm);
+}
+
+// The select reads its options from child option elements and renders its
+// own list; the elements themselves stay in the document but out of sight.
+tp-select > option {
+  display: none;
+}
