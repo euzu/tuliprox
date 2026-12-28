@@ -159,7 +159,7 @@ trunk-build: trunk ## Build the debug Web UI
 trunk-build-release: mdbook trunk ## Build the optimized Web UI with documentation
 	@echo "==> Building the Web UI (release)"
 	@wasm_tools_bin="$$(./bin/install_wasm_tools.sh)" && \
-		PATH="$$wasm_tools_bin:$(CARGO_BIN_DIR):$$PATH" ./bin/build_fe.sh release
+		TRUNK="$(TRUNK)" PATH="$$wasm_tools_bin:$(CARGO_BIN_DIR):$$PATH" ./bin/build_fe.sh release
 
 .PHONY: run-fe
 run-fe: ## Run frontend development server with Trunk
