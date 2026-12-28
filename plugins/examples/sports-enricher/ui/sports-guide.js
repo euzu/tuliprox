@@ -33,7 +33,7 @@
   function renderLeagues() {
     var select = $('league');
     var options = [{ value: '', label: tuliprox.t('guide.all_leagues') }];
-    view.leagues.forEach(function (league) {
+    (view ? view.leagues : []).forEach(function (league) {
       options.push({ value: league.id, label: league.name });
     });
     // A poll rebuilds the list: setting options again would close an open
@@ -83,13 +83,14 @@
   function fail(error) { message(tuliprox.t('guide.error', { error: error }), true); }
 
   renderStatic();
+  renderLeagues();
   $('league').addEventListener('change', function () { if (view) { renderRows(); tuliprox.resize(); } });
   $('reload').addEventListener('click', function () { if (watcher) watcher.reload(); });
   watcher = c.watch({ limit: 100 }, render, fail, { toast: true });
   tuliprox.on('locale', function () {
     renderStatic();
     leagueKey = null;
-    if (view) render(view);
+    if (view) render(view); else renderLeagues();
     tuliprox.resize();
   });
   tuliprox.on('theme', function () { tuliprox.resize(); });

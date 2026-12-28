@@ -133,7 +133,7 @@ function bridgeStub(config) {
   var listeners = { init: [], locale: [], theme: [], context: [] };
   window.__rpcCalls = [];
   window.__toasts = [];
-  window.__rpcMode = 'full';
+  window.__rpcMode = new URLSearchParams(location.search).get('mode') || 'full';
   window.__fakeLocale = function (locale, strings, dir) {
     state.locale = locale; state.strings = strings; state.dir = dir;
     document.documentElement.setAttribute('lang', locale);
@@ -388,6 +388,12 @@ async function checkGuide(page, server) {
   await clickHostButton(page, 'reload');
   await waitText(page, '#body', 'Lakers vs Celtics');
   checkClean(page, server, snap, 'sports guide');
+
+  // The first load fails: the league list still names its empty choice.
+  await goto(page, server, `${server.url}${URLS.guide}?mode=error`);
+  await until('the guide shows the error', () => page.run(`!document.getElementById('message').hidden`));
+  const shown = await page.run(`document.querySelector('#league .tp__select__selected').textContent`);
+  check(shown === 'All leagues', `sports guide: a failed first load shows All leagues, got ${shown}`);
 }
 
 async function checkTile(page, server) {
