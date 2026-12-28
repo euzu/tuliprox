@@ -486,15 +486,22 @@ fn keep_env_list(
             }
         } else {
             path.push("*".to_string());
-            keep_env_references_inner(
-                target_item,
-                raw_item,
-                Some(resolved_item),
-                Some(wanted_item),
-                &[],
-                path,
-                renames,
-            );
+            // Parts of a source can move to any other source, so all of them are searched. Its own entry comes
+            // last, so its reference wins when both hold the same value.
+            let is_source = wanted_item.get("targets").is_some();
+            let others = (0..resolved.len()).filter(|index| is_source && *index != resolved_index);
+            for index in others.chain([resolved_index]) {
+                let Some(raw_item) = raw.get(index) else { continue };
+                keep_env_references_inner(
+                    target_item,
+                    raw_item,
+                    Some(&resolved[index]),
+                    Some(wanted_item),
+                    &[],
+                    path,
+                    renames,
+                );
+            }
             path.pop();
         }
     }

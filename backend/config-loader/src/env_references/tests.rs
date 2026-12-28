@@ -655,24 +655,48 @@ async fn swapped_sources_with_the_same_key_value_keep_their_own_reference() {
     assert_eq!(second, "${env:SAME_TRAKT_A}", "{text}");
 }
 
-#[tokio::test]
-async fn exchanged_target_names_leave_the_references_with_their_inputs() {
-    std::env::set_var("NAMES_TRAKT_A", "trakt-a-secret");
-    std::env::set_var("NAMES_TRAKT_B", "trakt-b-secret");
-    let yaml = two_trakt_sources_yaml("${env:NAMES_TRAKT_A}", "${env:NAMES_TRAKT_B}");
+/// Edits the two sources and saves; the written keys must be the references `keys` in this order.
+async fn check_edited_sources(prefix: &str, edit: fn(&mut SourcesConfigDto), keys: [&str; 2]) {
+    let names = [format!("{prefix}_A"), format!("{prefix}_B")];
+    std::env::set_var(&names[0], "trakt-a-secret");
+    std::env::set_var(&names[1], "trakt-b-secret");
+    let yaml = two_trakt_sources_yaml(&format!("${{env:{}}}", names[0]), &format!("${{env:{}}}", names[1]));
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_file(&dir, "source.yml", &yaml).await;
     let mut wanted = resolved_trakt_sources(&yaml);
-    wanted.sources[0].targets[0].name = "second".to_string();
-    wanted.sources[1].targets[0].name = "first".to_string();
+    edit(&mut wanted);
     crate::save_sources_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted, None)
         .await
         .expect("save");
     let text = tokio::fs::read_to_string(&file).await.expect("saved file");
     let saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
-    let key = |index: usize| &saved["sources"][index]["targets"][0]["curation"]["trakt"]["api"]["api_key"];
-    assert_eq!(key(0), "${env:NAMES_TRAKT_A}", "{text}");
-    assert_eq!(key(1), "${env:NAMES_TRAKT_B}", "{text}");
-    std::env::remove_var("NAMES_TRAKT_A");
-    std::env::remove_var("NAMES_TRAKT_B");
+    for (index, key) in keys.iter().enumerate() {
+        let written = &saved["sources"][index]["targets"][0]["curation"]["trakt"]["api"]["api_key"];
+        assert_eq!(written, &format!("${{env:{prefix}_{key}}}"), "source {index}: {text}");
+    }
+    for name in &names {
+        std::env::remove_var(name);
+    }
+}
+
+fn exchange_inputs(sources: &mut SourcesConfigDto) {
+    let first = std::mem::take(&mut sources.sources[0].inputs);
+    sources.sources[0].inputs = std::mem::replace(&mut sources.sources[1].inputs, first);
+}
+
+fn exchange_target_names(sources: &mut SourcesConfigDto) {
+    sources.sources[0].targets[0].name = "second".to_string();
+    sources.sources[1].targets[0].name = "first".to_string();
+}
+
+fn exchange_inputs_and_names(sources: &mut SourcesConfigDto) {
+    exchange_inputs(sources);
+    exchange_target_names(sources);
+}
+
+#[tokio::test]
+async fn sources_with_exchanged_parts_keep_every_reference() {
+    check_edited_sources("NAMES_TRAKT", exchange_target_names, ["A", "B"]).await;
+    check_edited_sources("INPUTS_TRAKT", exchange_inputs, ["A", "B"]).await;
+    check_edited_sources("BOTH_TRAKT", exchange_inputs_and_names, ["A", "B"]).await;
 }
