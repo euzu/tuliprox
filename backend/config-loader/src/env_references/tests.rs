@@ -5,7 +5,7 @@
 //! app crate (mask restore and plugin list restore) stay out.
 
 use serde_json::Value;
-use shared::model::{ApiProxyConfigDto, ConfigDto, SourcesConfigDto};
+use shared::model::{ApiProxyConfigDto, ConfigDto, PlansConfigDto, SourcesConfigDto};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Seg {
@@ -699,4 +699,35 @@ async fn sources_with_exchanged_parts_keep_every_reference() {
     check_edited_sources("NAMES_TRAKT", exchange_target_names, ["A", "B"]).await;
     check_edited_sources("INPUTS_TRAKT", exchange_inputs, ["A", "B"]).await;
     check_edited_sources("BOTH_TRAKT", exchange_inputs_and_names, ["A", "B"]).await;
+}
+
+/// Reads plans with references the way the web UI gets them, edits them and saves; answers the file.
+async fn save_edited_plans(yaml: &str, edit: fn(&mut PlansConfigDto)) -> String {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "plans.yml", yaml).await;
+    let file_text = file.to_string_lossy();
+    let mut wanted = crate::read_plans_file(&file_text, true).expect("read plans").expect("plans");
+    edit(&mut wanted);
+    crate::save_plans(&file_text, &dir.path().join("backup").to_string_lossy(), &wanted).await.expect("save");
+    tokio::fs::read_to_string(&file).await.expect("saved file")
+}
+
+#[tokio::test]
+async fn a_plans_save_keeps_the_references_of_unchanged_values() {
+    std::env::set_var("PLANS_GOLD_NAME", "gold");
+    std::env::set_var("PLANS_GOLD_CONNECTIONS", "3");
+    std::env::set_var("PLANS_SILVER_CONNECTIONS", "2");
+    let yaml = "plans:\n  - name: ${env:PLANS_GOLD_NAME}\n    max_connections: ${env:PLANS_GOLD_CONNECTIONS}\n  - name: silver\n    max_connections: ${env:PLANS_SILVER_CONNECTIONS}\n";
+    let text = save_edited_plans(yaml, |plans| {
+        plans.plans.swap(0, 1);
+        plans.plans[0].max_connections = 5;
+    })
+    .await;
+    assert!(text.contains("${env:PLANS_GOLD_NAME}"), "{text}");
+    assert!(text.contains("max_connections: ${env:PLANS_GOLD_CONNECTIONS}"), "{text}");
+    assert!(text.contains("max_connections: 5"), "{text}");
+    assert!(!text.contains("PLANS_SILVER_CONNECTIONS"), "a changed value kept its reference: {text}");
+    for name in ["PLANS_GOLD_NAME", "PLANS_GOLD_CONNECTIONS", "PLANS_SILVER_CONNECTIONS"] {
+        std::env::remove_var(name);
+    }
 }

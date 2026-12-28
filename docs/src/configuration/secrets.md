@@ -59,14 +59,16 @@ Variable names match `[a-zA-Z_][a-zA-Z0-9_]*`.
 
 ### Saving in the web UI
 
-Saving `config.yml` or `source.yml` in the web UI (or through a plugin settings, plugin update or marketplace save)
-keeps every `${env:VAR}` reference whose value was not changed: the reference goes back into the file as written,
+Saving `config.yml`, `source.yml` or `plans.yml` in the web UI (or through a plugin settings, plugin update or
+marketplace save) keeps every `${env:VAR}` reference whose value was not changed: the reference goes back into the file as written,
 even when its entry was reordered or another entry was added or removed, and also in number and boolean fields.
 A value changed in the form is written exactly as entered, so type a new `${env:VAR}` reference to keep a secret out
 of the file; the reference is quoted when the expanded value needs it. Fields that are checked on save
 (`reverse_proxy.rewrite_secret`, the proxy urls and `reverse_proxy.trusted_proxies`) are checked with the reference
 resolved, so a reference can be typed into them as well. Before anything is written, the result is resolved and
 checked against the wanted config; a mismatch refuses the save and leaves the file unchanged.
+
+The editors for template and mapping files save the text as you see it, so references and comments stay untouched.
 
 A secret that an earlier save already wrote in plain text is not turned back into a reference. Replace it by its
 `${env:VAR}` reference by hand, and rotate it if it was ever shared or committed. The setup wizard writes the

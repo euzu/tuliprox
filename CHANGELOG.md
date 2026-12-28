@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: saving user plans in the web UI keeps the `${env:VAR}` references of unchanged values in `plans.yml`.
+
 - **Web UI saves keep `${env:VAR}` references in `config.yml` and `source.yml`.** Saving used to write the resolved
   values back, so a secret that the file held as a reference landed in plain text. An unchanged value now keeps its
   reference as written; a changed value is written as entered. A reference typed into a field is quoted when its
