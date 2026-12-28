@@ -156,10 +156,10 @@ trunk-build: trunk ## Build the debug Web UI
 	@echo "==> Building the Web UI (debug)"
 	@cd frontend && NO_COLOR=true $(TRUNK) build
 
-trunk-build-release: trunk ## Build the optimized Web UI
+trunk-build-release: mdbook trunk ## Build the optimized Web UI with documentation
 	@echo "==> Building the Web UI (release)"
-	@wasm_tools_bin="$$(./bin/install_wasm_tools.sh 128)" && \
-		cd frontend && PATH="$$wasm_tools_bin:$$PATH" NO_COLOR=true $(TRUNK) build --release
+	@wasm_tools_bin="$$(./bin/install_wasm_tools.sh)" && \
+		PATH="$$wasm_tools_bin:$(CARGO_BIN_DIR):$$PATH" ./bin/build_fe.sh release
 
 .PHONY: run-fe
 run-fe: ## Run frontend development server with Trunk
@@ -431,7 +431,4 @@ docs-clean: ## Remove generated documentation output
 	@echo "✅ Documentation output removed"
 
 .PHONY: web-dist
-web-dist: mdbook trunk ## Build static documentation and frontend assets
-	@echo "==> Building web assets"
-	@./bin/build_fe.sh release
-	@echo "✅ Web assets built"
+web-dist: trunk-build-release ## Build static documentation and frontend assets
