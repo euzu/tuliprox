@@ -831,7 +831,7 @@ async fn abort_adopted_session_after_replacement_to_same_version_keeps_new_sessi
     let fingerprint = create_test_fingerprint(addr);
     let token = "adopt-token";
     let stream_url = format!("http://{origin_addr}/live/user1/pass1/42.ts");
-    let placeholder_params = crate::api::model::CreateUserSessionParams {
+    let placeholder_params = || crate::api::model::CreateUserSessionParams {
         user: &user,
         session_token: token,
         virtual_id: 42,
@@ -845,7 +845,7 @@ async fn abort_adopted_session_after_replacement_to_same_version_keeps_new_sessi
     };
 
     let (initial_version, initial_identity, initial_created) =
-        app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, false).await;
+        app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params(), None, false).await;
     assert!(initial_created);
     assert_eq!(initial_version, 1);
 
@@ -879,7 +879,7 @@ async fn abort_adopted_session_after_replacement_to_same_version_keeps_new_sessi
     // before yielding to the spawned cleanup task.
     assert!(app_state.active_users.terminate_session(&user.username, token).await);
     let (_, new_identity, created) =
-        app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, true).await;
+        app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params(), None, true).await;
     assert!(created);
     let new_version = app_state
         .active_users
