@@ -16,7 +16,7 @@ use super::{
     resolve_xtream_vod_provider_url, select_provider_stream_url, should_pin_provider_for_session, stalker_stream_kind,
     stream_admission_rejected_response, try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload,
     ConnectFailedAttempt, DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass,
-    SessionActivationRequest, SharedJoinSessionFence, StreamMeteringConfig, StreamOptions, StreamResponseMode,
+    SessionActivationRequest, SessionFence, StreamMeteringConfig, StreamOptions, StreamResponseMode,
     StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
 };
 use crate::{
@@ -516,7 +516,7 @@ struct DerivedReservationGuard {
     active_users: Arc<tuliprox_session::ActiveUserManager>,
     username: String,
     session_token: String,
-    session_fence: SharedJoinSessionFence,
+    session_fence: SessionFence,
     armed: bool,
     transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     runtime: Option<tokio::runtime::Handle>,
@@ -531,7 +531,7 @@ impl DerivedReservationGuard {
         keep_session: bool,
         transition_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
-        let session_fence = SharedJoinSessionFence {
+        let session_fence = SessionFence {
             identity: activation.placeholder_identity,
             version: activation.placeholder_transition_version,
             created: activation.placeholder_created,
@@ -564,7 +564,7 @@ impl DerivedReservationGuard {
 
     fn disarm(&mut self) { self.armed = false; }
 
-    fn join_fence(&mut self) -> &mut SharedJoinSessionFence { &mut self.session_fence }
+    fn session_fence_mut(&mut self) -> &mut SessionFence { &mut self.session_fence }
 }
 
 impl Drop for DerivedReservationGuard {
@@ -844,7 +844,7 @@ async fn join_existing_shared_stream(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.reservation_guard.join_fence(),
+                derived.reservation_guard.session_fence_mut(),
                 derived.playback_id,
                 request.is_free_join,
                 derived.keep_session,
@@ -870,7 +870,7 @@ async fn join_existing_shared_stream(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.reservation_guard.join_fence(),
+                derived.reservation_guard.session_fence_mut(),
                 derived.playback_id,
                 request.is_free_join,
                 derived.keep_session,
@@ -1003,7 +1003,7 @@ async fn resolve_group_grace_hold(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.reservation_guard.join_fence(),
+                derived.reservation_guard.session_fence_mut(),
                 derived.playback_id,
                 false,
                 derived.keep_session,
@@ -1501,6 +1501,7 @@ async fn probe_catchup_stream(
                         placeholder_identity: derived.placeholder_identity,
                         bound_member: derived.bound_member.as_ref(),
                         keep_session: derived.keep_session,
+                        session_fence: derived.reservation_guard.session_fence_mut(),
                     })
                     .await;
                     derived.disarm_reservation_guard();

@@ -1297,17 +1297,17 @@ pub(crate) fn get_hls_playback_ttl_secs(app_state: &Arc<AppState>, kind: Playbac
     }
 }
 
-/// Session fence of one shared join. The join refreshes it with the
-/// identity and transition version its session refresh committed, so
-/// its own release and the caller guard fence on the fresh values.
-pub(super) struct SharedJoinSessionFence {
+/// Identity and transition version of the session a request may release.
+/// Every refresh of the session writes its new values here at once, so a
+/// cancel right after it still releases the session.
+pub(super) struct SessionFence {
     pub(super) identity: Option<tuliprox_session::SessionIdentity>,
     pub(super) version: Option<u64>,
     /// This request created the session. An adopted one stays when the request fails.
     pub(super) created: bool,
 }
 
-impl SharedJoinSessionFence {
+impl SessionFence {
     async fn release(&self, app_state: &Arc<AppState>, username: &str, session_token: &str, keep_session: bool) {
         if keep_session {
             return;
@@ -1336,7 +1336,7 @@ pub(super) async fn try_shared_stream_response_if_any(
     mut stream_channel: StreamChannel,
     session_token: &str,
     req_headers: &HeaderMap,
-    session_fence: &mut SharedJoinSessionFence,
+    session_fence: &mut SessionFence,
     playback_id: Option<&str>,
     is_free_join: bool,
     keep_session: bool,

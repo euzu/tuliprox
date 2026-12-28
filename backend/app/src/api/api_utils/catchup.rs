@@ -47,6 +47,7 @@ pub(super) struct DetectedCatchupHlsResponseParams<'a> {
     pub(super) placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     pub(super) bound_member: Option<&'a tuliprox_session::MemberBinding>,
     pub(super) keep_session: bool,
+    pub(super) session_fence: &'a mut super::SessionFence,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -70,6 +71,7 @@ pub(super) async fn detected_catchup_hls_response(
         placeholder_identity,
         bound_member,
         keep_session,
+        session_fence,
     } = params;
     let Some(provider) = stream_details.provider_name.clone() else {
         cleanup_failed_detected_catchup_hls(
@@ -156,7 +158,7 @@ pub(super) async fn detected_catchup_hls_response(
         socket_bound: false,
     };
     let created_session_token = if let Some(identity) = placeholder_identity {
-        let Some((token, _, _)) = app_state
+        let Some((token, identity, version)) = app_state
             .active_users
             .create_user_session_checked_with_playback_id(session_params, Some((identity, bound_member)), playback_id)
             .await
@@ -169,6 +171,8 @@ pub(super) async fn detected_catchup_hls_response(
                 &user.username,
             );
         };
+        session_fence.identity = Some(identity);
+        session_fence.version = Some(version);
         token
     } else {
         app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await

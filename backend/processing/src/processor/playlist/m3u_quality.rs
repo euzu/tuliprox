@@ -33,6 +33,16 @@ pub(super) async fn effective_m3u_fetch(
         fetch.groups[group_index].channels.push(item);
     }
     fetch.groups.retain(|group| !group.channels.is_empty());
+    // An empty download must not remove a cluster that no quality check guards. Rows retained for
+    // another cluster would hide it from the check before the write.
+    let every_cluster_is_guarded = policy == UpdateQualityPolicy::Enforce
+        && PIPELINE_TRANSPARENCY_CLUSTERS
+            .into_iter()
+            .filter(|cluster| cluster_is_configured(input, *cluster))
+            .all(|cluster| input.options.as_ref().is_some_and(|options| options.update_quality.threshold(cluster) > 0));
+    if fetch.groups.is_empty() && !every_cluster_is_guarded {
+        return fetch;
+    }
 
     if policy == UpdateQualityPolicy::Enforce
         && input.options.as_ref().is_none_or(|options| {

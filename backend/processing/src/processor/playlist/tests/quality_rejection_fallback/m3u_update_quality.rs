@@ -424,6 +424,20 @@ async fn m3u_update_quality_force_bypasses_guard_and_cache_without_inventing_qua
 }
 
 #[tokio::test]
+async fn m3u_empty_download_keeps_unguarded_clusters_beside_a_skipped_one() {
+    for (policy, thresholds) in [(InputRefreshPolicy::FORCE, [95; 3]), (InputRefreshPolicy::REFRESH, [0, 95, 95])] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ctx, mut input) = fixture(temp.path(), Some([10; 3]), thresholds).await;
+        Arc::make_mut(&mut input).options.as_mut().unwrap().flags.set(ConfigInputFlags::SkipSeries);
+        set_refresh_policy(&mut ctx, &input, policy);
+        let mut result = run(&ctx, &input, [0; 3]).await;
+        assert_eq!(result.update_state(), PlaylistUpdateState::Failure);
+        let mut saved = load_input_playlist(&ctx.config, &input, None).await.unwrap();
+        assert_eq!(counts(&saved.take_groups()), [10; 3]);
+    }
+}
+
+#[tokio::test]
 async fn m3u_update_quality_force_keeps_parse_and_empty_publication_errors() {
     for body in ["#EXTM3U\n", "#EXTM3U\n#EXTINF:-1,Truncated\n"] {
         let temp = tempfile::tempdir().unwrap();
