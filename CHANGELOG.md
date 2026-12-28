@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: an HLS stream no longer ends right after a failover when the new group member needs a moment for its first
+  segments. Tuliprox now waits for them, at most 15 seconds.
 - Fixed: a player that goes away before the provider answers no longer blocks a connection of its user for up to 30 minutes.
 - Fixed: an empty M3U playlist no longer removes channels of an input that skips live, VOD or series.
 - Fixed: a failed shared stream join no longer blocks a connection of its user either.

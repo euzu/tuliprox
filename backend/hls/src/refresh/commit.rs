@@ -125,6 +125,17 @@ pub(super) fn commit_fetched_manifest(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn commit_fetched_manifest_for_test(
+    session: &mut crate::HlsSession,
+    fetched: &FetchedOriginManifest,
+    request: &OriginRefreshRequest,
+    fetch_finished_at_ms: u64,
+) -> Result<(bool, bool), HlsManifestCommitError> {
+    let (_, committed, rendered) = commit_fetched_manifest(session, fetched, request, fetch_finished_at_ms)?;
+    Ok((committed, rendered))
+}
+
 pub(super) fn commit_fetched_manifest_with_acceptance_mode(
     session: &mut crate::HlsSession,
     fetched: &FetchedOriginManifest,
@@ -493,6 +504,9 @@ fn commit_transient_fetched_manifest(
     }
     update_origin_provider_session_headers(session, fetched);
     mark_manifest_acceptance_success(session, fetched, &quality, fetch_finished_at_ms);
+    if let Some(marker) = session.handoff_first_window.as_mut() {
+        marker.delivered = true;
+    }
     Ok((HlsManifestCommitProgressEvidence::Transient(refresh_timing), false, false))
 }
 

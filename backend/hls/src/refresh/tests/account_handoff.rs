@@ -46,13 +46,16 @@ const STARTUP_MANIFEST_203: &str = "#EXTM3U
 ";
 
 fn handoff_startup_account(session: &mut crate::HlsSession, generation: u64, now_ms: u64) {
-    session.handoff_origin_account(crate::HlsOriginAccountBinding::rebound(
-        Arc::from("input"),
-        Arc::from(format!("account-{generation}")),
-        crate::origin::build_hls_origin_session_owner(&session.proxy_session_id),
-        generation,
+    session.handoff_origin_account(
+        crate::HlsOriginAccountBinding::rebound(
+            Arc::from("input"),
+            Arc::from(format!("account-{generation}")),
+            crate::origin::build_hls_origin_session_owner(&session.proxy_session_id),
+            generation,
+            now_ms,
+        ),
         now_ms,
-    ));
+    );
 }
 
 // Sliding live windows with unchanged queries preserve their verified overlap.
@@ -86,13 +89,10 @@ async fn assert_reentry_commits_sliding_windows(first: u64, rebase: u64, proxy_s
     let epoch = state.origin_epoch;
     let cached = state.segments.clone();
     let owner = crate::origin::build_hls_origin_session_owner(&state.proxy_session_id);
-    state.restart_admitted_origin_account(crate::HlsOriginAccountBinding::rebound(
-        Arc::from("input"),
-        Arc::from("account-2"),
-        owner,
-        2,
+    state.restart_admitted_origin_account(
+        crate::HlsOriginAccountBinding::rebound(Arc::from("input"), Arc::from("account-2"), owner, 2, 21_000),
         21_000,
-    ));
+    );
     request.manifest_commit_requirement = super::HlsManifestCommitRequirement::FreshCommitRequired {
         reason: crate::HlsFreshManifestRequiredReason::ExpiredRevalidation,
     };
@@ -155,13 +155,10 @@ async fn published_rebase_continuation_reuses_cached_media_after_admitted_accoun
     let epoch = current.origin_epoch;
     let cached = current.segments[&1].clone();
     let owner = crate::origin::build_hls_origin_session_owner(&current.proxy_session_id);
-    current.restart_admitted_origin_account(crate::HlsOriginAccountBinding::rebound(
-        Arc::from("input"),
-        Arc::from("account-2"),
-        owner,
-        2,
+    current.restart_admitted_origin_account(
+        crate::HlsOriginAccountBinding::rebound(Arc::from("input"), Arc::from("account-2"), owner, 2, 46_000),
         46_000,
-    ));
+    );
 
     let next = super::fetched_manifest(STARTUP_MANIFEST_203);
     super::commit_fetched_manifest(&mut current, &next, &request, 46_000).unwrap();
@@ -367,13 +364,10 @@ async fn account_handoff_preserves_cached_ciphertext_key_and_assigns_new_keys_to
     current.segments.get_mut(&0).unwrap().status =
         crate::SegmentCacheStatus::Ready { content_length: 16, ready_at_ms: 100 };
     let owner = current.proxy_session_id.clone();
-    current.handoff_origin_account(crate::HlsOriginAccountBinding::rebound(
-        Arc::from("input"),
-        Arc::from("new"),
-        owner.0,
-        1,
+    current.handoff_origin_account(
+        crate::HlsOriginAccountBinding::rebound(Arc::from("input"), Arc::from("new"), owner.0, 1, 101),
         101,
-    ));
+    );
     let next = super::fetched_manifest("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"shared.key\"\n#EXTINF:4,\n10.ts\n#EXTINF:4,\n11.ts\n#EXTINF:4,\n12.ts\n#EXTINF:4,\n13.ts\n");
     super::commit_fetched_manifest(&mut current, &next, &request, 102).unwrap();
     assert_eq!(current.segments[&0].encryption.as_ref().unwrap().resource_id, old_key);

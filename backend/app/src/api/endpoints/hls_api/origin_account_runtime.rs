@@ -238,10 +238,10 @@ pub(super) async fn prepare_hls_origin_runtime(
                     // A detached start re-entering after expiry has obtained a
                     // real allocation. Its next accepted manifest starts a new
                     // window; polling without admission keeps the original anchor.
-                    current.restart_admitted_origin_account(binding);
+                    current.restart_admitted_origin_account(binding, now_ms);
                     current.origin_control.path_condition = tuliprox_hls::api::HlsOriginPathCondition::ProgressExpected;
                 } else if previous.as_ref().is_some_and(|previous| previous.account_name != binding.account_name) {
-                    current.handoff_origin_account(binding);
+                    current.handoff_origin_account(binding, now_ms);
                 } else {
                     current.replace_origin_account_binding(Some(binding));
                 }
@@ -596,6 +596,7 @@ pub(super) async fn rebind_hls_origin_account(
             stale_binding,
             expected_work_generation,
             new_binding.clone(),
+            now_ms,
         ) {
             return Err(HlsOriginRuntimeAcquireError::Fatal(StatusCode::SERVICE_UNAVAILABLE));
         }
@@ -629,6 +630,7 @@ fn publish_hls_origin_account_rebind(
     expected: &HlsOriginAccountBinding,
     expected_work_generation: u64,
     replacement: HlsOriginAccountBinding,
+    now_ms: u64,
 ) -> bool {
     if session.is_gc_marked_for_removal()
         || session.activity.origin_work_generation != expected_work_generation
@@ -642,7 +644,7 @@ fn publish_hls_origin_account_rebind(
     {
         return false;
     }
-    session.handoff_origin_account(replacement);
+    session.handoff_origin_account(replacement, now_ms);
     session.origin_account_rebind.mark_success();
     true
 }
@@ -1091,6 +1093,7 @@ fn publish_hls_origin_member_handoff(
     expected_work_generation: u64,
     source: HlsOriginSource,
     replacement: HlsOriginAccountBinding,
+    now_ms: u64,
 ) -> bool {
     if session.is_gc_marked_for_removal() || session.activity.origin_work_generation != expected_work_generation {
         return false;
@@ -1103,7 +1106,7 @@ fn publish_hls_origin_member_handoff(
     if !matches {
         return false;
     }
-    session.handoff_origin_member(source, replacement);
+    session.handoff_origin_member(source, replacement, now_ms);
     true
 }
 
@@ -1576,6 +1579,7 @@ async fn execute_hls_group_member_handoff(
             expected_work_generation,
             new_source.clone(),
             new_binding.clone(),
+            app_state.hls_ctx().hls_proxy.now_ms(),
         ) {
             return Err(HlsOriginRuntimeAcquireError::Fatal(StatusCode::SERVICE_UNAVAILABLE));
         }
@@ -1695,17 +1699,17 @@ mod tests {
             1,
         );
         session.invalidate_queued_origin_work();
-        assert!(!publish_hls_origin_account_rebind(&mut session, &expected, 0, replacement.clone()));
+        assert!(!publish_hls_origin_account_rebind(&mut session, &expected, 0, replacement.clone(), 1));
         assert_eq!(session.origin_account_binding.as_ref().unwrap().account_name, expected.account_name);
         assert!(session.origin_account_manifest_pending.is_none());
         session.origin_account_binding.as_mut().unwrap().generation = 7;
-        assert!(!publish_hls_origin_account_rebind(&mut session, &expected, 1, replacement.clone()));
+        assert!(!publish_hls_origin_account_rebind(&mut session, &expected, 1, replacement.clone(), 1));
         assert_eq!(session.origin_account_binding.as_ref().unwrap().generation, 7);
         session.replace_origin_account_binding(Some(expected.clone()));
         session.mark_for_gc_removal();
-        assert!(!publish_hls_origin_account_rebind(&mut session, &expected, 1, replacement.clone()));
+        assert!(!publish_hls_origin_account_rebind(&mut session, &expected, 1, replacement.clone(), 1));
         session.clear_gc_removal_mark();
-        assert!(publish_hls_origin_account_rebind(&mut session, &expected, 1, replacement));
+        assert!(publish_hls_origin_account_rebind(&mut session, &expected, 1, replacement, 1));
         assert_eq!(session.origin_account_binding.as_ref().unwrap().account_name.as_ref(), "replacement");
         assert_eq!(session.activity.origin_work_generation, 2);
         assert_eq!(session.origin_account_manifest_pending, Some(1));

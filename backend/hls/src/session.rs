@@ -301,6 +301,19 @@ impl HlsSessionOriginControl {
     }
 }
 
+/// First-window wait bound of a member handoff. Written only by a member switch and
+/// kept until the next one; after the deadline it has no effect.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct HlsHandoffFirstWindow {
+    pub handoff_at_ms: u64,
+    pub deadline_ms: u64,
+    /// First proxy sequence allocated to the new member; lower sequences are retained media.
+    pub first_new_proxy_seq: u64,
+    /// The new member delivered a READY segment in a rendered window, or a transient
+    /// commit landed. Delivery alone does not end the wait; the deadline or a failure does.
+    pub delivered: bool,
+}
+
 /// Shared runtime state for one stable HLS origin entry.
 pub struct HlsSession {
     pub key: HlsSessionKey,
@@ -316,6 +329,7 @@ pub struct HlsSession {
     pub origin_account_prepare_lock: Arc<tokio::sync::Mutex<()>>,
     pub origin_account_runtime: Option<Arc<dyn crate::origin_account_runtime::HlsOriginAccountRuntime>>,
     pub origin_account_manifest_pending: Option<u64>,
+    pub(crate) handoff_first_window: Option<HlsHandoffFirstWindow>,
     pub(crate) member_health: crate::member_health::HlsMemberHealth,
     pub effective_origin_acquire_policy: Option<HlsEffectiveOriginAcquirePolicyState>,
     pub mode: HlsSessionMode,
@@ -420,6 +434,7 @@ impl HlsSession {
             origin_account_prepare_lock: Arc::new(tokio::sync::Mutex::new(())),
             origin_account_runtime: None,
             origin_account_manifest_pending: None,
+            handoff_first_window: None,
             member_health: crate::member_health::HlsMemberHealth::default(),
             effective_origin_acquire_policy: None,
             mode: HlsSessionMode::NormalCacheTimeline,
@@ -601,15 +616,15 @@ impl HlsSession {
     pub fn is_gc_marked_for_removal(&self) -> bool { self.gc_marked_for_removal }
 
     /// Invalidates account-dependent work while preserving published media and host/content anchors.
-    pub fn handoff_origin_account(&mut self, binding: HlsOriginAccountBinding) {
-        self.handoff_origin_member(self.origin_source.clone(), binding);
+    pub fn handoff_origin_account(&mut self, binding: HlsOriginAccountBinding, now_ms: u64) {
+        self.handoff_origin_member(self.origin_source.clone(), binding, now_ms);
     }
 
     /// Invalidates account-dependent work and swaps the bound origin source (member) under the
     /// same generation fence as an account handoff. Timeline, epoch, discontinuity, key namespace
     /// and init-map guarantees are identical to [`HlsSession::handoff_origin_account`]; only the
     /// member identity carried by `origin_source` changes.
-    pub fn handoff_origin_member(&mut self, source: HlsOriginSource, binding: HlsOriginAccountBinding) {
+    pub fn handoff_origin_member(&mut self, source: HlsOriginSource, binding: HlsOriginAccountBinding, now_ms: u64) {
         self.invalidate_queued_origin_work();
         self.origin_account_io_lease = None;
         self.origin_provider_session_headers.clear();
@@ -618,7 +633,7 @@ impl HlsSession {
         self.origin_control.acceptance_generation.0 = self.origin_control.acceptance_generation.0.saturating_add(1);
         self.origin_control.qualification = crate::short_manifest::HlsOriginQualification::default();
         self.origin_refresh = OriginRefreshState::default();
-        self.member_health.reset_for_handoff(tuliprox_core::utils::current_time_millis());
+        self.member_health.reset_for_handoff(now_ms);
         self.origin_account_manifest_pending = Some(binding.generation);
         self.transient.invalidate_origin_resources();
         for segment in self.segments.values_mut() {
@@ -638,7 +653,8 @@ impl HlsSession {
                 }
             }
         }
-        if self.origin_source != source {
+        let member_switched = self.origin_source != source;
+        if member_switched {
             // Member inputs and stream references differ; drop the old member's user agent so
             // the next manifest request rebuilds origin headers for the new bound member.
             self.origin_request_headers.clear();
@@ -652,7 +668,18 @@ impl HlsSession {
             self.mark_pending_origin_epoch_handoff_discontinuity(0);
         }
         self.origin_source = source;
+        let first_new_proxy_seq = self.proxy_next_seq.unwrap_or_default();
         self.replace_origin_account_binding(Some(binding));
+        if member_switched {
+            // The marker belongs to the member switch. An account handoff within the
+            // same source leaves a present marker untouched and creates none.
+            self.handoff_first_window = Some(HlsHandoffFirstWindow {
+                handoff_at_ms: now_ms,
+                deadline_ms: now_ms.saturating_add(crate::availability::HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS),
+                first_new_proxy_seq,
+                delivered: false,
+            });
+        }
     }
 
     pub(crate) fn origin_handoff_ready_after(&self, generation: u64) -> bool {
@@ -661,13 +688,50 @@ impl HlsSession {
             && !self.is_gc_marked_for_removal()
     }
 
+    /// Whether the new member already failed its first window: a failed manifest
+    /// fetch counts, and so does a failed segment at or above the first new proxy
+    /// sequence and the current publishable head. A leading segment skipped as
+    /// missing at the live edge sits below the moved head and does not count;
+    /// once the head has run past the tail every segment was skipped, so the
+    /// failures from the first new sequence count again. Real failures carry
+    /// their own messages, so the wait must not hide them.
+    pub(crate) fn handoff_first_window_member_failed(&self) -> bool {
+        let Some(marker) = self.handoff_first_window.as_ref() else { return false };
+        if self.origin_refresh.consecutive_failures > 0 {
+            return true;
+        }
+        let first_counted_seq = match (self.publishable_origin_head_proxy_seq, self.publishable_origin_tail_proxy_seq) {
+            (Some(head), Some(tail)) if head <= tail => marker.first_new_proxy_seq.max(head),
+            _ => marker.first_new_proxy_seq,
+        };
+        self.segments.values().any(|entry| {
+            entry.proxy_seq >= first_counted_seq
+                && matches!(
+                    entry.status,
+                    SegmentCacheStatus::FailedRetryable { .. } | SegmentCacheStatus::FailedPermanent { .. }
+                )
+        })
+    }
+
+    /// Whether the first window of the new member is still filling: the marker is
+    /// present, delivery has not happened, the deadline stands, the binding is
+    /// active, the session is not marked for removal and the new member has not failed.
+    pub(crate) fn handoff_first_window_filling(&self, now_ms: u64) -> bool {
+        let Some(marker) = self.handoff_first_window.as_ref() else { return false };
+        !marker.delivered
+            && now_ms < marker.deadline_ms
+            && self.origin_account_binding.as_ref().is_some_and(HlsOriginAccountBinding::is_active)
+            && !self.is_gc_marked_for_removal()
+            && !self.handoff_first_window_member_failed()
+    }
+
     /// Begins a new logical start only after the caller has admitted its account.
     /// Ordinary binding replacement and manifest polling retain the old anchor.
-    pub fn restart_admitted_origin_account(&mut self, binding: HlsOriginAccountBinding) {
+    pub fn restart_admitted_origin_account(&mut self, binding: HlsOriginAccountBinding, now_ms: u64) {
         if let Some(previous) = self.origin_account_binding.as_mut() {
             previous.startup_protection = None;
         }
-        self.handoff_origin_account(binding);
+        self.handoff_origin_account(binding, now_ms);
     }
 
     pub fn replace_origin_account_binding(&mut self, mut binding: Option<HlsOriginAccountBinding>) {
@@ -1182,6 +1246,7 @@ impl fmt::Debug for HlsSession {
             .field("member_health", &self.member_health)
             .field("origin_account_runtime", &self.origin_account_runtime)
             .field("origin_account_manifest_pending", &self.origin_account_manifest_pending)
+            .field("handoff_first_window", &self.handoff_first_window)
             .field("effective_origin_acquire_policy", &self.effective_origin_acquire_policy)
             .field("mode", &self.mode)
             .field("transient", &self.transient)
@@ -2097,7 +2162,7 @@ mod tests {
         source.input_name = Arc::from("member-b");
         source.stream_ref = "member-b-stream".to_string();
         let binding = member_handoff_binding(&session);
-        session.handoff_origin_member(source.clone(), binding);
+        session.handoff_origin_member(source.clone(), binding, 10);
         assert_eq!(session.origin_source, source);
         assert_eq!(
             session.fresh_manifest_commit_required,
@@ -2126,7 +2191,7 @@ mod tests {
         source.input_name = Arc::from("member-b");
         source.stream_ref = "member-b-stream".to_string();
         let binding = member_handoff_binding(&session);
-        session.handoff_origin_member(source, binding);
+        session.handoff_origin_member(source, binding, 10);
         assert_eq!(
             session.record_temporary_segment_fetch_failure(
                 3_000,
@@ -2143,7 +2208,7 @@ mod tests {
         let mut session = recovery_eligible_session();
         exhaust_failure_tracker(&mut session);
         let binding = member_handoff_binding(&session);
-        session.handoff_origin_account(binding);
+        session.handoff_origin_account(binding, 10);
         assert_eq!(session.segment_failure_tracker.consecutive_temporary_failures, 2);
     }
 
@@ -2151,7 +2216,7 @@ mod tests {
     fn account_handoff_within_one_source_keeps_the_timeline_continuous() {
         let mut session = recovery_eligible_session();
         let binding = member_handoff_binding(&session);
-        session.handoff_origin_account(binding);
+        session.handoff_origin_account(binding, 10);
         assert_eq!(session.fresh_manifest_commit_required, None);
         assert!(!session.pending_origin_epoch_handoff);
         assert_eq!(session.pending_handoff_discontinuity_sequence, None);
@@ -2181,7 +2246,7 @@ mod tests {
             3,
             10,
         );
-        session.handoff_origin_account(binding);
+        session.handoff_origin_account(binding, 10);
         assert!(!session.finish_origin_work(old_work));
         assert_eq!(session.activity.active_origin_work_count.load(std::sync::atomic::Ordering::Acquire), 0);
         assert_eq!((&session.key, &session.proxy_session_id), (&key, &proxy_id));

@@ -192,13 +192,10 @@ async fn replace_acceptance_episode_with_successor(
     }
     if account_handoff {
         let owner = s.proxy_session_id.0.clone();
-        s.handoff_origin_account(crate::HlsOriginAccountBinding::rebound(
-            Arc::from("input"),
-            Arc::from("account-b"),
-            owner,
-            1,
+        s.handoff_origin_account(
+            crate::HlsOriginAccountBinding::rebound(Arc::from("input"), Arc::from("account-b"), owner, 1, 200),
             200,
-        ));
+        );
     } else {
         s.invalidate_queued_origin_work();
     }

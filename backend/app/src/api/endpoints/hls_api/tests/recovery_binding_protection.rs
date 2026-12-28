@@ -432,7 +432,7 @@ async fn a_binding_successor_does_not_inherit_paused_inactivity() {
     let mut successor = state.origin_account_binding.clone().unwrap();
     successor.generation += 1;
     successor.pinned_at_ms = playback.now();
-    state.restart_admitted_origin_account(successor);
+    state.restart_admitted_origin_account(successor, playback.now());
     let actual_media = state.activity.last_authorized_media_at_ms.unwrap();
     assert_eq!(state.effective_account_binding_activity(playback.now()).unwrap().0, actual_media);
     assert!(!state.origin_binding_recovery_protected(playback.now()));

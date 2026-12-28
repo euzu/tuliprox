@@ -163,6 +163,36 @@ async fn hls_terminal_commit_missing_acceptance_exact_ready_bundle_commits_tail(
     assert!(matches!(lease.playback_mode, HlsLeasePlaybackMode::TerminalTail(_)));
 }
 
+#[tokio::test]
+async fn terminal_commit_prepared_before_member_handoff_is_superseded_while_filling() {
+    let (manager, session, proxy_session_id, lease_id, preparation, plan) =
+        prepared_terminal_commit_fixture("handoff-before-commit").await;
+
+    // The member switch publishes after the terminal decision was prepared. The
+    // handoff changes none of the compared generations, so the filling marker
+    // alone supersedes the prepared commit.
+    {
+        let mut session = session.write().await;
+        let source = crate::HlsOriginSource::new(
+            2,
+            Arc::from("input-b"),
+            "input-b-stream",
+            crate::origin::HlsOriginSourceKind::DirectMediaPlaylist,
+        );
+        let binding =
+            crate::HlsOriginAccountBinding::new(Arc::from("input-b"), Arc::from("account-b"), &proxy_session_id, 2_000);
+        session.handoff_origin_member(source, binding, 2_000);
+    }
+    session.write().await.origin_control.path_condition = crate::HlsOriginPathCondition::HardFetchFailure;
+
+    let outcome = commit_terminal_plan(&manager, &session, &lease_id, &proxy_session_id, &preparation, 2_000, plan);
+
+    assert_eq!(outcome, HlsTerminalCommitOutcome::SupersededGeneration);
+    let lease =
+        manager.access_lease_response_snapshot(&lease_id, &proxy_session_id, 2_000).await.expect("lease stays stored");
+    assert!(matches!(lease.playback_mode, HlsLeasePlaybackMode::Live));
+}
+
 pub(in crate::manager::tests) async fn wait_for_terminal_commit_owner(manager: &HlsProxyManager) {
     for _ in 0..256 {
         if manager.terminal_commit_retries.owner_count() == 0 {

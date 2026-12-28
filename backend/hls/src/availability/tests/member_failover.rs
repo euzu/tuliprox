@@ -225,7 +225,9 @@ impl MemberFailoverFixture {
     /// The reevaluation worker's read-only reserve decision at `now_ms`; it never replaces the
     /// sample of the last player poll and records no origin progress of its own.
     async fn worker_wake(&self, now_ms: u64) -> Option<HlsAccessLeaseId> {
-        member_failover_controlling_lease(&self.ctx, &self.session, &self.proxy_session_id, now_ms).await
+        member_failover_controlling_lease(&self.ctx, &self.session, &self.proxy_session_id, now_ms)
+            .await
+            .map(|controlling| controlling.lease_id)
     }
 
     async fn reserve(&self, now_ms: u64) -> HlsLeaseReserveSnapshot {
@@ -690,6 +692,7 @@ async fn reevaluation_requests_reserve_pressure_once_and_never_while_a_handoff_i
     // A cycle that already deferred the handoff requests nothing more.
     let mut deferred_cycle = HlsAvailabilityReevaluationCycle::new(trigger_ms);
     deferred_cycle.handoff_defer_until_ms = Some(trigger_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
+    deferred_cycle.requested_at_ms = Some(trigger_ms);
     let _ = evaluate_post_refresh_terminal_attempt(
         &fixture.ctx,
         &fixture.session,

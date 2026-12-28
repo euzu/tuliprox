@@ -119,7 +119,7 @@ async fn handoff_to_new_member(request: &mut OriginRefreshRequest) {
             &session.proxy_session_id.clone(),
             super::super::current_time_millis(),
         );
-        session.handoff_origin_member(source, binding);
+        session.handoff_origin_member(source, binding, super::super::current_time_millis());
     }
     request.manifest_commit_requirement = HlsManifestCommitRequirement::FreshCommitRequired {
         reason: HlsFreshManifestRequiredReason::ProvisioningHandoff,

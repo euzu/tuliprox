@@ -132,7 +132,7 @@ async fn handoff_resets_the_failure_count_of_the_previous_member() {
             0,
         );
         let source = session.origin_source.clone();
-        session.handoff_origin_member(source, binding);
+        session.handoff_origin_member(source, binding, 0);
     }
     status.store(200, Ordering::Release);
     refresh_once(&fixture, &origin.base_url).await;

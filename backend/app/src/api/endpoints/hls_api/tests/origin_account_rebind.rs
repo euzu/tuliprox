@@ -1519,7 +1519,7 @@ async fn older_handover_cannot_overwrite_newer_provider() {
     };
     let binding_b = publish("account-b", 1);
     let snapshot_b = publish_hls_origin_account_with_status(&app, &session, |current| {
-        current.handoff_origin_account(binding_b);
+        current.handoff_origin_account(binding_b, now);
         Ok(HlsOriginAccountSnapshot::from_session(current))
     })
     .await
@@ -1540,7 +1540,7 @@ async fn older_handover_cannot_overwrite_newer_provider() {
     ready.notified().await;
     let binding_c = publish("account-c", 2);
     publish_hls_origin_account_with_status(&app, &session, |current| {
-        current.handoff_origin_account(binding_c);
+        current.handoff_origin_account(binding_c, now);
         Ok(HlsOriginAccountSnapshot::from_session(current))
     })
     .await
@@ -1586,7 +1586,7 @@ async fn stale_media_registration_cannot_restore_previous_provider() {
             old.generation + 1,
             current_time_millis(),
         );
-        current.handoff_origin_account(next);
+        current.handoff_origin_account(next, current_time_millis());
         Ok(HlsOriginAccountSnapshot::from_session(current))
     })
     .await
@@ -1687,7 +1687,7 @@ async fn late_join_and_status_snapshot_use_current_origin_account() {
             previous.generation + 1,
             current_time_millis(),
         );
-        current.handoff_origin_account(next);
+        current.handoff_origin_account(next, current_time_millis());
         Ok(HlsOriginAccountSnapshot::from_session(current))
     })
     .await
