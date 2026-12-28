@@ -187,7 +187,8 @@ impl MusicView {
         })
     }
 
-    fn empty_with_revision(index: Arc<MusicIndex>, visible: Arc<TargetMusicSet>, revision_ms: i64) -> Arc<Self> {
+    /// Stands in for a view that failed to build. Revision 0, so a client asks again and does not keep it.
+    fn empty_after_failure(index: Arc<MusicIndex>, visible: Arc<TargetMusicSet>) -> Arc<Self> {
         Arc::new(Self {
             index,
             visible,
@@ -208,7 +209,7 @@ impl MusicView {
             album_search: Vec::new(),
             track_search: Vec::new(),
             album_names: Vec::new(),
-            revision_ms,
+            revision_ms: 0,
             songs_by_title: OnceLock::new(),
             songs_by_artist: OnceLock::new(),
             albums_by_recent: OnceLock::new(),
@@ -1120,7 +1121,7 @@ impl MusicViewCache {
                 let revision = self.revision_for(target, &index, &set);
                 let Ok(built) = tokio::task::spawn_blocking(move || builder(index, set, revision)).await else {
                     log::error!("Music view build for target '{target}' failed on blocking thread");
-                    return MusicView::empty_with_revision(stored_index, Arc::clone(&self.empty_set), revision);
+                    return MusicView::empty_after_failure(stored_index, Arc::clone(&self.empty_set));
                 };
                 self.insert_view(target, built)
             }
@@ -1949,6 +1950,7 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1, "failed blocking build must not repeat on async thread");
         assert_eq!(view.visible_track_count(), 0);
+        assert_eq!(view.last_modified_ms(), 0);
         assert_eq!(cache.cached_views(), 0);
     }
 }

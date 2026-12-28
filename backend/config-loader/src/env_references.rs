@@ -477,9 +477,16 @@ fn take_moved_references(target: &mut Value, moved: &Value, own: Option<&Value>,
             }
         }
         (Value::Array(target), Value::Array(moved)) if target.len() == moved.len() => {
+            let own = own.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            let wanted = wanted.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            let key = identity_key_for(own, own, wanted);
             for (index, (target, moved)) in target.iter_mut().zip(moved).enumerate() {
-                let own = own.and_then(|value| value.get(index));
-                take_moved_references(target, moved, own, wanted.and_then(|value| value.get(index)));
+                let wanted = wanted.get(index);
+                let own = match key.zip(wanted) {
+                    Some((key, wanted)) => own.iter().find(|own| own.get(key) == wanted.get(key)),
+                    None => own.get(index),
+                };
+                take_moved_references(target, moved, own, wanted);
             }
         }
         (target, moved) => {

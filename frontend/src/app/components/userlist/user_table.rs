@@ -188,6 +188,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let latest_users = use_mut_ref(|| None::<Rc<Vec<Rc<TargetUser>>>>);
     *latest_users.borrow_mut() = (*userlist_context.users).clone();
     let delete_reload = use_memo((), |()| Rc::new(DeleteReloadState::default()));
+    let list_refresh = use_force_update();
     let can_read_users = service_ctx.auth.has_permission(Permission::UserRead);
     let can_write_users = service_ctx.auth.has_permission(Permission::UserWrite);
     let music_enabled = music_scrobbling_usable(config_ctx.config.as_deref());
@@ -482,6 +483,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                         let selected_user = selected_dto.clone();
                         let latest_users = latest_users.clone();
                         let delete_reload = (*delete_reload).clone();
+                        let list_refresh = list_refresh.clone();
                         spawn_local(async move {
                             let result = confirm.confirm(&translator.t("MESSAGES.CONFIRM_DELETE")).await;
                             if result == DialogResult::Ok {
@@ -523,6 +525,8 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                                         Err(err) => {
                                             services.toastr.error(err.to_string());
                                             delete_reload.run_reload(|| services.config.get_server_config()).await;
+                                            // The list hides users deleted during the load only until here.
+                                            list_refresh.force_update();
                                         }
                                     }
                                 }
@@ -669,6 +673,7 @@ impl DeleteReloadState {
         }
         self.reload_running.set(false);
         self.deleted_during_reload.borrow_mut().clear();
+        self.delete_epoch.set(self.delete_epoch.get().wrapping_add(1));
     }
 }
 

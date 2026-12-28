@@ -4,7 +4,6 @@
 
 - Fixed: a user deleted while the list reloads after a failed delete no longer shows up again.
 - Fixed: a sports table that fails to load after a rate limit shows Retry instead of loading without an end.
-- Fixed: a stream request that is cancelled before the provider answers frees the connection of the user at once.
 - Fixed: a shared stream that cannot be registered answers with 503 instead of 400, and waiting requests get its slot.
 - Fixed: the rows of the catch-up loss report keep their order in playlists with more than 4096 items.
 - Fixed: a metadata task that arrives in the moment an idle worker ends is no longer lost.

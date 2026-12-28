@@ -505,87 +505,6 @@ struct ProviderStreamDerived<'a> {
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     bound_member: Option<tuliprox_session::MemberBinding>,
     recording_slot: Option<Arc<std::sync::atomic::AtomicU8>>,
-    reservation_guard: DerivedReservationGuard,
-}
-
-/// Releases a placeholder session reservation if the stream open future is cancelled before handoff.
-struct DerivedReservationGuard {
-    active_users: Arc<tuliprox_session::ActiveUserManager>,
-    username: String,
-    session_token: String,
-    created: Option<tuliprox_session::PlaceholderCleanupGuard>,
-    adopted_version: Option<u64>,
-    runtime: Option<tokio::runtime::Handle>,
-}
-
-impl DerivedReservationGuard {
-    fn new(
-        app_state: &Arc<AppState>,
-        username: &str,
-        session_token: &str,
-        activation: &super::activation::PlaybackActivationResult,
-        keep_session: bool,
-    ) -> Self {
-        let mut created = None;
-        let mut adopted_version = None;
-        if activation.placeholder_created {
-            if let (Some(identity), Some(version)) =
-                (activation.placeholder_identity, activation.placeholder_transition_version)
-            {
-                let mut guard = tuliprox_session::PlaceholderCleanupGuard::new(
-                    Arc::clone(&app_state.active_users),
-                    username,
-                    session_token,
-                );
-                guard.arm(identity, version);
-                created = Some(guard);
-            }
-        } else if !keep_session {
-            adopted_version = activation.placeholder_transition_version;
-        }
-        Self {
-            active_users: Arc::clone(&app_state.active_users),
-            username: username.to_string(),
-            session_token: session_token.to_string(),
-            created,
-            adopted_version,
-            runtime: tokio::runtime::Handle::try_current().ok(),
-        }
-    }
-
-    fn rearm_created_identity(&mut self, identity: tuliprox_session::SessionIdentity, version: Option<u64>) {
-        if let (Some(guard), Some(version)) = (self.created.as_mut(), version) {
-            guard.arm(identity, version);
-        }
-    }
-
-    fn disarm(&mut self) {
-        if let Some(mut guard) = self.created.take() {
-            guard.disarm();
-        }
-        self.adopted_version = None;
-    }
-}
-
-impl Drop for DerivedReservationGuard {
-    fn drop(&mut self) {
-        let Some(version) = self.adopted_version.take() else {
-            return;
-        };
-        let Some(handle) = self.runtime.clone().or_else(|| tokio::runtime::Handle::try_current().ok()) else {
-            return;
-        };
-        let active_users = Arc::clone(&self.active_users);
-        let username = std::mem::take(&mut self.username);
-        let session_token = std::mem::take(&mut self.session_token);
-        handle.spawn(async move {
-            active_users.release_unbound_session_reservation(&username, &session_token, Some(version), true).await;
-        });
-    }
-}
-
-impl ProviderStreamDerived<'_> {
-    fn disarm_reservation_guard(&mut self) { self.reservation_guard.disarm(); }
 }
 
 /// The stream one provider open produced, before the response is built.
@@ -652,7 +571,7 @@ pub(crate) async fn stream_response_with_provider_handle(
     if let Err(outcome) = join_existing_shared_stream(&request, &mut derived).await {
         return *outcome;
     }
-    if let Err(outcome) = check_provider_stream_admission(&request, &mut derived).await {
+    if let Err(outcome) = check_provider_stream_admission(&request, &derived).await {
         return *outcome;
     }
     if let Err(outcome) = resolve_group_grace_hold(&request, &mut derived).await {
@@ -678,33 +597,7 @@ pub(crate) async fn stream_response_with_provider_handle(
     if opened.stream_details.has_stream() || deferred_grace_hold_stream {
         build_open_stream_response(&request, &mut derived, &stream_options, opened).await
     } else {
-        no_stream_outcome(&request, &mut derived, opened).await
-    }
-}
-
-fn initial_source_endpoint<'a>(
-    request: &'a ProviderStreamRequest<'a>,
-) -> EarlyStreamOutcome<(Arc<ConfigInput>, Cow<'a, str>, &'a str)> {
-    match &request.source {
-        PlaybackSource::Single { input, stream_url } => Ok((Arc::clone(input), Cow::Borrowed(*stream_url), stream_url)),
-        PlaybackSource::Group { group, .. } => {
-            let Some((input, url)) = group_representative(request.app_state, group) else {
-                request.app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
-                    target_id: request.target.id,
-                    group_vid: group.group_vid.get(),
-                });
-                return Err(Box::new(StreamPlaybackOutcome::failure(
-                    create_custom_video_stream_response(
-                        &request.app_state.provider_stream_ctx(),
-                        &request.fingerprint.addr,
-                        CustomVideoStreamType::ChannelUnavailable,
-                    )
-                    .into_response(),
-                    FailureClass::Capacity,
-                )));
-            };
-            Ok((input, Cow::Borrowed(url), url))
-        }
+        no_stream_outcome(&request, &derived, opened).await
     }
 }
 
@@ -712,7 +605,28 @@ async fn derive_provider_stream_request<'a>(
     request: &'a ProviderStreamRequest<'a>,
 ) -> EarlyStreamOutcome<ProviderStreamDerived<'a>> {
     // A group stands in with its first resolvable member until the selection below picks one.
-    let (initial_input, initial_stream_url, initial_url) = initial_source_endpoint(request)?;
+    let (initial_input, initial_stream_url, initial_url): (Arc<ConfigInput>, Cow<'a, str>, &'a str) =
+        match &request.source {
+            PlaybackSource::Single { input, stream_url } => (Arc::clone(input), Cow::Borrowed(*stream_url), stream_url),
+            PlaybackSource::Group { group, .. } => {
+                let Some((input, url)) = group_representative(request.app_state, group) else {
+                    request.app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
+                        target_id: request.target.id,
+                        group_vid: group.group_vid.get(),
+                    });
+                    return Err(Box::new(StreamPlaybackOutcome::failure(
+                        create_custom_video_stream_response(
+                            &request.app_state.provider_stream_ctx(),
+                            &request.fingerprint.addr,
+                            CustomVideoStreamType::ChannelUnavailable,
+                        )
+                        .into_response(),
+                        FailureClass::Capacity,
+                    )));
+                };
+                (input, Cow::Borrowed(url), url)
+            }
+        };
 
     let request_log_stream_url = resolve_request_url_for_logging(&initial_input, &initial_stream_url);
     if log_enabled!(log::Level::Trace) {
@@ -771,14 +685,6 @@ async fn derive_provider_stream_request<'a>(
         !dedicated_active && !recording_request_differs && is_stream_share_enabled(item_type, request.target);
     let placeholder_identity = activation.placeholder_identity;
 
-    let reservation_guard = DerivedReservationGuard::new(
-        request.app_state,
-        &request.user.username,
-        request.session_token,
-        &activation,
-        keep_session,
-    );
-
     Ok(ProviderStreamDerived {
         initial_input,
         shared_lookup_key: shared_lookup_key(request.target, &request.source),
@@ -799,7 +705,6 @@ async fn derive_provider_stream_request<'a>(
         placeholder_identity,
         bound_member: None,
         recording_slot: None,
-        reservation_guard,
     })
 }
 
@@ -836,7 +741,6 @@ async fn join_existing_shared_stream(
             )
             .await
             {
-                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
         }
@@ -867,7 +771,6 @@ async fn join_existing_shared_stream(
                     "Opportunistic shared stream reuse for {}",
                     sanitize_sensitive_info(derived.shared_lookup_key.as_ref())
                 );
-                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
         }
@@ -878,7 +781,7 @@ async fn join_existing_shared_stream(
 
 async fn check_provider_stream_admission(
     request: &ProviderStreamRequest<'_>,
-    derived: &mut ProviderStreamDerived<'_>,
+    derived: &ProviderStreamDerived<'_>,
 ) -> EarlyStreamOutcome<()> {
     if request.join_shared {
         release_unbound_unless_kept(
@@ -889,7 +792,6 @@ async fn check_provider_stream_admission(
             derived.keep_session,
         )
         .await;
-        derived.disarm_reservation_guard();
         let response = crate::api::model::fallback_status_response(
             StatusCode::SERVICE_UNAVAILABLE,
             CustomVideoStreamType::ChannelUnavailable,
@@ -920,7 +822,6 @@ async fn check_provider_stream_admission(
             derived.keep_session,
         )
         .await;
-        derived.disarm_reservation_guard();
         return Err(Box::new(StreamPlaybackOutcome::failure(response, FailureClass::Capacity)));
     }
     Ok(())
@@ -954,7 +855,6 @@ async fn resolve_group_grace_hold(
                 derived.keep_session,
             )
             .await;
-            derived.disarm_reservation_guard();
             record_connect_failed_attempt(ConnectFailedAttempt {
                 app_state: request.app_state,
                 fingerprint: request.fingerprint,
@@ -997,7 +897,6 @@ async fn resolve_group_grace_hold(
             )
             .await
             {
-                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
             let _ = derived.shared_lock.insert(write_lock);
@@ -1073,7 +972,7 @@ async fn open_provider_stream(
 async fn open_single_stream(
     request: &ProviderStreamRequest<'_>,
     preacquired_provider_handle: &mut Option<tuliprox_session::ManagedProviderHandle>,
-    derived: &mut ProviderStreamDerived<'_>,
+    derived: &ProviderStreamDerived<'_>,
     stream_options: &StreamOptions,
     input: &Arc<ConfigInput>,
     stream_url: &str,
@@ -1140,7 +1039,6 @@ async fn open_single_stream(
                 derived.keep_session,
             )
             .await;
-            derived.disarm_reservation_guard();
             error!("Failed to stream: {err}");
             return Err(Box::new(StreamPlaybackOutcome::failure(
                 crate::api::api_utils::stream_open_failure_status(&err).into_response(),
@@ -1321,7 +1219,7 @@ async fn open_group_stream(
 
 async fn group_no_member_outcome(
     request: &ProviderStreamRequest<'_>,
-    derived: &mut ProviderStreamDerived<'_>,
+    derived: &ProviderStreamDerived<'_>,
     group: &tuliprox_repository::FailoverGroupRecord,
     state: &GroupAttemptState,
 ) -> StreamPlaybackOutcome {
@@ -1333,7 +1231,6 @@ async fn group_no_member_outcome(
         derived.keep_session,
     )
     .await;
-    derived.disarm_reservation_guard();
     if state.maintenance_only && !state.is_recording {
         return StreamPlaybackOutcome::failure(
             maintenance_rejection_response(
@@ -1417,14 +1314,12 @@ async fn bind_group_member(
         else {
             let mut opened = opened;
             request.app_state.connection_manager.release_managed_provider_handle(opened.details.provider_handle.take());
-            derived.disarm_reservation_guard();
             return Err(Box::new(StreamPlaybackOutcome::failure(
                 stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &request.user.username),
                 FailureClass::Capacity,
             )));
         };
         derived.placeholder_identity = Some(updated);
-        derived.reservation_guard.rearm_created_identity(updated, derived.activation.placeholder_transition_version);
     } else {
         request
             .app_state
@@ -1633,7 +1528,7 @@ async fn build_open_stream_response<'a>(
 
 async fn create_registered_client_stream(
     request: &ProviderStreamRequest<'_>,
-    derived: &mut ProviderStreamDerived<'_>,
+    derived: &ProviderStreamDerived<'_>,
     prepared: &mut PreparedStream,
     mut stream_details: crate::api::model::StreamDetails,
     stream_channel: StreamChannel,
@@ -1673,10 +1568,7 @@ async fn create_registered_client_stream(
     })
     .await
     {
-        Ok(outcome) => {
-            derived.disarm_reservation_guard();
-            outcome
-        }
+        Ok(outcome) => outcome,
         Err(error) => {
             cleanup_failed_media_session(
                 request.app_state,
@@ -1686,7 +1578,6 @@ async fn create_registered_client_stream(
                 prepared.adopted_media_version.or(derived.activation.placeholder_transition_version),
             )
             .await;
-            derived.disarm_reservation_guard();
             return Err(Box::new(StreamPlaybackOutcome::failure(
                 stream_admission_rejected_response(error, &request.user.username),
                 FailureClass::Capacity,
@@ -1698,7 +1589,7 @@ async fn create_registered_client_stream(
 
 async fn reserve_shared_stream(
     request: &ProviderStreamRequest<'_>,
-    derived: &mut ProviderStreamDerived<'_>,
+    derived: &ProviderStreamDerived<'_>,
     opened: &mut OpenedStream,
 ) -> EarlyStreamOutcome<PreparedStream> {
     let stream_details = &mut opened.stream_details;
@@ -1735,7 +1626,6 @@ async fn reserve_shared_stream(
                     derived.keep_session,
                 )
                 .await;
-                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::failure(
                     stream_admission_rejected_response(reason.into(), &request.user.username),
                     FailureClass::Capacity,
@@ -2104,7 +1994,7 @@ async fn finalize_direct_session(
 
 async fn no_stream_outcome(
     request: &ProviderStreamRequest<'_>,
-    derived: &mut ProviderStreamDerived<'_>,
+    derived: &ProviderStreamDerived<'_>,
     mut opened: OpenedStream,
 ) -> StreamPlaybackOutcome {
     request.app_state.connection_manager.release_managed_provider_handle(opened.stream_details.provider_handle.take());
@@ -2116,7 +2006,6 @@ async fn no_stream_outcome(
         derived.keep_session,
     )
     .await;
-    derived.disarm_reservation_guard();
     if opened.stream_details.custom_reason == Some(ProviderStreamCustomReason::ProviderExhausted) {
         record_connect_failed_attempt(ConnectFailedAttempt {
             app_state: request.app_state,

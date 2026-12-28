@@ -790,3 +790,26 @@ async fn unrelated_block_scalar_elsewhere_does_not_change_reference_quotes() {
     );
     std::env::remove_var("TP_UNRELATED_BLOCK_TOKEN");
 }
+
+#[tokio::test]
+async fn a_literal_keeps_its_text_when_the_target_before_it_is_deleted() {
+    std::env::set_var("SHIFT_VS_REF_TRAKT", "shared-shift-secret");
+    let yaml = two_trakt_sources_yaml("shared-shift-secret", "${env:SHIFT_VS_REF_TRAKT}").replacen(
+        "    targets:\n",
+        "    targets:\n      - name: zero\n        filter: Group = \"Kids\"\n        output:\n          - type: m3u\n",
+        1,
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "source.yml", &yaml).await;
+    let mut wanted = resolved_trakt_sources(&yaml);
+    assert_eq!(wanted.sources[0].targets.remove(0).name, "zero");
+    crate::save_sources_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted, None)
+        .await
+        .expect("save");
+    let text = tokio::fs::read_to_string(&file).await.expect("saved file");
+    let saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
+    let key = |source: usize| saved["sources"][source]["targets"][0]["curation"]["trakt"]["api"]["api_key"].clone();
+    assert_eq!(key(0), "shared-shift-secret", "{text}");
+    assert_eq!(key(1), "${env:SHIFT_VS_REF_TRAKT}", "{text}");
+    std::env::remove_var("SHIFT_VS_REF_TRAKT");
+}

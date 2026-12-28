@@ -47,7 +47,7 @@ async function startProvider() {
 }
 
 function isRunning(child) {
-  return Boolean(child) && child.exitCode === null && child.signalCode === null;
+  return Boolean(child?.pid) && child.exitCode === null && child.signalCode === null;
 }
 
 async function startServer(root) {

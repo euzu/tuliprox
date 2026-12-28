@@ -705,6 +705,8 @@ async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_cou
     assert!(app_state.active_users.get_user_session("abort-user", "abort-token").await.is_some());
     task.abort();
     assert!(task.await.is_err(), "the aborted open must not produce an outcome");
+    // The server does this when the connection of the client ends.
+    app_state.connection_manager.release_connection(&"127.0.0.1:55314".parse().expect("addr")).await;
 
     wait_for_provider_zero(&app_state).await;
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
