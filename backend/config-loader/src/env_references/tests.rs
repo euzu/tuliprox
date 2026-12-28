@@ -617,11 +617,12 @@ async fn two_edited_sources_keep_both_trakt_references() {
     std::env::remove_var("PAIR_TRAKT_KEY");
 }
 
-#[tokio::test]
-async fn swapped_sources_do_not_take_each_others_trakt_reference() {
-    std::env::set_var("SWAP_TRAKT_A", "trakt-a-secret");
-    std::env::set_var("SWAP_TRAKT_B", "trakt-b-secret");
-    let yaml = two_trakt_sources_yaml("${env:SWAP_TRAKT_A}", "${env:SWAP_TRAKT_B}");
+/// Swaps the two sources, edits one of them and saves; answers the written keys and the file.
+async fn save_swapped_sources(prefix: &str, first: &str, second: &str) -> (Value, Value, String) {
+    let (name_a, name_b) = (format!("{prefix}_A"), format!("{prefix}_B"));
+    std::env::set_var(&name_a, first);
+    std::env::set_var(&name_b, second);
+    let yaml = two_trakt_sources_yaml(&format!("${{env:{name_a}}}"), &format!("${{env:{name_b}}}"));
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_file(&dir, "source.yml", &yaml).await;
     let mut wanted = resolved_trakt_sources(&yaml);
@@ -631,13 +632,25 @@ async fn swapped_sources_do_not_take_each_others_trakt_reference() {
         .await
         .expect("save");
     let text = tokio::fs::read_to_string(&file).await.expect("saved file");
-    let saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
-    let first_key = saved["sources"][0]["targets"][0]["curation"]["trakt"]["api"]["api_key"].as_str();
-    let second_key = saved["sources"][1]["targets"][0]["curation"]["trakt"]["api"]["api_key"].as_str();
-    assert_ne!(first_key, Some("${env:SWAP_TRAKT_A}"), "first entry took the other reference: {text}");
-    assert_ne!(second_key, Some("${env:SWAP_TRAKT_B}"), "second entry took the other reference: {text}");
-    assert_eq!(first_key, Some("trakt-b-secret"), "first entry key changed: {text}");
-    assert_eq!(second_key, Some("trakt-a-secret"), "second entry key changed: {text}");
-    std::env::remove_var("SWAP_TRAKT_A");
-    std::env::remove_var("SWAP_TRAKT_B");
+    let mut saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
+    let mut key = |index: usize| saved["sources"][index]["targets"][0]["curation"]["trakt"]["api"]["api_key"].take();
+    let keys = (key(0), key(1));
+    std::env::remove_var(&name_a);
+    std::env::remove_var(&name_b);
+    (keys.0, keys.1, text)
+}
+
+#[tokio::test]
+async fn swapped_sources_keep_their_own_trakt_reference() {
+    let (first, second, text) = save_swapped_sources("SWAP_TRAKT", "trakt-a-secret", "trakt-b-secret").await;
+    assert_eq!(first, "${env:SWAP_TRAKT_B}", "{text}");
+    assert_eq!(second, "${env:SWAP_TRAKT_A}", "{text}");
+    assert!(!text.contains("-secret"), "resolved secret written: {text}");
+}
+
+#[tokio::test]
+async fn swapped_sources_with_the_same_key_value_keep_their_own_reference() {
+    let (first, second, text) = save_swapped_sources("SAME_TRAKT", "trakt-same", "trakt-same").await;
+    assert_eq!(first, "${env:SAME_TRAKT_B}", "{text}");
+    assert_eq!(second, "${env:SAME_TRAKT_A}", "{text}");
 }

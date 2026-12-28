@@ -350,6 +350,16 @@ fn shares_network(resolved: &Value, wanted: &Value) -> bool {
     networks(resolved).iter().any(|network| wanted.iter().any(|other| same_entry(network, other)))
 }
 
+/// Whether two entries of `sources` hold a target of the same name. They have no name of their own, and the ids of
+/// their targets follow the position.
+fn shares_target(resolved: &Value, wanted: &Value) -> bool {
+    let names = |source: &Value| -> HashSet<String> {
+        let targets = source.get("targets").and_then(Value::as_array);
+        targets.into_iter().flatten().filter_map(|target| identity_value(target, "name")).collect()
+    };
+    !names(resolved).is_disjoint(&names(wanted))
+}
+
 /// The identity of a list entry under `key`: a name, or a number that is not
 /// the unset zero of a not yet prepared entry.
 fn identity_value(entry: &Value, key: &str) -> Option<String> {
@@ -374,8 +384,8 @@ fn identity_key_for(raw: &[Value], resolved: &[Value], wanted: &[Value]) -> Opti
 
 /// Restores the references of a list into `target`. Entries pair up by their
 /// identity first, then one to one by equal value, then by a common network
-/// when it is the only candidate on both sides, so a new rule next to a
-/// changed one takes nothing. Entries left over pair up in their order when
+/// or target name when it is the only candidate on both sides, so a new rule
+/// next to a changed one takes nothing. Entries left over pair up in their order when
 /// both sides hold the same number, so a changed entry still recurses and
 /// each leaf decides; a different count can hold an added or removed entry.
 /// A pair with equal values takes the raw spelling; a changed pair only
@@ -425,11 +435,14 @@ fn keep_env_list(
     }
     let open_wanted: Vec<usize> = (0..wanted.len()).filter(|index| pairs[*index].is_none()).collect();
     let open_resolved: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();
+    let related = |resolved_index: usize, wanted_index: usize| {
+        let (resolved, wanted) = (&resolved[resolved_index], &wanted[wanted_index]);
+        shares_network(resolved, wanted) || shares_target(resolved, wanted)
+    };
     for &wanted_index in &open_wanted {
-        let mut candidates =
-            open_resolved.iter().filter(|index| shares_network(&resolved[**index], &wanted[wanted_index]));
+        let mut candidates = open_resolved.iter().filter(|index| related(**index, wanted_index));
         let (Some(&resolved_index), None) = (candidates.next(), candidates.next()) else { continue };
-        let rivals = open_wanted.iter().filter(|index| shares_network(&resolved[resolved_index], &wanted[**index]));
+        let rivals = open_wanted.iter().filter(|index| related(resolved_index, **index));
         if rivals.count() == 1 {
             if let Some(slot) = used.get_mut(resolved_index) {
                 *slot = true;
