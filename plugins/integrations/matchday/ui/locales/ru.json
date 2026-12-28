@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "Шаблон лиги",
   "settings.sources.items.fighters.title": "Шаблон бойцов",
   "settings.sources.items.event_name.title": "Шаблон названия события",
+  "settings.sources.items.feed_team.title": "Шаблон команды трансляции",
+  "settings.sources.items.feed_team.description": "Regex, называющий команду трансляции, с именованной группой feed_team или группой 1.",
   "settings.lifecycle.title": "Жизненный цикл",
   "settings.lifecycle.description": "Когда создаются и удаляются каналы событий, как ведут себя дубликаты и ключевые слова и как упорядочиваются стримы.",
   "settings.lifecycle.create.title": "Время создания",

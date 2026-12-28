@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "Lig deseni",
   "settings.sources.items.fighters.title": "Dövüşçü deseni",
   "settings.sources.items.event_name.title": "Etkinlik adı deseni",
+  "settings.sources.items.feed_team.title": "Yayın takımı deseni",
+  "settings.sources.items.feed_team.description": "Yayın takımını feed_team adlı grupla veya 1. grupla adlandıran regex.",
   "settings.lifecycle.title": "Yaşam döngüsü",
   "settings.lifecycle.description": "Etkinlik kanallarının ne zaman oluşturulup silineceği, kopyaların ve anahtar sözcüklerin nasıl davranacağı ve yayınların nasıl sıralanacağı.",
   "settings.lifecycle.create.title": "Oluşturma zamanı",

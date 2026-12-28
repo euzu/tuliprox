@@ -389,6 +389,9 @@ mod tests {
             sport_hint: None,
             custom_regex_used: false,
             feed_hint: None,
+            feed_team_hint: None,
+            feed_text: String::new(),
+            matchup_split: None,
         }
     }
 

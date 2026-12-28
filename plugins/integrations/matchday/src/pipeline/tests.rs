@@ -1544,3 +1544,512 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
     let first = format!("{:?}", ordered.channels.first());
     assert!(first.contains("/10.ts") || first.contains("/11.ts"), "{first}");
 }
+
+#[test]
+fn team_name_feed_marks_split_the_nba_example_streams() {
+    use crate::lifecycle::identity::FeedSide;
+
+    const DEC27: i64 = 1_798_372_800;
+    mock::reset();
+    mock::set_now(DEC27);
+    let mut home = team("30", "Oklahoma City Thunder", "OKC");
+    home.short_name = "Thunder".to_string();
+    home.league = "nba".to_string();
+    home.sport = "basketball".to_string();
+    home.location = Some("Oklahoma City".to_string());
+    let mut away = team("14", "Houston Rockets", "HOU");
+    away.short_name = "Rockets".to_string();
+    away.league = "nba".to_string();
+    away.sport = "basketball".to_string();
+    away.location = Some("Houston".to_string());
+    let mut game = event("evt-nba", DEC27 + 1800);
+    game.league = "nba".to_string();
+    game.sport = "basketball".to_string();
+    game.name = "Houston Rockets at Oklahoma City Thunder".to_string();
+    game.short_name = "HOU @ OKC".to_string();
+    game.home = home;
+    game.away = away;
+    cache::store("nba", 20261227, &[game], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let nba_settings = |source_extra: &str| {
+        settings(&format!(
+            r#"{{
+                "leagues":["nba"],
+                "timezone":"UTC",
+                "days_ahead":3,
+                "sources":[{{"input":"Provider A","groups":["^Sports$"]{source_extra}}}],
+                "lifecycle":{{
+                    "create":"before_event",
+                    "pre_buffer_minutes":60,
+                    "delete":"after_event",
+                    "post_buffer_minutes":60,
+                    "feed_separation":{{"enabled":true,"label_style":"team_name"}}
+                }}
+            }}"#
+        ))
+    };
+    let streams = vec![
+        channel(
+            0,
+            "10",
+            "NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena) @ 27 Dec 03:30 PM ET",
+            "Sports",
+            ItemType::Live,
+        ),
+        channel(
+            1,
+            "11",
+            "NBA League Pass 02: Rockets vs Thunder (Thunder In-Arena) @ 27 Dec 03:30 PM ET",
+            "Sports",
+            ItemType::Live,
+        ),
+    ];
+    let cfg = nba_settings("");
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the first hook succeeds");
+    // A second pass replays the cached verdicts and keeps the sides.
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the cache-hit hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let side_of =
+        |key: &str| report.streams.iter().find(|stream| stream.stream_key == key).and_then(|stream| stream.feed_side);
+    assert_eq!(side_of("10"), Some(FeedSide::Away));
+    assert_eq!(side_of("11"), Some(FeedSide::Home));
+
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 2, "the team-name feeds get separate channels");
+    let mut names: std::collections::BTreeMap<String, String> =
+        result.channels.iter().map(|channel| (channel.id.clone(), channel.value.name.clone())).collect();
+    assert_eq!(
+        names.remove(&format!("{EVENT_TVG_PREFIX}evt-nba-feed-14")).as_deref(),
+        Some("NBA | HOU/OKC (Houston Rockets)")
+    );
+    assert_eq!(
+        names.remove(&format!("{EVENT_TVG_PREFIX}evt-nba-feed-30")).as_deref(),
+        Some("NBA | HOU/OKC (Oklahoma City Thunder)")
+    );
+    assert!(names.is_empty(), "unexpected channels {names:?}");
+
+    // A feed_team change invalidates the cached verdicts and reclassifies.
+    let with_feed_team = nba_settings(r#","feed_team":"\\((?P<feed_team>[A-Za-z]+) In-Arena\\)""#);
+    assert_ne!(super::settings_fingerprint(&cfg), super::settings_fingerprint(&with_feed_team));
+    assert_ne!(super::feed_terms_fingerprint(&cfg), super::feed_terms_fingerprint(&with_feed_team));
+    on_playlist_loaded(&with_feed_team, "Provider A", &streams).expect("the reclassified hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let side_of =
+        |key: &str| report.streams.iter().find(|stream| stream.stream_key == key).and_then(|stream| stream.feed_side);
+    assert_eq!(side_of("10"), Some(FeedSide::Away), "reclassified with feed_team");
+    assert_eq!(side_of("11"), Some(FeedSide::Home), "reclassified with feed_team");
+    let result = reconcile(&with_feed_team, &request("Main TV")).expect("the second reconcile succeeds");
+    assert_eq!(result.channels.len(), 2);
+}
+
+#[test]
+fn a_live_correction_re_resolves_the_feed_side_against_the_corrected_event() {
+    use crate::lifecycle::identity::FeedSide;
+
+    const DEC27: i64 = 1_798_372_800;
+    mock::reset();
+    mock::set_now(DEC27);
+    let rockets = |id: &str| {
+        let mut team = team(id, "Houston Rockets", "HOU");
+        team.short_name = "Rockets".to_string();
+        team.league = "nba".to_string();
+        team.sport = "basketball".to_string();
+        team.location = Some("Houston".to_string());
+        team
+    };
+    let thunder = |id: &str| {
+        let mut team = team(id, "Oklahoma City Thunder", "OKC");
+        team.short_name = "Thunder".to_string();
+        team.league = "nba".to_string();
+        team.sport = "basketball".to_string();
+        team.location = Some("Oklahoma City".to_string());
+        team
+    };
+    let mut evt_a = event("evt-a", DEC27 + 30_600);
+    evt_a.league = "nba".to_string();
+    evt_a.sport = "basketball".to_string();
+    evt_a.name = "Oklahoma City Thunder at Houston Rockets".to_string();
+    evt_a.short_name = "OKC @ HOU".to_string();
+    evt_a.home = rockets("14");
+    evt_a.away = thunder("30");
+    let mut evt_b = event("evt-b", DEC27 + 1800);
+    evt_b.league = "nba".to_string();
+    evt_b.sport = "basketball".to_string();
+    evt_b.name = "Houston Rockets at Oklahoma City Thunder".to_string();
+    evt_b.short_name = "HOU @ OKC".to_string();
+    evt_b.home = thunder("30");
+    evt_b.away = rockets("14");
+    cache::store("nba", 20261227, &[evt_a, evt_b], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let cfg = settings(
+        r#"{
+            "leagues":["nba"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let streams = vec![channel(
+        0,
+        "10",
+        "NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena) @ 27 Dec 03:30 PM ET",
+        "Sports",
+        ItemType::Live,
+    )];
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record");
+    assert_eq!(record.event_id.as_deref(), Some("evt-a"), "{report:?}");
+    assert_eq!(record.feed_side, Some(FeedSide::Home), "{report:?}");
+
+    crate::state::user::set_correction("Provider A", "10", Some("evt-b")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-b-feed-14"));
+    assert_eq!(result.channels[0].value.name, "NBA | HOU/OKC (Houston Rockets)");
+
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!(stored.feed_side, Some(FeedSide::Away));
+    assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
+}
+
+#[test]
+fn a_live_correction_with_malformed_aliases_still_resolves_the_feed_side() {
+    use crate::lifecycle::identity::FeedSide;
+
+    const DEC27: i64 = 1_798_372_800;
+    mock::reset();
+    mock::set_now(DEC27);
+    let rockets = |id: &str| {
+        let mut team = team(id, "Houston Rockets", "HOU");
+        team.short_name = "Rockets".to_string();
+        team.league = "nba".to_string();
+        team.sport = "basketball".to_string();
+        team.location = Some("Houston".to_string());
+        team
+    };
+    let thunder = |id: &str| {
+        let mut team = team(id, "Oklahoma City Thunder", "OKC");
+        team.short_name = "Thunder".to_string();
+        team.league = "nba".to_string();
+        team.sport = "basketball".to_string();
+        team.location = Some("Oklahoma City".to_string());
+        team
+    };
+    let mut evt_a = event("evt-a", DEC27 + 30_600);
+    evt_a.league = "nba".to_string();
+    evt_a.sport = "basketball".to_string();
+    evt_a.name = "Oklahoma City Thunder at Houston Rockets".to_string();
+    evt_a.short_name = "OKC @ HOU".to_string();
+    evt_a.home = rockets("14");
+    evt_a.away = thunder("30");
+    let mut evt_b = event("evt-b", DEC27 + 1800);
+    evt_b.league = "nba".to_string();
+    evt_b.sport = "basketball".to_string();
+    evt_b.name = "Houston Rockets at Oklahoma City Thunder".to_string();
+    evt_b.short_name = "HOU @ OKC".to_string();
+    evt_b.home = thunder("30");
+    evt_b.away = rockets("14");
+    cache::store("nba", 20261227, &[evt_a, evt_b], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let cfg = settings(
+        r#"{
+            "leagues":["nba"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let streams = vec![channel(
+        0,
+        "10",
+        "NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena) @ 27 Dec 03:30 PM ET",
+        "Sports",
+        ItemType::Live,
+    )];
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    crate::state::chunk::store("aliases", &"malformed").expect("the malformed aliases store");
+    crate::state::user::set_correction("Provider A", "10", Some("evt-b")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-b-feed-14"));
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!(stored.feed_side, Some(FeedSide::Away));
+    assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
+}
+
+#[test]
+fn live_correction_tennis_feed_side_parity_between_loaded_and_reconcile() {
+    mock::reset();
+    mock::set_now(NOW);
+    let alcaraz = |id: &str| {
+        let mut player = team(id, "Carlos Alcaraz", "ALC");
+        player.short_name = "Alcaraz".to_string();
+        player.league = "atp".to_string();
+        player.sport = "tennis".to_string();
+        player
+    };
+    let sinner = |id: &str| {
+        let mut player = team(id, "Jannik Sinner", "SIN");
+        player.short_name = "Sinner".to_string();
+        player.league = "atp".to_string();
+        player.sport = "tennis".to_string();
+        player
+    };
+    let mut evt_a = event("evt-a", NOW + 1800);
+    evt_a.league = "atp".to_string();
+    evt_a.sport = "tennis".to_string();
+    evt_a.name = "Carlos Alcaraz vs Jannik Sinner".to_string();
+    evt_a.short_name = "Alcaraz vs Sinner".to_string();
+    evt_a.home = alcaraz("1");
+    evt_a.away = sinner("2");
+    let mut evt_b = event("evt-b", NOW + 2700);
+    evt_b.league = "atp".to_string();
+    evt_b.sport = "tennis".to_string();
+    evt_b.name = "Jannik Sinner vs Carlos Alcaraz".to_string();
+    evt_b.short_name = "Sinner vs Alcaraz".to_string();
+    evt_b.home = sinner("2");
+    evt_b.away = alcaraz("1");
+    cache::store("atp", DAY, &[evt_a, evt_b], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let cfg = settings(
+        r#"{
+            "leagues":["nba","atp"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"],"leagues":["atp"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let streams = vec![channel(0, "10", "Carlos Alcaraz vs Jannik Sinner (Alcaraz Feed)", "Sports", ItemType::Live)];
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+
+    crate::state::user::set_correction("Provider A", "10", Some("evt-b")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-b"));
+    assert!(!result.channels[0].id.contains("-feed-"), "{result:?}");
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+    assert!(!stored.id.contains("-feed-"), "{stored:?}");
+    let first_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    let first_stored = (stored.id.clone(), stored.feed_side, stored.feed_team_id.clone());
+
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the second hook succeeds");
+    let report = matches::load("Provider A").expect("the second report reads").expect("the second report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the second reconcile succeeds");
+    let second_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    assert_eq!(second_ids, first_ids);
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!((stored.id.clone(), stored.feed_side, stored.feed_team_id.clone()), first_stored);
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+}
+
+#[test]
+fn live_correction_ufc_feed_side_parity_between_loaded_and_reconcile() {
+    mock::reset();
+    mock::set_now(NOW);
+    let fighter_one = |id: &str| {
+        let mut fighter = team(id, "Fighter One", "F1");
+        fighter.short_name = "One".to_string();
+        fighter.league = "ufc".to_string();
+        fighter.sport = "mma".to_string();
+        fighter
+    };
+    let fighter_two = |id: &str| {
+        let mut fighter = team(id, "Fighter Two", "F2");
+        fighter.short_name = "Two".to_string();
+        fighter.league = "ufc".to_string();
+        fighter.sport = "mma".to_string();
+        fighter
+    };
+    let mut evt_a = event("evt-a", NOW + 2700);
+    evt_a.league = "ufc".to_string();
+    evt_a.sport = "mma".to_string();
+    evt_a.name = "UFC Fight Night: Fighter One vs Fighter Two".to_string();
+    evt_a.short_name = "Fighter One vs Fighter Two".to_string();
+    evt_a.home = fighter_one("1");
+    evt_a.away = fighter_two("2");
+    let mut evt_b = event("evt-b", NOW + 1800);
+    evt_b.league = "ufc".to_string();
+    evt_b.sport = "mma".to_string();
+    evt_b.name = "UFC Fight Night: Fighter Two vs Fighter One".to_string();
+    evt_b.short_name = "Fighter Two vs Fighter One".to_string();
+    evt_b.home = fighter_two("2");
+    evt_b.away = fighter_one("1");
+    cache::store("ufc", DAY, &[evt_a, evt_b], cache::TTL_TODAY_SECS).expect("the day is cached");
+
+    let cfg = settings(
+        r#"{
+            "leagues":["ufc"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let streams = vec![channel(0, "10", "Fighter One vs Fighter Two (Fighter One Feed)", "Sports", ItemType::Live)];
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+
+    crate::state::user::set_correction("Provider A", "10", Some("evt-b")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-b"));
+    assert!(!result.channels[0].id.contains("-feed-"), "{result:?}");
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+    assert!(!stored.id.contains("-feed-"), "{stored:?}");
+    let first_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    let first_stored = (stored.id.clone(), stored.feed_side, stored.feed_team_id.clone());
+
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the second hook succeeds");
+    let report = matches::load("Provider A").expect("the second report reads").expect("the second report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.feed_side, None, "{report:?}");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the second reconcile succeeds");
+    let second_ids: Vec<String> = result.channels.iter().map(|channel| channel.id.clone()).collect();
+    assert_eq!(second_ids, first_ids);
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-b").expect("the corrected channel");
+    assert_eq!((stored.id.clone(), stored.feed_side, stored.feed_team_id.clone()), first_stored);
+    assert_eq!(stored.feed_side, None);
+    assert_eq!(stored.feed_team_id, None);
+}
+
+#[test]
+fn a_pinned_correction_outside_source_leagues_keeps_its_feed_side_across_loaded() {
+    use crate::lifecycle::identity::FeedSide;
+
+    const DEC27: i64 = 1_798_372_800;
+    mock::reset();
+    mock::set_now(DEC27);
+    let cfg = settings(
+        r#"{
+            "leagues":["nfl","nba"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"],"leagues":["nfl"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":true,"label_style":"team_name"}
+            }
+        }"#,
+    );
+    let mut home = team("30", "Oklahoma City Thunder", "OKC");
+    home.short_name = "Thunder".to_string();
+    home.league = "nba".to_string();
+    home.sport = "basketball".to_string();
+    home.location = Some("Oklahoma City".to_string());
+    let mut away = team("14", "Houston Rockets", "HOU");
+    away.short_name = "Rockets".to_string();
+    away.league = "nba".to_string();
+    away.sport = "basketball".to_string();
+    away.location = Some("Houston".to_string());
+    let mut game = event("evt-nba", DEC27 + 1800);
+    game.league = "nba".to_string();
+    game.sport = "basketball".to_string();
+    game.name = "Houston Rockets at Oklahoma City Thunder".to_string();
+    game.short_name = "HOU @ OKC".to_string();
+    game.home = home;
+    game.away = away;
+    cache::store("nba", 20261227, &[game], cache::TTL_TODAY_SECS).expect("the day is cached");
+    cache::store("nfl", 20261227, &[], cache::TTL_TODAY_SECS).expect("the day is cached");
+    let streams = vec![
+        channel(
+            0,
+            "10",
+            "NBA League Pass 01: Rockets vs Thunder (Rockets In-Arena) @ 27 Dec 03:30 PM ET",
+            "Sports",
+            ItemType::Live,
+        ),
+        channel(
+            1,
+            "11",
+            "NBA League Pass 02: Rockets vs Thunder (Thunder In-Arena) @ 27 Dec 03:30 PM ET",
+            "Sports",
+            ItemType::Live,
+        ),
+    ];
+
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    for key in ["10", "11"] {
+        let record = report.streams.iter().find(|stream| stream.stream_key == key).expect("the stream record exists");
+        assert_ne!(record.event_id.as_deref(), Some("evt-nba"), "stream {key} must not match evt-nba");
+    }
+
+    crate::state::user::set_correction("Provider A", "10", Some("evt-nba")).expect("the correction is stored");
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-nba-feed-14"));
+    assert_eq!(result.channels[0].value.name, "NBA | HOU/OKC (Houston Rockets)");
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-nba").expect("the corrected channel");
+    assert_eq!(stored.feed_side, Some(FeedSide::Away));
+    assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
+
+    on_playlist_loaded(&cfg, "Provider A", &streams).expect("the second hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let record = report.streams.iter().find(|stream| stream.stream_key == "10").expect("the stream record exists");
+    assert_eq!(record.category, MatchCategory::Matched);
+    assert_eq!(record.event_id.as_deref(), Some("evt-nba"));
+    assert_eq!(record.league.as_deref(), Some("nba"));
+    assert_eq!(record.match_method.as_deref(), Some("user_corrected"));
+    assert_eq!(record.feed_side, Some(FeedSide::Away));
+    let other = report.streams.iter().find(|stream| stream.stream_key == "11").expect("the stream record exists");
+    assert_ne!(other.category, MatchCategory::Matched);
+    assert_eq!(other.event_id, None);
+
+    let result = reconcile(&cfg, &request("Main TV")).expect("the second reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "{result:?}");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-nba-feed-14"));
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    let stored = state.channels.iter().find(|channel| channel.event_id == "evt-nba").expect("the corrected channel");
+    assert_eq!(stored.feed_side, Some(FeedSide::Away));
+    assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
+}

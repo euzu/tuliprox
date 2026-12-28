@@ -22,6 +22,7 @@ use crate::{
         classifier::{classify_stream, ClassifiedStream, ClassifyOptions, CustomRegexConfig, StreamCategory},
         detection::DetectionKeywords,
         event_matcher::match_event_card,
+        feed::resolve_event_feed_side,
         identity::{TaughtTeam, TeamIdentityIndex},
         racing_matcher::{match_racing, RacingSettings},
         result::{FailedReason, FilteredReason, MatchMethod, MatchOutcome, ResultCategory},
@@ -435,6 +436,64 @@ impl TeamCandidateIndex {
     }
 }
 
+/// The event type most of the searched leagues carry. Unknown league codes
+/// count as team-vs-team, the safest default.
+pub(crate) fn dominant_event_type(search_leagues: &[String]) -> Option<EventType> {
+    let mut team = 0usize;
+    let mut card = 0usize;
+    let mut event = 0usize;
+    for league in search_leagues {
+        match league_event_type(league) {
+            Some(EventType::EventCard) => card += 1,
+            Some(EventType::Event) => event += 1,
+            _ => team += 1,
+        }
+    }
+    if card > team && card >= event {
+        Some(EventType::EventCard)
+    } else if event > team && event > card {
+        Some(EventType::Event)
+    } else {
+        Some(EventType::TeamVsTeam)
+    }
+}
+
+/// The dominant sport among the group's event-typed leagues.
+pub(crate) fn dominant_event_sport(search_leagues: &[String]) -> Option<&'static str> {
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for league in search_leagues {
+        if league_event_type(league) == Some(EventType::Event) {
+            if let Some(sport) = league_sport(league) {
+                *counts.entry(sport).or_default() += 1;
+            }
+        }
+    }
+    counts.into_iter().max_by_key(|(_, count)| *count).map(|(sport, _)| sport)
+}
+
+/// Classification options that know a source's dominant league shape.
+#[must_use]
+pub(crate) fn classify_options_for<'a>(
+    target_date: NaiveDate,
+    search_leagues: &[String],
+    keywords: &'a DetectionKeywords,
+    custom_regex: Option<&'a CustomRegexConfig>,
+    feed_home_terms: &'a [String],
+    feed_away_terms: &'a [String],
+) -> ClassifyOptions<'a> {
+    let mut options = ClassifyOptions::new(target_date).with_keywords(keywords);
+    if let Some(custom_regex) = custom_regex {
+        options = options.with_custom_regex(custom_regex);
+    }
+    if let Some(sport) = dominant_event_sport(search_leagues) {
+        options = options.with_event_league_sport(sport);
+    }
+    if let Some(event_type) = dominant_event_type(search_leagues) {
+        options = options.with_event_type(event_type);
+    }
+    options.with_feed_terms(feed_home_terms, feed_away_terms)
+}
+
 impl<'a> StreamMatcher<'a> {
     /// Builds a matcher and teaches its identity index the teams of the events
     /// in hand: a team with a game in a league plays in that league, under the
@@ -557,55 +616,25 @@ impl<'a> StreamMatcher<'a> {
         self.config.search_leagues.iter().filter(|league| is_tennis_league(league)).cloned().collect()
     }
 
-    /// Classification options that know the group's dominant league shape.
     fn classify_options(&self, target_date: NaiveDate) -> ClassifyOptions<'_> {
-        let mut options = ClassifyOptions::new(target_date).with_keywords(self.keywords);
-        if let Some(custom_regex) = self.custom_regex.as_ref() {
-            options = options.with_custom_regex(custom_regex);
-        }
-        if let Some(sport) = self.dominant_event_sport() {
-            options = options.with_event_league_sport(sport);
-        }
-        if let Some(event_type) = self.dominant_event_type() {
-            options = options.with_event_type(event_type);
-        }
-        options = options.with_feed_terms(&self.config.feed_home_terms, &self.config.feed_away_terms);
-        options
+        classify_options_for(
+            target_date,
+            &self.config.search_leagues,
+            self.keywords,
+            self.custom_regex.as_ref(),
+            &self.config.feed_home_terms,
+            &self.config.feed_away_terms,
+        )
     }
 
-    /// The event type most of the searched leagues carry. Unknown league codes
-    /// count as team-vs-team, the safest default.
-    fn dominant_event_type(&self) -> Option<EventType> {
-        let mut team = 0usize;
-        let mut card = 0usize;
-        let mut event = 0usize;
-        for league in &self.config.search_leagues {
-            match league_event_type(league) {
-                Some(EventType::EventCard) => card += 1,
-                Some(EventType::Event) => event += 1,
-                _ => team += 1,
-            }
+    fn apply_feed_side(&self, outcomes: &mut [MatchOutcome], classified: &ClassifiedStream) {
+        for outcome in outcomes.iter_mut() {
+            outcome.feed_side = outcome
+                .event
+                .as_ref()
+                .and_then(|event| resolve_event_feed_side(classified, event, self.user_aliases))
+                .or(classified.feed_hint);
         }
-        if card > team && card >= event {
-            Some(EventType::EventCard)
-        } else if event > team && event > card {
-            Some(EventType::Event)
-        } else {
-            Some(EventType::TeamVsTeam)
-        }
-    }
-
-    /// The dominant sport among the group's event-typed leagues.
-    fn dominant_event_sport(&self) -> Option<&'static str> {
-        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for league in &self.config.search_leagues {
-            if league_event_type(league) == Some(EventType::Event) {
-                if let Some(sport) = league_sport(league) {
-                    *counts.entry(sport).or_default() += 1;
-                }
-            }
-        }
-        counts.into_iter().max_by_key(|(_, count)| *count).map(|(sport, _)| sport)
     }
 
     /// Matches one stream. A single-team stream can produce one outcome per
@@ -628,32 +657,29 @@ impl<'a> StreamMatcher<'a> {
         };
         let fingerprint = self.fingerprint(stream_id, stream_name);
         if self.cache.is_user_skipped(&fingerprint) {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::UserSkipped)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("Skipped by user")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::UserSkipped)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("Skipped by user")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
 
         if classified.category == StreamCategory::Placeholder {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::NotEvent)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("unclassifiable")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::NotEvent)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("unclassifiable")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
         if classified.category == StreamCategory::TeamOnly && !self.config.team_streams_enabled {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::NotEvent)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("team_streams_disabled")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::NotEvent)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("team_streams_disabled")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
         if !self.config.name_match_enabled
             && matches!(
@@ -666,18 +692,19 @@ impl<'a> StreamMatcher<'a> {
                     | StreamCategory::AllStar
             )
         {
-            return (
-                vec![MatchOutcome::filtered(FilteredReason::NotEvent)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detail("name_match_disabled")],
-                classified,
-            );
+            let mut outcomes = vec![MatchOutcome::filtered(FilteredReason::NotEvent)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detail("name_match_disabled")];
+            self.apply_feed_side(&mut outcomes, &classified);
+            return (outcomes, classified);
         }
 
         if self.config.negative_cache_enabled {
             if let Some(replayed) = self.replayed_failure(&fingerprint, stream_name, stream_id, target_date) {
-                return (vec![replayed], classified);
+                let mut outcomes = vec![replayed];
+                self.apply_feed_side(&mut outcomes, &classified);
+                return (outcomes, classified);
             }
         }
 
@@ -689,7 +716,9 @@ impl<'a> StreamMatcher<'a> {
                 | StreamCategory::AllStar
         ) {
             if let Some(cached) = self.cached_match(&fingerprint, &classified, target_date, stream_id, stream_name) {
-                return (vec![cached], classified);
+                let mut outcomes = vec![cached];
+                self.apply_feed_side(&mut outcomes, &classified);
+                return (outcomes, classified);
             }
         }
 
@@ -714,6 +743,7 @@ impl<'a> StreamMatcher<'a> {
         };
 
         self.remember(&fingerprint, &outcomes, target_date);
+        self.apply_feed_side(&mut outcomes, &classified);
         for outcome in &mut outcomes {
             if outcome.stream_name.is_none() {
                 outcome.stream_name = Some(stream_name.to_string());
@@ -1002,16 +1032,15 @@ impl<'a> StreamMatcher<'a> {
             let event =
                 entry.pinned_event.as_deref().cloned().or_else(|| self.listed_event(&entry.league, &entry.event_id))?;
             self.cache.touch(fingerprint, self.config.generation);
-            return Some(
-                MatchOutcome::matched(MatchMethod::UserCorrected, event)
-                    .with_stream_name(stream_name)
-                    .with_stream_id(stream_id)
-                    .with_detected_league(&entry.league)
-                    .with_parsed_sides(
-                        classified.team1.as_deref().unwrap_or(""),
-                        classified.team2.as_deref().unwrap_or(""),
-                    ),
-            );
+            let outcome = MatchOutcome::matched(MatchMethod::UserCorrected, event)
+                .with_stream_name(stream_name)
+                .with_stream_id(stream_id)
+                .with_detected_league(&entry.league)
+                .with_parsed_sides(
+                    classified.team1.as_deref().unwrap_or(""),
+                    classified.team2.as_deref().unwrap_or(""),
+                );
+            return Some(outcome);
         }
 
         // The event comes from the current pool: a verdict whose event is gone is a
@@ -1280,6 +1309,9 @@ mod tests {
             sport_hint: None,
             custom_regex_used: false,
             feed_hint: None,
+            feed_team_hint: None,
+            feed_text: String::new(),
+            matchup_split: None,
         }
     }
 
