@@ -258,3 +258,195 @@ async fn seed_old_epg(ctx: &PlaylistProcessingContext<CollectSink>, target: &Con
         assert_eq!(guide[0].1.as_ref().unwrap().programmes.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn replace_target_contents_with_all_inputs_disabled_empties_outputs_while_normal_keeps_them() {
+    let root = tempfile::tempdir().unwrap();
+    let server = TestXtreamServer::start([2, 2, 2]);
+    let ctx = processing_context_with_events(root.path(), CollectSink::default());
+    let mut input = test_input(&server.base_url, ConfigInputUpdateQualityDto::default(), 3600, &[]);
+    let cache = Arc::new(PlaylistStorageState::new());
+    let target = mixed_target();
+    install_source(&ctx, &input, &target);
+    let permit = UpdateGuard::new();
+
+    let (_, error) = tuliprox_repository::persist_input_playlist(&ctx.config, &input, groups("old", 100)).await;
+    assert!(error.is_none(), "{error:?}");
+    seed_valid_cluster_cache(&ctx, &input).await;
+    let seed_run = super::target_staging::replacement_run(&ctx, &cache, &permit, input.id, "seed", &[&target])
+        .with_plugins(FileRenderer { fail: false });
+    assert_eq!(exec_processing(seed_run).await.state, PlaylistUpdateState::Success);
+    fs::write(root.path().join("strm/foreign.txt"), "foreign").unwrap();
+    check_mixed(&ctx, &cache, &target, root.path(), Some("old")).await;
+    seed_old_epg(&ctx, &target).await;
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    Arc::make_mut(&mut input).enabled = false;
+    install_source(&ctx, &input, &target);
+    let run_without_input_action = |id: &str, replace: bool| {
+        let sources = ctx.config.sources.load();
+        ProcessingRun::for_run(
+            id.into(),
+            ctx.client.clone(),
+            ctx.config.clone(),
+            Arc::new(ProcessTargets {
+                enabled: true,
+                inputs: vec![input.id],
+                targets: vec![target.id],
+                target_names: vec![target.name.clone()],
+            }),
+            ctx.events.clone(),
+        )
+        .with_expected_scope(Some(sources.playlist_update_scope()))
+        .with_playlist_state(cache.clone())
+        .with_update_guard(permit.clone())
+        .with_replace_target_contents(replace)
+        .with_plugins(FileRenderer { fail: false })
+    };
+
+    let normal_outcome = exec_processing(run_without_input_action("normal-disabled", false)).await;
+    assert_eq!(normal_outcome.state, PlaylistUpdateState::Success);
+    check_mixed(&ctx, &cache, &target, root.path(), Some("old")).await;
+
+    let _ = std::mem::take(&mut *ctx.events.0.lock().unwrap());
+    let replace_outcome = exec_processing(run_without_input_action("replace-disabled", true)).await;
+    assert_eq!(replace_outcome.state, PlaylistUpdateState::Success);
+    check_mixed(&ctx, &cache, &target, root.path(), None).await;
+    assert_empty_target_categories(&ctx.config, &target, &XTREAM_CLUSTER).await;
+    let config = ctx.config.config.load_full();
+    let target_dir = get_target_storage_path(&config, &target.name).unwrap();
+    let xtream = xtream_get_storage_path(&config, &target.name).unwrap();
+    assert!(!m3u_get_epg_file_path_for_target(&target_dir).exists());
+    assert!(!xtream_get_epg_file_path_for_target(&xtream).exists());
+    let events = std::mem::take(&mut *ctx.events.0.lock().unwrap());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventMessage::PlaylistUpdate(summary)
+            if summary.run_id.as_ref().is_some_and(|id| id.as_ref() == "replace-disabled")
+                && summary.state == PlaylistUpdateState::Success
+                && summary.stats.iter().flat_map(|s| &s.targets).any(|t| t.name == target.name && t.success)
+    )));
+    assert_eq!(server.finish(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn replace_target_contents_keeps_old_data_when_enabled_input_fails_and_uses_only_enabled_input() {
+    let root = tempfile::tempdir().unwrap();
+    let failing_server = TestXtreamServer::start_with_statuses(
+        fixture_responses([2, 2, 2]),
+        HashMap::from([("get_vod_streams".to_string(), reqwest::StatusCode::SERVICE_UNAVAILABLE)]),
+    );
+    let working_server = TestXtreamServer::start([2, 2, 2]);
+    let ctx = processing_context_with_events(root.path(), CollectSink::default());
+    let mut first = test_input(&failing_server.base_url, ConfigInputUpdateQualityDto::default(), 3600, &[]);
+    Arc::make_mut(&mut first).id = 1;
+    Arc::make_mut(&mut first).name = "first".intern();
+    let mut second = test_input(&working_server.base_url, ConfigInputUpdateQualityDto::default(), 3600, &[]);
+    Arc::make_mut(&mut second).id = 2;
+    Arc::make_mut(&mut second).name = "second".intern();
+    let cache = Arc::new(PlaylistStorageState::new());
+    let target = mixed_target();
+    let permit = UpdateGuard::new();
+
+    let (_, error) = tuliprox_repository::persist_input_playlist(&ctx.config, &first, groups("old", 100)).await;
+    assert!(error.is_none(), "{error:?}");
+    seed_valid_cluster_cache(&ctx, &first).await;
+    install_source(&ctx, &first, &target);
+    let seed = super::target_staging::replacement_run(&ctx, &cache, &permit, first.id, "seed-first", &[&target])
+        .with_plugins(FileRenderer { fail: false });
+    assert_eq!(exec_processing(seed).await.state, PlaylistUpdateState::Success);
+    fs::write(root.path().join("strm/foreign.txt"), "foreign").unwrap();
+    check_mixed(&ctx, &cache, &target, root.path(), Some("old")).await;
+    assert!(failing_server.requests.lock().unwrap().is_empty());
+
+    // Enabled input that fails must never empty the target.
+    let mut sources = (*ctx.config.sources.load_full()).clone();
+    sources.inputs = vec![first.clone()];
+    sources.sources = vec![ConfigSource { inputs: vec![first.name.clone()], targets: vec![target.clone()] }];
+    ctx.config.sources.store(Arc::new(sources));
+    let failing_run =
+        super::target_staging::replacement_run(&ctx, &cache, &permit, first.id, "enabled-fail", &[&target])
+            .with_input_refresh(Some(InputRefreshOverride { input_id: first.id, policy: InputRefreshPolicy::REFRESH }))
+            .with_plugins(FileRenderer { fail: false });
+    assert_eq!(exec_processing(failing_run).await.state, PlaylistUpdateState::Failure);
+    check_mixed(&ctx, &cache, &target, root.path(), Some("old")).await;
+    assert_ne!(failing_server.finish(), [] as [String; 0]);
+
+    // Two inputs, one disabled and one enabled: publishes only the enabled input's entries.
+    let (_, error) = tuliprox_repository::persist_input_playlist(&ctx.config, &second, groups("new", 500)).await;
+    assert!(error.is_none(), "{error:?}");
+    seed_valid_cluster_cache(&ctx, &second).await;
+    Arc::make_mut(&mut first).enabled = false;
+    let mut sources = (*ctx.config.sources.load_full()).clone();
+    sources.inputs = vec![first.clone(), second.clone()];
+    sources.sources =
+        vec![ConfigSource { inputs: vec![first.name.clone(), second.name.clone()], targets: vec![target.clone()] }];
+    ctx.config.sources.store(Arc::new(sources));
+    let mixed_run =
+        super::target_staging::replacement_run(&ctx, &cache, &permit, second.id, "one-disabled", &[&target])
+            .with_plugins(FileRenderer { fail: false });
+    assert_eq!(exec_processing(mixed_run).await.state, PlaylistUpdateState::Success);
+    check_mixed(&ctx, &cache, &target, root.path(), Some("new")).await;
+
+    // Leaving out the enabled input next to the disabled one must fail and keep the active outputs.
+    let _ = std::mem::take(&mut *ctx.events.0.lock().unwrap());
+    let omitted_enabled_run =
+        super::target_staging::replacement_run(&ctx, &cache, &permit, first.id, "omitted-enabled", &[&target])
+            .with_plugins(FileRenderer { fail: false });
+    assert_eq!(exec_processing(omitted_enabled_run).await.state, PlaylistUpdateState::Failure);
+    check_mixed(&ctx, &cache, &target, root.path(), Some("new")).await;
+    let events = std::mem::take(&mut *ctx.events.0.lock().unwrap());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventMessage::PlaylistUpdateProgress(progress)
+            if progress.input_id == Some(first.id)
+                && progress.failure_reason.as_deref().is_some_and(|reason| {
+                    reason.contains("enabled input 'second' is not selected")
+                })
+    )));
+    assert_eq!(working_server.finish(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn replace_target_contents_with_all_inputs_disabled_reports_failure_reason_for_disabled_input() {
+    let root = tempfile::tempdir().unwrap();
+    let server = TestXtreamServer::start([2, 2, 2]);
+    let ctx = processing_context_with_events(root.path(), CollectSink::default());
+    let mut input = test_input(&server.base_url, ConfigInputUpdateQualityDto::default(), 3600, &[]);
+    let cache = Arc::new(PlaylistStorageState::new());
+    let target = mixed_target();
+    install_source(&ctx, &input, &target);
+    let permit = UpdateGuard::new();
+
+    let (_, error) = tuliprox_repository::persist_input_playlist(&ctx.config, &input, groups("old", 100)).await;
+    assert!(error.is_none(), "{error:?}");
+    seed_valid_cluster_cache(&ctx, &input).await;
+    let seed_run = super::target_staging::replacement_run(&ctx, &cache, &permit, input.id, "seed", &[&target])
+        .with_plugins(FileRenderer { fail: false });
+    assert_eq!(exec_processing(seed_run).await.state, PlaylistUpdateState::Success);
+    fs::write(root.path().join("strm/foreign.txt"), "foreign").unwrap();
+    check_mixed(&ctx, &cache, &target, root.path(), Some("old")).await;
+
+    Arc::make_mut(&mut input).enabled = false;
+    install_source(&ctx, &input, &target);
+    let _ = std::mem::take(&mut *ctx.events.0.lock().unwrap());
+    let failing_run =
+        super::target_staging::replacement_run(&ctx, &cache, &permit, input.id, "disabled-fail", &[&target])
+            .with_plugins(FileRenderer { fail: true });
+    assert_eq!(exec_processing(failing_run).await.state, PlaylistUpdateState::Failure);
+    check_mixed(&ctx, &cache, &target, root.path(), Some("old")).await;
+    let events = std::mem::take(&mut *ctx.events.0.lock().unwrap());
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            EventMessage::PlaylistUpdateProgress(progress)
+                if progress.input_id == Some(input.id)
+                    && progress.failure_reason.as_deref().is_some_and(|reason| {
+                        reason.contains(&target.name) && reason.contains("fixture renderer failed after writing")
+                    })
+        )),
+        "expected failure reason on disabled input {}, got {events:?}",
+        input.id
+    );
+    assert_eq!(server.finish(), Vec::<String>::new());
+}

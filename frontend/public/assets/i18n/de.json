@@ -908,7 +908,8 @@
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Installiertes Plugin, dem der geplante Task gehört.",
       "PLUGIN_TASK": "Im Manifest des ausgewählten Plugins definierter Task für den Zeitplan.",
-      "EPG_SOURCES": "Benannte EPG-Quellen (`epg_sources` in source.yml), die planmäßig heruntergeladen werden. Ohne Auswahl werden alle EPG-Quellen heruntergeladen, auch Quellen mit eigener URL in einer Eingabe. Mit Auswahl werden nur die benannten Quellen heruntergeladen, plus jedes Programm, das noch nie gespeichert wurde, benannt oder nicht, weil das Ziel es sonst verlieren würde."
+      "EPG_SOURCES": "Benannte EPG-Quellen (`epg_sources` in source.yml), die planmäßig heruntergeladen werden. Ohne Auswahl werden alle EPG-Quellen heruntergeladen, auch Quellen mit eigener URL in einer Eingabe. Mit Auswahl werden nur die benannten Quellen heruntergeladen, plus jedes Programm, das noch nie gespeichert wurde, benannt oder nicht, weil das Ziel es sonst verlieren würde.",
+      "REPLACE_TARGET_CONTENTS": "Nur für PlaylistUpdate verfügbar. Ersetzt nach einem erfolgreichen Update alle Ausgaben jedes Ziels, einschließlich der Veröffentlichung eines leeren Ergebnisses, wenn alle Eingaben dieses Ziels deaktiviert sind. Aktivierte Eingaben, die fehlschlagen, leeren ein Ziel nie."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -4003,6 +4004,9 @@
       "FAIL": "Playlist update failed!",
       "FORCE_CONFIRM": "The input will be reloaded regardless of its cache. The configured update quality is bypassed for this run. A technically successful empty provider result can clear the selected clusters. Existing data remains active after network, parsing, persistence, or publication errors.",
       "FORCE_REPLACE_CONFIRM": "Der Input wird ohne seinen Cache neu geladen. Die konfigurierte Qualitätsprüfung wird für diesen Lauf umgangen. Nach einem erfolgreichen Update werden alle Ausgaben der ausgewählten Targets vollständig ersetzt. Ein erfolgreiches leeres Ergebnis kann diese Targets vollständig leeren. Schlägt das Update oder die Veröffentlichung fehl, bleibt der bisherige Stand verfügbar.",
+      "DISABLED_REPLACE_CONFIRM": "Alle Inputs für die ausgewählten Targets sind deaktiviert. Das Ersetzen der Target-Inhalte leert alle Ausgaben dieser Targets, und jedes Target bleibt leer, bis wieder ein Input aktiv ist.",
+      "DISABLED_REPLACE_DESCRIPTION": "Alle Ausgaben ausgewählter Targets leeren, deren Inputs alle deaktiviert sind. Es wird nichts heruntergeladen.",
+      "DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT": "Kein auswählbares Target hat alle Inputs deaktiviert. Targets mit einem aktiven Input können nur über einen aktivierten Input ersetzt werden.",
       "IDENTICAL_POPULATION": "Identical population",
       "INPUT_ACCEPTED": "Started {action} for {input}.",
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",

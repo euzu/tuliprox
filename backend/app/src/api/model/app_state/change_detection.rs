@@ -225,6 +225,7 @@ pub(super) fn schedules_changed(a: &[ScheduleConfig], b: &[ScheduleConfig]) -> b
             if used[idx]
                 || candidate.schedule != schedule.schedule
                 || candidate.task_type != schedule.task_type
+                || candidate.replace_target_contents != schedule.replace_target_contents
                 || candidate.plugin != schedule.plugin
                 || candidate.task != schedule.task
                 || !names_match(schedule.epg_sources.as_ref(), candidate.epg_sources.as_ref())
@@ -321,6 +322,7 @@ mod tests {
             epg_sources: Some(epg_sources.iter().map(ToString::to_string).collect()),
             plugin: None,
             task: None,
+            replace_target_contents: false,
         };
         assert!(schedules_changed(&[schedule(&["sport", "sport"])], &[schedule(&["sport", "news"])]));
         assert!(!schedules_changed(&[schedule(&["sport", "news"])], &[schedule(&["news", "sport"])]));

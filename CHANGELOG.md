@@ -28,6 +28,13 @@
   a value in the block wins over the old key of the same field, and the log names the old keys that
   stay in the file. An older version does not know the new blocks and refuses a file that uses them,
   so convert the blocks back to the flat keys before a downgrade.
+- **Replace target contents when all inputs are disabled.** `POST /api/v1/playlist/update` with `replace_target_contents: true`
+  and explicit `target_ids`, as well as a disabled input card in the Web UI, can clear targets whose inputs are all disabled
+  without downloading anything. Schedules of type `PlaylistUpdate` accept `replace_target_contents: true` (default `false`)
+  to publish the run's result across every output of each active or listed target and clear disabled-only targets. An enabled
+  input that fails (network/HTTP error, refused account, empty response or quality gate) never empties a target: the
+  replacement fails and existing data stays active. Only a forced update, which skips the quality gate, accepts an
+  empty response as the new content.
 - **Template, Sports Enricher and Matchday pages now use the UI kit.** Their buttons, inputs, selects, tabs and tables
   are the `tp-*` elements of `_sdk/ui.css` and `_sdk/ui.js`; the pages keep only their layout styles. Matchday drops
   its bundled font file and uses the web UI font of the kit. **Add alias** and **Save correction** in Matchday work now;

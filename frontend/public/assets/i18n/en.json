@@ -915,7 +915,8 @@
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Installed plugin that owns the scheduled task.",
       "PLUGIN_TASK": "Declared task from the selected plugin manifest to execute on schedule.",
-      "EPG_SOURCES": "Named EPG sources (`epg_sources` in source.yml) to download on schedule. No selection downloads all EPG sources, including sources with an own URL in an input. A selection downloads only the named sources, plus any guide that was never stored, named or not, because the target would lose it otherwise."
+      "EPG_SOURCES": "Named EPG sources (`epg_sources` in source.yml) to download on schedule. No selection downloads all EPG sources, including sources with an own URL in an input. A selection downloads only the named sources, plus any guide that was never stored, named or not, because the target would lose it otherwise.",
+      "REPLACE_TARGET_CONTENTS": "Available only for PlaylistUpdate. Replaces all outputs of each run target after a successful update, including publishing an empty result when all inputs of that target are disabled. Enabled inputs that fail never empty a target."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -4003,6 +4004,9 @@
       "FAIL": "Playlist update failed!",
       "FORCE_CONFIRM": "The input will be reloaded regardless of its cache. The configured update quality is bypassed for this run. A technically successful empty provider result can clear the selected clusters. Existing data remains active after network, parsing, persistence, or publication errors.",
       "FORCE_REPLACE_CONFIRM": "The input will be reloaded without its cache. The configured update quality is bypassed for this run. After a successful update, all outputs of the selected targets will be replaced. A successful empty result can clear those targets completely. Existing data remains active if the update or publication fails.",
+      "DISABLED_REPLACE_CONFIRM": "All inputs for the selected targets are disabled. Replacing target contents will clear all outputs of these targets, and each target will remain empty until an input is active again.",
+      "DISABLED_REPLACE_DESCRIPTION": "Clear all outputs of selected targets whose inputs are all disabled. Nothing is downloaded.",
+      "DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT": "No selectable target has all inputs disabled. Targets with an active input can only be replaced from an enabled input.",
       "IDENTICAL_POPULATION": "Identical population",
       "INPUT_ACCEPTED": "Started {action} for {input}.",
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",

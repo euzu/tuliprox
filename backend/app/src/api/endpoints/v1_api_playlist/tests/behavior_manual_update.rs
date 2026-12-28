@@ -849,6 +849,120 @@ async fn replace_target_contents_requires_write_scope_and_eligible_explicit_targ
     assert!(!queue.try_recv().unwrap().replace_target_contents);
 }
 
+fn disabled_only_replace_fixture() -> (String, String, mpsc::Receiver<crate::api::model::PlaylistUpdateJob>, Router) {
+    use crate::{
+        auth::create_jwt_web_user,
+        model::{ConfigSource, M3uTargetOutput, TargetOutput},
+    };
+    use shared::model::{Permission, UserId, WebAuthConfigDto, WebUiConfigDto};
+
+    let m3u_output = TargetOutput::M3u(M3uTargetOutput {
+        filename: None,
+        include_type_in_url: false,
+        mask_redirect_url: false,
+        filter: None,
+    });
+    let with_output = |id: u16, name: &str, enabled: bool| {
+        let mut target = playlist_update_target(id, name);
+        let inner = Arc::make_mut(&mut target);
+        inner.enabled = enabled;
+        inner.output.push(m3u_output.clone());
+        target
+    };
+    let disabled_input = Arc::new(ConfigInput {
+        id: 4,
+        name: "disabled-provider".intern(),
+        input_type: InputType::M3u,
+        enabled: false,
+        ..Default::default()
+    });
+    let enabled_input = Arc::new(ConfigInput {
+        id: 5,
+        name: "enabled-provider".intern(),
+        input_type: InputType::M3u,
+        enabled: true,
+        ..Default::default()
+    });
+    let config = Arc::new(test_app_config(
+        disabled_input.clone(),
+        ConfigSource {
+            inputs: vec![disabled_input.name.clone()],
+            targets: vec![with_output(1, "disabled-only", true), with_output(2, "disabled-target", false)],
+        },
+    ));
+    let mut sources = (*config.sources.load_full()).clone();
+    sources.inputs.push(enabled_input.clone());
+    sources.sources.push(ConfigSource {
+        inputs: vec![disabled_input.name.clone(), enabled_input.name.clone()],
+        targets: vec![with_output(3, "mixed", true)],
+    });
+    config.sources.store(Arc::new(sources));
+    let auth =
+        WebAuthConfigDto { issuer: "local-fixture".into(), secret: "fixture signing key".into(), ..Default::default() };
+    let web = crate::model::WebUiConfig::from(&WebUiConfigDto { auth: Some(auth), ..Default::default() });
+    let writer = create_jwt_web_user(
+        web.auth.as_ref().unwrap(),
+        "writer",
+        Permission::PlaylistWrite.into(),
+        0,
+        UserId::web("writer"),
+    )
+    .unwrap();
+    config.config.store(Arc::new(Config { web_ui: Some(web), ..Config::default() }));
+    let revision = config.sources.load().playlist_update_scope().revision();
+    let (sender, queue) = mpsc::channel(2);
+    let app = test_app_state_with_manual_update_sender(config, sender);
+    let router = super::super::v1_api_playlist_register_with_permissions(Router::new(), &app).with_state(app);
+    (writer, revision, queue, router)
+}
+
+#[tokio::test]
+async fn replace_target_contents_without_input_action_requires_all_inputs_disabled() {
+    let (writer, revision, mut queue, router) = disabled_only_replace_fixture();
+    let post = |scope: Option<&str>, body: serde_json::Value| {
+        let mut request = Request::post("/playlist/update")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {writer}"));
+        if let Some(scope) = scope {
+            request = request.header("if-match", scope);
+        }
+        router.clone().oneshot(request.body(Body::from(body.to_string())).unwrap())
+    };
+
+    for (scope, body, status) in [
+        (None, json!({"target_ids": [1], "replace_target_contents": true}), StatusCode::PRECONDITION_REQUIRED),
+        (Some(revision.as_str()), json!({"target_ids": [2], "replace_target_contents": true}), StatusCode::BAD_REQUEST),
+        (Some(revision.as_str()), json!({"target_ids": [3], "replace_target_contents": true}), StatusCode::BAD_REQUEST),
+        (
+            Some(revision.as_str()),
+            json!({"target_ids": [1, 3], "replace_target_contents": true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(revision.as_str()),
+            json!({
+                "target_ids": [1],
+                "replace_target_contents": true,
+                "input_refresh": {"input_id": 4, "policy": InputRefreshPolicy::NORMAL}
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(post(scope, body.clone()).await.unwrap().status(), status, "body={body}");
+        assert!(queue.try_recv().is_err());
+    }
+
+    assert_eq!(
+        post(Some(&revision), json!({"target_ids": [1], "replace_target_contents": true})).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    let accepted = queue.try_recv().unwrap();
+    assert_eq!(accepted.targets.targets, [1]);
+    assert!(accepted.replace_target_contents);
+    assert_eq!(accepted.input_action, None);
+    assert_eq!(accepted.expected_scope.unwrap().revision(), revision);
+}
+
 #[tokio::test]
 async fn tv_channel_rebuild_runs_without_a_local_library() {
     let input = Arc::new(ConfigInput {

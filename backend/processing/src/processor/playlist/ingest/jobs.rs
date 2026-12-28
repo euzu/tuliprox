@@ -1,7 +1,8 @@
 use super::{
-    super::target::record_target_replacement_failure, acquisition::InputAcquisition, download_input, is_input_enabled,
-    is_target_enabled, join_arc_strs, process_targets, target_waiting_message, with_sequential_group,
-    InputCompletionFacts, InputRunOutcome, PlaylistProcessingContext, XmltvEpgProvider,
+    super::target::{record_target_replacement_failure, source_report_input_ids},
+    acquisition::InputAcquisition,
+    download_input, is_input_enabled, is_target_enabled, join_arc_strs, process_targets, target_waiting_message,
+    with_sequential_group, InputCompletionFacts, InputRunOutcome, PlaylistProcessingContext, XmltvEpgProvider,
 };
 use crate::{fetched_playlist::FetchedPlaylist, metadata_sink::MetadataUpdateSink, parser::xmltv::TVGuide};
 use futures::{FutureExt, StreamExt};
@@ -307,6 +308,11 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
             };
             if is_input_enabled(input, &ctx.user_targets) {
                 enabled_inputs.push((index, input));
+            } else if !input.enabled {
+                disabled_inputs.push(input.name.clone());
+            } else if ctx.replace_target_contents {
+                // Only inputs disabled in config count as absent when replacing target contents.
+                replacement_blockers.push(format!("enabled input '{}' is not selected", input.name));
             } else {
                 disabled_inputs.push(input.name.clone());
             }
@@ -382,30 +388,33 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
                 join_arc_strs(&disabled_inputs, ", ")
             );
         }
-        if ctx.replace_target_contents && (!replacement_blockers.is_empty() || source_playlists.is_empty()) {
+        if ctx.replace_target_contents
+            && (!replacement_blockers.is_empty() || (source_downloaded && source_playlists.is_empty()))
+        {
             if replacement_blockers.is_empty() {
                 replacement_blockers.push("no usable inputs".to_string());
             }
+            let report_input_ids = source_report_input_ids(&sources, source, &ctx.user_targets);
             for target in source.targets.iter().filter(|target| is_target_enabled(target, &ctx.user_targets)) {
                 errors.insert(
                     0,
                     record_target_replacement_failure(
                         &ctx,
                         &target.name,
-                        enabled_inputs.iter().map(|(_, input)| input.id),
+                        report_input_ids.iter().copied(),
                         &replacement_blockers.join(", "),
                     ),
                 );
                 target_stats.push(TargetStats::failure(&target.name));
             }
-        } else if source_downloaded {
+        } else if source_downloaded || ctx.replace_target_contents {
             if !blockers.is_empty() {
                 for target in source.targets.iter().filter(|target| is_target_enabled(target, &ctx.user_targets)) {
                     for input_name in &blockers {
                         broadcast_step("Playlist download", &target_waiting_message(&target.name, input_name));
                     }
                 }
-            } else if source_playlists.is_empty() {
+            } else if source_downloaded && source_playlists.is_empty() {
                 debug!("Source at index {source_idx} is empty");
                 errors.push(TuliproxError::RepositoryPlaylist(format!(
                     "Source at index {source_idx} is empty: {}",
