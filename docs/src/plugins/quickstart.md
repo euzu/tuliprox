@@ -295,6 +295,25 @@ curl -s "http://127.0.0.1:8901/get.php?username=demo&password=demo&type=m3u_plus
 The `News One` entry now carries `group-title="Plugin News"`, and `Sport One` keeps `group-title="Sport"`. That is the
 result of the quickstart: the plugin changed the playlist.
 
+## The menu page
+
+The template ships a menu page in `ui/` (`ui/menu.html`, source `ui/menu.ts`, compiled `ui/menu.js`). It is built with
+the UI kit the server delivers next to the bridge, so it follows the theme and locale of the web UI. The page loads
+`_sdk/ui.css` and `_sdk/ui.js` and writes its button as a `tp-button` whose label comes from the locale:
+
+```html
+<link rel="stylesheet" href="_sdk/ui.css">
+<tp-button id="toast" variant="primary"></tp-button>
+<script src="_sdk/bridge.js"></script>
+<script src="_sdk/ui.js"></script>
+<script src="menu.js"></script>
+```
+
+In `ui/menu.ts`, `render()` sets the heading, hint, slot and locale texts and the button label with
+`setAttribute("label", bridge.t("menu.show_toast"))`; a click on the button sends the toast. After editing `ui/menu.ts`,
+compile it to `ui/menu.js` in `$PLUGIN_DIR` (the command is in the header of the file) and repackage. See
+[Custom UI](./custom-ui.md) for the kit elements, attributes, properties and events.
+
 ## How to tell it worked
 
 - The playlist from step 10 has `Plugin News` where step 5 had `News`.

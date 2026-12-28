@@ -143,20 +143,6 @@ button {
   display: none !important;
 }
 
-select {
-  padding: 2px 4px;
-  background: transparent;
-  color: var(--text-color);
-  border: 1px solid var(--border-color);
-  border-radius: var(--border-radius);
-}
-
-select option {
-  background-color: var(--popup-background-color);
-  color: var(--popup-color);
-  border-color: var(--popup-border-color);
-}
-
 option {
   cursor: pointer;
 }
@@ -1644,11 +1630,15 @@ dialog::backdrop {
 html,
 body {
   margin: 0;
-  padding: 0;
   background: transparent;
 }
 
+html {
+  padding: 0;
+}
+
 body {
+  padding: var(--padding-default);
   color: var(--text-color);
   font-family: "Montserrat", system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: var(--font-size-base);
@@ -1710,6 +1700,13 @@ tp-checkbox .tp__checkbox {
 
 .tp__input--error .tp__select-wrapper {
   border-color: var(--error-color);
+}
+
+tp-icon-button .tp__icon-button:focus-visible,
+tp-icon-button .tp__icon-button.primary:focus-visible,
+tp-icon-button .tp__icon-button.secondary:focus-visible,
+tp-icon-button .tp__icon-button.active:focus-visible {
+  outline: 2px solid var(--input-focus-border-color);
 }
 
 .tp__select > label {

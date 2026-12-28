@@ -72,8 +72,8 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 
 ## Requirements
 
-- tuliprox **3.4.25 or newer**. The manifest sets `min_tuliprox_version: 3.4.25`; an older host marks the plugin
-  invalid with ``it needs tuliprox 3.4.25 or newer, this is <version>``.
+- tuliprox **3.4.47 or newer**. The manifest sets `min_tuliprox_version: 3.4.47`; an older host marks the plugin
+  invalid with ``it needs tuliprox 3.4.47 or newer, this is <version>``.
 - The host contract `managed-channel-hooks-v1-1`, the host imports `host-v1-2` and `host-v1-4`, and plugin SDK 1.1.0.
 - Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url`), the
   OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key), the Jolpica-F1 API
@@ -533,8 +533,9 @@ in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it
 - **Matchday** in the menu: a page with the tabs **Match report** (per input: matched streams with their event,
   unmatched streams with their reason, and counts), **Channels** (the stored plan per binding, with numbers, event,
   start, delete time and members), **Events** (the cached events for a league and date range, with the days that
-  are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page follows the
-  host locale; `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
+  are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page is built with
+  the UI kit (`_sdk/ui.css` and `_sdk/ui.js`, with the web UI font) and follows the host locale; `ui/locales` holds
+  `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
 - Channel bindings are edited on the target or input itself, in its **Managed channels** section. The settings
   form in the Plugin Manager is built from `config-schema.json`, and every `title` and `description` there is a
   locale key.
@@ -891,7 +892,7 @@ is open`, `off-season` or `the game has no matched stream`).
 
 ### The plugin is invalid or never loads
 
-An older host reports ``it needs tuliprox 3.4.25 or newer``. A host without `managed-channel-hooks-v1-1` or
+An older host reports ``it needs tuliprox 3.4.47 or newer``. A host without `managed-channel-hooks-v1-1` or
 `host-v1-4` cannot load the component at all. Approving without all four capabilities leaves the plugin unable to run
 its task or its network calls.
 

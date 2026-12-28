@@ -4,6 +4,7 @@ id: sports-enricher
 name: Sports Enricher
 version: 1.0.0
 api_version: 1
+min_tuliprox_version: 3.4.47   # the first version with the UI kit for pages
 category: metadata
 author: tuliprox contributors
 homepage: https://github.com/tuliprox/tuliprox

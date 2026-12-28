@@ -20,7 +20,7 @@
     view = next;
     document.title = tuliprox.t('tile.title');
     $('heading').textContent = tuliprox.t('tile.title');
-    $('reload').textContent = tuliprox.t('guide.reload');
+    $('reload').setAttribute('label', tuliprox.t('guide.reload'));
     c.clear($('facts'));
     var box = $('message');
     box.hidden = view.configured;

@@ -21,10 +21,12 @@
     $("kit-tabs-out").textContent = "tab: " + event.detail.id;
   });
 
-  $("kit-form").addEventListener("submit", (event) => {
-    event.preventDefault();
+  // The sandbox of the frame blocks form submits, so the button reads the form.
+  $("kit-form-submit").addEventListener("click", () => {
+    const form = $("kit-form");
+    if (!form.reportValidity()) return;
     const entries = [];
-    new FormData(event.target).forEach((value, key) => entries.push(key + "=" + value));
+    new FormData(form).forEach((value, key) => entries.push(key + "=" + value));
     $("kit-form-out").textContent = entries.join(", ");
   });
 })();

@@ -3,44 +3,16 @@
 // Usage: node test/plugin-ui/run.mjs [web dir] [screenshot directory]
 // The web dir is the built web UI (frontend/dist): the theme values come from its styles.
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { check, openBrowser, sleep, until } from '../browser/browser.mjs';
+import { applyTheme, readTheme, startFrameServer } from './server.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '../..');
 const webDir = path.resolve(process.argv[2] ?? path.join(repoRoot, 'frontend/dist'));
 const shotDir = process.argv[3] ? path.resolve(process.argv[3]) : undefined;
-
-// The names the web UI passes to a frame.
-function themeTokenNames() {
-  const source = fs.readFileSync(path.join(repoRoot, 'frontend/src/app/components/plugins/plugin_frame.rs'), 'utf8');
-  const start = source.indexOf('THEME_TOKENS');
-  return [...source.slice(start, source.indexOf('];', start)).matchAll(/"(--[a-z0-9-]+)"/g)].map((match) => match[1]);
-}
-
-// The frame policy, read from the backend constant it ships with.
-function frameCsp() {
-  const source = fs.readFileSync(path.join(repoRoot, 'backend/plugins/src/ui_assets.rs'), 'utf8');
-  const start = source.indexOf('FRAME_CSP: &str = "') + 'FRAME_CSP: &str = "'.length;
-  let value = '';
-  let index = start;
-  while (index < source.length) {
-    const char = source[index];
-    if (char === '\\' && source[index + 1] === '\n') {
-      index += 2;
-      while (source[index] === ' ' || source[index] === '\t') index += 1;
-    } else if (char === '"') {
-      break;
-    } else {
-      value += char;
-      index += 1;
-    }
-  }
-  return value;
-}
 
 const BRIDGE_STUB = `(function () {
   'use strict';
@@ -62,7 +34,6 @@ const BRIDGE_STUB = `(function () {
 })();`;
 
 function startServer() {
-  const csp = frameCsp();
   const fixtureUi = path.join(repoRoot, 'plugins/plugin-api/fixtures/ui-demo/ui');
   const files = new Map([
     ['/menu.html', [path.join(fixtureUi, 'menu.html'), 'text/html; charset=utf-8']],
@@ -81,59 +52,39 @@ function startServer() {
   check(demoPage.includes(kitScript), 'the demo page loads the kit');
   const pages = new Map([
     ['/theme.html', '<!doctype html><html><head><link rel="stylesheet" href="main.css"></head><body></body></html>'],
+    ['/plain.html', '<!doctype html><html><head><link rel="stylesheet" href="_sdk/ui.css"></head><body><p>plain</p></body></html>'],
     // The same page with the script in the head: it runs before the elements are parsed.
     ['/head.html', demoPage.replace(kitScript, '').replace('</head>', `${kitScript}</head>`)],
   ]);
-  const server = http.createServer((request, response) => {
-    response.setHeader('content-security-policy', csp);
-    const pathname = new URL(request.url, 'http://frame').pathname;
-    if (pathname === '/_sdk/bridge.js') {
-      response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
-      response.end(BRIDGE_STUB);
-      return;
-    }
-    if (pages.has(pathname)) {
-      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end(pages.get(pathname));
-      return;
-    }
-    const file = files.get(pathname);
-    if (!file || !fs.existsSync(file[0])) {
-      response.writeHead(404);
-      response.end();
-      return;
-    }
-    // A sandboxed page has no origin, so the server allows fonts for all.
-    if (file[1] === 'font/woff') response.setHeader('access-control-allow-origin', '*');
-    response.writeHead(200, { 'content-type': file[1] });
-    response.end(fs.readFileSync(file[0]));
-  });
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () =>
-      resolve({ url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() }));
+  return startFrameServer(repoRoot, {
+    pages,
+    bridgeFor: (pathname) => (pathname === '/_sdk/bridge.js' ? BRIDGE_STUB : null),
+    fileFor: (pathname) => files.get(pathname) ?? null,
   });
 }
 
-// The values of a theme, read from the web UI styles like the web UI does for a frame.
-async function readTheme(page, name) {
-  const theme = await page.run(`(() => {
-    document.body.setAttribute('data-theme', ${JSON.stringify(name)});
-    const style = getComputedStyle(document.body);
-    return { scheme: style.getPropertyValue('color-scheme'), tokens: Object.fromEntries(
-      ${JSON.stringify(themeTokenNames())}.map((token) => [token, style.getPropertyValue(token).trim()])) };
+// A page without own CSS gets default padding only on body, not on html.
+async function runPlainPadding(page, url) {
+  await page.send('Page.navigate', { url });
+  await until('the plain page loads', () => page.run(`document.readyState === 'complete' && !!document.body`));
+  const pads = await page.run(`(() => {
+    const probe = document.createElement('div');
+    probe.style.padding = 'var(--padding-default)';
+    document.body.append(probe);
+    const expected = getComputedStyle(probe).paddingTop;
+    probe.remove();
+    const htmlStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = getComputedStyle(document.body);
+    return {
+      expected,
+      html: [htmlStyle.paddingTop, htmlStyle.paddingRight, htmlStyle.paddingBottom, htmlStyle.paddingLeft].join(),
+      body: [bodyStyle.paddingTop, bodyStyle.paddingRight, bodyStyle.paddingBottom, bodyStyle.paddingLeft].join(),
+    };
   })()`);
-  const empty = Object.keys(theme.tokens).filter((token) => !theme.tokens[token]);
-  check(empty.length === 0, `the theme ${name} has no value for ${empty.join(', ')}`);
-  return theme;
-}
-
-async function applyTheme(page, theme) {
-  await page.run(`(() => {
-    const style = document.documentElement.style;
-    for (const [name, value] of Object.entries(${JSON.stringify(theme.tokens)})) style.setProperty(name, value);
-    style.colorScheme = ${JSON.stringify(theme.scheme)};
-  })()`);
-  await sleep(300);
+  check(parseFloat(pads.expected) > 0, `plain: --padding-default resolves, got ${JSON.stringify(pads)}`);
+  check(pads.html === '0px,0px,0px,0px', `plain: html has zero padding, got ${pads.html}`);
+  check(pads.body === [pads.expected, pads.expected, pads.expected, pads.expected].join(),
+    `plain: only body has default padding, got ${JSON.stringify(pads)}`);
 }
 
 // The script in the head runs before the parser has the children of the elements.
@@ -279,12 +230,152 @@ async function runDetails(page) {
       path: !!input.querySelector('svg path'), focus: document.activeElement === input.querySelector('input'),
       empty: [...new FormData(form)].join('|'), missing: form.checkValidity() };
     select.value = 'one';
+    select.options = ['two'];
+    result.removed = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = ['one', 'two'];
+    result.back = select.value;
     result.valid = form.checkValidity();
     form.remove();
     return result;
   })()`);
   check(JSON.stringify(made) === JSON.stringify({ attribute: true, shadowed: true, reset: 'typed,start,true,true', kept: 'b', closed: true, tab: 'b', box: true, icons: 1, path: true, focus: true,
-    empty: 'pick,', missing: false, valid: true }), `elements made by a script: ${JSON.stringify(made)}`);
+    empty: 'pick,', missing: false, removed: ',,false', back: 'one', valid: true }), `elements made by a script: ${JSON.stringify(made)}`);
+
+  const gone = await page.run(`(() => {
+    const select = document.createElement('tp-select');
+    select.options = [{ value: '', label: 'None' }, 'one'];
+    document.body.append(select);
+    select.value = 'one';
+    select.options = [{ value: '', label: 'None' }, 'two'];
+    const valueBefore = select.value;
+    const shownBefore = select.querySelector('.tp__select__selected').textContent;
+    select.querySelector('[role="combobox"]').click();
+    const firstOpt = select.querySelectorAll('[role="option"]')[0];
+    const checkedBefore = firstOpt.classList.contains('checked');
+    const ariaBefore = firstOpt.getAttribute('aria-selected');
+    let inputs = 0;
+    let changes = 0;
+    select.addEventListener('input', () => { inputs += 1; });
+    select.addEventListener('change', () => { changes += 1; });
+    firstOpt.click();
+    const shownAfter = select.querySelector('.tp__select__selected').textContent;
+    const valueAfter = select.value;
+    select.querySelector('[role="combobox"]').click();
+    const sameOpt = select.querySelectorAll('[role="option"]')[0];
+    const checkedAfter = sameOpt.classList.contains('checked');
+    const ariaAfter = sameOpt.getAttribute('aria-selected');
+    sameOpt.click();
+    select.remove();
+    return { valueBefore, shownBefore, checkedBefore, ariaBefore, inputs, changes, shownAfter, valueAfter, checkedAfter, ariaAfter };
+  })()`);
+  check(JSON.stringify(gone) === JSON.stringify({
+    valueBefore: '', shownBefore: '', checkedBefore: false, ariaBefore: 'false',
+    inputs: 1, changes: 1, shownAfter: 'None', valueAfter: '', checkedAfter: true, ariaAfter: 'true',
+  }), `gone option and empty pick: ${JSON.stringify(gone)}`);
+
+  const retexted = await page.run(`(async () => {
+    const form = document.createElement('form');
+    form.innerHTML = '<tp-select name="pick" required><option>one</option></tp-select>';
+    document.body.append(form);
+    const read = () => [form.firstElementChild.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    form.firstElementChild.value = 'one';
+    const states = [read()];
+    const option = form.querySelector('option');
+    option.firstChild.data = 'two';
+    await new Promise((done) => setTimeout(done, 0));
+    states.push(read());
+    option.textContent = 'one';
+    await new Promise((done) => setTimeout(done, 0));
+    states.push(read());
+    form.remove();
+    return states.join(' ');
+  })()`);
+  check(retexted === 'one,pick,one,true ,,false one,pick,one,true', `an option with a new text: ${retexted}`);
+
+  const preOptions = await page.run(`(() => {
+    const form = document.createElement('form');
+    const select = document.createElement('tp-select');
+    select.setAttribute('name', 'pick');
+    select.setAttribute('required', '');
+    select.value = 'one';
+    form.append(select);
+    document.body.append(form);
+    const before = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = ['one', 'two'];
+    const arrived = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = [];
+    const emptied = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    select.options = ['one', 'two'];
+    const restored = [select.value, [...new FormData(form)].join('|'), form.checkValidity()].join();
+    form.remove();
+    return { before, arrived, emptied, restored };
+  })()`);
+  check(JSON.stringify(preOptions) === JSON.stringify({
+    before: ',,false', arrived: 'one,pick,one,true', emptied: ',,false', restored: 'one,pick,one,true',
+  }), `select value before and without options: ${JSON.stringify(preOptions)}`);
+
+  await page.run(`(() => {
+    const host = document.createElement('div');
+    host.id = 'icon-focus-test';
+    const seed = document.createElement('button');
+    seed.type = 'button';
+    seed.id = 'icon-focus-seed';
+    seed.textContent = 'seed';
+    host.append(seed);
+    document.body.append(host);
+    for (const variant of ['', 'primary', 'secondary', 'active']) {
+      const btn = document.createElement('tp-icon-button');
+      btn.setAttribute('icon', 'Edit');
+      btn.setAttribute('label', variant || 'default');
+      if (variant === 'primary' || variant === 'secondary') btn.setAttribute('variant', variant);
+      host.append(btn);
+      if (variant === 'active') btn.querySelector('button').classList.add('active');
+    }
+    seed.focus();
+  })()`);
+  for (const variant of ['default', 'primary', 'secondary', 'active']) {
+    await page.key('Tab');
+    const ring = await page.run(`(() => {
+      const active = document.activeElement;
+      const style = getComputedStyle(active);
+      return {
+        label: active.getAttribute('aria-label'),
+        focusVisible: active.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: parseFloat(style.outlineWidth),
+      };
+    })()`);
+    check(ring.label === variant && ring.focusVisible && ring.outlineStyle === 'solid' && ring.outlineWidth >= 2,
+      `icon button ${variant} focus ring: ${JSON.stringify(ring)}`);
+  }
+  await page.run(`document.getElementById('icon-focus-test')?.remove()`);
+
+  const closes = await page.run(`(async () => {
+    const dialog = document.querySelector('#kit-dialog');
+    let events = 0;
+    dialog.addEventListener('close', () => { events += 1; });
+    dialog.showModal(); dialog.close(); dialog.showModal(); dialog.close();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return events;
+  })()`);
+  check(closes === 0, `a close by script sends no event, got ${closes}`);
+
+  const late = await page.run(`(async () => {
+    const select = document.createElement('tp-select');
+    select.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+    document.body.append(select);
+    select.querySelector('[role="combobox"]').click();
+    select.querySelector('option[value="b"]').disabled = true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const disabled = select.querySelectorAll('[role="option"]')[1].disabled;
+    select.remove();
+    return disabled;
+  })()`);
+  check(late, 'an option that is disabled later cannot be picked');
+
+  await page.run(`document.querySelector('#kit-form-submit').scrollIntoView()`);
+  await click('#kit-form-submit button');
+  check(await page.run(`document.querySelector('#kit-form-out').textContent.length > 0`), 'the form button reads the form');
 
   const plain = await page.run(`(() => {
     const host = document.createElement('div');
@@ -351,7 +442,7 @@ async function run(page, themes) {
     'the font is loaded from the server');
   check(structure.inputIcon, 'the input shows its icon');
   check(structure.iconColor === structure.textColor, `the icon has the text color, got ${JSON.stringify(structure)}`);
-  check(structure.types === 'button,submit', `only a submit button submits, got ${structure.types}`);
+  check(structure.types === 'button,button', `a button never submits, got ${structure.types}`);
   check(structure.searchHidden, 'a select without search has no search field');
   check(structure.selectValue === 'seriea', `the select starts at the selected option, got ${structure.selectValue}`);
 
@@ -560,7 +651,8 @@ let page;
 try {
   page = await openBrowser(root, `${server.url}/theme.html`, { shotDir });
   await until('the theme page is there', () => page.run(`document.readyState === 'complete' && !!document.body`));
-  const themes = { dark: await readTheme(page, 'dark'), bright: await readTheme(page, 'bright') };
+  const themes = { dark: await readTheme(page, repoRoot, 'dark'), bright: await readTheme(page, repoRoot, 'bright') };
+  await runPlainPadding(page, `${server.url}/plain.html`);
   await runHeadPage(page, `${server.url}/head.html`);
   await page.send('Page.navigate', { url: `${server.url}/menu.html` });
   await until('the demo page is there', () => page.run(`location.pathname === '/menu.html' && document.readyState === 'complete'`));

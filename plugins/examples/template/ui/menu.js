@@ -13,6 +13,7 @@ function render() {
     byId("hint").textContent = bridge.t("menu.hint");
     byId("slot").textContent = bridge.slot;
     byId("locale").textContent = bridge.locale;
+    byId("toast").setAttribute("label", bridge.t("menu.show_toast"));
     bridge.resize();
 }
 async function main() {

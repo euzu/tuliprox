@@ -164,8 +164,7 @@ Element names, attribute names, property names and event names of the kit are st
 them and only adds new ones, so a page built against this kit keeps working without a new build of the plugin.
 
 - `tp-button`: attributes `label`, `icon`, `variant` (`primary` or `secondary`), `disabled`,
-  `type`, `aria-label`, `name`; properties `label`, `icon`, `variant`, `disabled`; event `click` (from the inner
-  button).
+  `aria-label`, `name`; properties `label`, `icon`, `variant`, `disabled`; event `click` (from the inner button).
 - `tp-icon-button`: attributes `icon`, `label`, `aria-label`, `variant`, `disabled`, `name`; properties
   `icon`, `label`, `variant`, `disabled`; event `click` (from the inner button).
 - `tp-checkbox`: attributes `label`, `checked`, `disabled`, `name`, `aria-label`; properties `checked`,
@@ -186,8 +185,8 @@ them and only adds new ones, so a page built against this kit keeps working with
 Notes per element:
 
 - `tp-button` takes its text from the `label` attribute or from its text content. `variant="primary"` fills the
-  button, `variant="secondary"` marks it as the other action. An empty `variant` is the default button. Only a
-  button with `type="submit"` submits its form.
+  button, `variant="secondary"` marks it as the other action. An empty `variant` is the default button. The
+  sandbox of the frame blocks form submits, so a page reacts to the `click` and not to a `submit` event.
 - `tp-icon-button` shows one icon. Its accessible name is the `label` (or `aria-label`) attribute, or the icon name.
   With the `Delete` icon it takes the danger colour of the web UI remove buttons.
 - `tp-checkbox` renders a visible `label` text when the attribute is set. Without a label, set `aria-label` for
@@ -202,7 +201,8 @@ Notes per element:
 - `tp-table` wraps a native `table` child and gives it the classes of the web UI table. Write the table markup as
   usual; this kit does not build rows or cells.
 - `tp-tabs` builds its tab list from its children. A panel is a direct child with a `data-label` attribute, with an
-  optional `data-icon` and a `data-tab` id. The `selected` tab id sets the start tab. `side` shows the tabs as a list
+  optional `data-icon` and a `data-tab` id. A changed `data-label` or `data-icon` shows at once. The `selected` tab id
+  sets the start tab. `side` shows the tabs as a list
   beside the content on wide frames.
 - `tp-dialog` is a native modal dialog with the web UI dialog look. Its children are the dialog content. A modal
   dialog keeps the focus inside, closes with Escape, and returns the focus to the element that opened it.
@@ -267,6 +267,8 @@ document.getElementById("apply").addEventListener("click", async () => {
 });
 ```
 
+The menu page of `plugins/examples/template` is a smaller start for a new plugin.
+
 The types for the elements and for `window.tuliproxUi` are in `packages/plugin-ui-types` (see [Types](#types)).
 
 ## Localisation
@@ -277,6 +279,7 @@ Locale files are flat JSON objects of strings in `ui/locales/<lang>.json`. For e
 {
   "menu.title": "My plugin",
   "menu.hint": "This page is served by the plugin inside a sandboxed frame.",
+  "menu.show_toast": "Show toast",
   "menu.toast": "Hello from my plugin"
 }
 ```

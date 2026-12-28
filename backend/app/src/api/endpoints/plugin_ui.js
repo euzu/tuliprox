@@ -94,7 +94,7 @@
 
 
   class TpButton extends HTMLElement {
-    static get observedAttributes() { return ['label', 'icon', 'variant', 'disabled', 'aria-label', 'name', 'type']; }
+    static get observedAttributes() { return ['label', 'icon', 'variant', 'disabled', 'aria-label', 'name']; }
     constructor() { super(); this._button = null; this._text = ''; this._observer = null; blockDisabledClicks(this); }
     attributeChangedCallback() { if (this._button) this._sync(); }
     connectedCallback() {
@@ -125,7 +125,8 @@
       var b = this._button;
       var variant = this.variant;
       b.className = 'tp__text-button' + (variant === 'primary' || variant === 'secondary' ? ' ' + variant : '') + (this.disabled ? ' disabled' : '');
-      b.type = this.getAttribute('type') === 'submit' ? 'submit' : 'button';
+      // The sandbox of the frame blocks form submits.
+      b.type = 'button';
       b.disabled = this.disabled;
       copyAttr(this, b, 'name');
       copyAttr(this, b, 'aria-label');
@@ -341,7 +342,12 @@
       // The list has a fixed place, so it follows the field when the page scrolls.
       this._winScroll = (event) => { if (this._open && !this._popup.contains(event.target)) this._place(); };
     }
-    get value() { return this._value === null ? '' : this._value; }
+    // Returns '' when no option matches, also with an empty list; _value keeps the choice until matching options arrive.
+    get value() {
+      if (this._value === null) return '';
+      var options = this._optionsNow();
+      return options.some((option) => option.value === this._value) ? this._value : '';
+    }
     set value(v) {
       this._value = v == null ? '' : String(v);
       this._touched = true;
@@ -364,15 +370,17 @@
     connectedCallback() {
       if (!this._built) this._build();
       this._observer = new MutationObserver((mutations) => {
-        var touched = mutations.some((mutation) => hasOption(mutation.addedNodes) || hasOption(mutation.removedNodes));
+        var touched = mutations.some((mutation) => hasOption(mutation.addedNodes) || hasOption(mutation.removedNodes)
+          || this._isOption(mutation.type === 'characterData' ? mutation.target.parentNode : mutation.target));
         if (touched && !this._optionsProp) {
           if (!this._touched) this._value = this._initValue(this._domOpts());
           this._syncVal();
           if (this._open) this._renderList(this._search.value);
         }
       });
-      this._observer.observe(this, { childList: true });
+      this._observer.observe(this, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'label', 'value'] });
     }
+    _isOption(node) { return Boolean(node) && node.nodeName === 'OPTION' && node.parentNode === this; }
     disconnectedCallback() {
       if (this._open) this._close(false);
       if (this._observer) { this._observer.disconnect(); this._observer = null; }
@@ -502,18 +510,16 @@
       if (searchable) this._search.setAttribute('aria-label', 'Search');
     }
     _syncVal() {
-      var options = this._optionsNow();
-      var found = null;
-      for (var i = 0; i < options.length; i += 1) if (options[i].value === this.value) { found = options[i]; break; }
+      var found = this._optionsNow().find((option) => option.value === this._value) || null;
       clear(this._selectedEl);
       this._selectedEl.appendChild(el('span', '', found ? found.label : ''));
-      if (this._internals) this._internals.setFormValue(this._value);
+      if (this._internals) this._internals.setFormValue(found ? this._value : null);
       this._syncValidity();
     }
     _syncValidity() {
       if (!this._internals) return;
       var probe = document.createElement('select');
-      probe.required = this.hasAttribute('required') && !this._value;
+      probe.required = this.hasAttribute('required') && !this.value;
       // The browser has the message in the language of the user.
       if (probe.required) this._internals.setValidity({ valueMissing: true }, probe.validationMessage || 'required', this._combo);
       else this._internals.setValidity({});
@@ -524,7 +530,7 @@
       this._optionsNow()
         .filter((option) => !needle || option.label.toLowerCase().indexOf(needle) >= 0)
         .forEach((option) => {
-          var selected = option.value === this.value;
+          var selected = option.value === this._value;
           var button = el('button', 'tp__dropdown-icon-button__option tp__menu-item ' + (selected ? 'checked' : 'unchecked') + (option.disabled ? ' disabled' : ''));
           button.type = 'button';
           button.setAttribute('role', 'option');
@@ -584,7 +590,7 @@
       if (refocus) this._combo.focus();
     }
     _pick(value) {
-      if (value !== this.value) {
+      if (value !== this._value) {
         this._value = value;
         this._touched = true;
         this._syncVal();
@@ -707,13 +713,24 @@
       this._observer = new MutationObserver((mutations) => {
         if (this._busy) return;
         mutations.forEach((mutation) => {
+          var known = mutation.type === 'attributes' && this._findPanel(mutation.target);
+          if (known) this._syncLabel(known);
           mutation.addedNodes.forEach((node) => { if (mutation.target === this && this._isPanel(node) && !this._findPanel(node)) this._register(node); });
         });
         this._syncTabs();
       });
       this._observer.observe(this, { childList: true });
+      // Only the attributes of the panels, not the changes inside them.
+      this._tabs.forEach((tab) => { this._syncLabel(tab); this._watch(tab.panel); });
     }
     disconnectedCallback() { if (this._observer) { this._observer.disconnect(); this._observer = null; } }
+    _watch(panel) { if (this._observer) this._observer.observe(panel, { attributes: true, attributeFilter: ['data-label', 'data-icon'] }); }
+    _syncLabel(tab) {
+      clear(tab.button);
+      var icon = tab.panel.getAttribute('data-icon');
+      if (icon) tab.button.appendChild(svgIcon(icon));
+      tab.button.appendChild(el('span', '', tab.panel.getAttribute('data-label') || tab.id));
+    }
     _syncSide() { this.classList.toggle('tp__tab-set--side', this.hasAttribute('side')); }
     _isPanel(node) { return node.nodeType === 1 && (node.hasAttribute('data-label') || node.getAttribute('role') === 'tabpanel') && node !== this._header && node !== this._body; }
     _find(id) { return this._tabs.find((tab) => tab.id === id) || null; }
@@ -732,12 +749,13 @@
       button.id = tabId;
       button.setAttribute('role', 'tab');
       button.setAttribute('aria-controls', panelId);
-      if (panel.getAttribute('data-icon')) button.appendChild(svgIcon(panel.getAttribute('data-icon')));
-      button.appendChild(el('span', '', panel.getAttribute('data-label') || id));
       button.addEventListener('click', () => this._activate(id, true, true));
       this._header.appendChild(button);
       this._body.appendChild(panel);
-      this._tabs.push({ id: id, button: button, panel: panel });
+      var tab = { id: id, button: button, panel: panel };
+      this._tabs.push(tab);
+      this._syncLabel(tab);
+      this._watch(panel);
       this._busy = false;
       if (this._selected === null || id === this._wanted) this._selected = id;
       if (id === this._wanted) this._wanted = null;
@@ -783,7 +801,7 @@
 
   class TpDialog extends HTMLElement {
     static get observedAttributes() { return ['label', 'open']; }
-    constructor() { super(); this._dialog = null; this._observer = null; this._returnFocus = null; this._scriptClose = false; }
+    constructor() { super(); this._dialog = null; this._observer = null; this._returnFocus = null; this._scriptCloses = 0; }
     get open() { return this._dialog ? this._dialog.open : this.hasAttribute('open'); }
     set open(v) { if (v) this.showModal(); else this.close(); }
     attributeChangedCallback(name, oldValue, newValue) {
@@ -797,14 +815,13 @@
     showModal() {
       if (!this._dialog) { this.setAttribute('open', ''); return; }
       if (this._dialog.open) return;
-      this._scriptClose = false;
       if (!this._dialog.contains(document.activeElement)) this._returnFocus = document.activeElement;
       try { this._dialog.showModal(); } catch (ignored) { return; }
       this.setAttribute('open', '');
     }
     close() {
       if (!this._dialog || !this._dialog.open) { this.removeAttribute('open'); return; }
-      this._scriptClose = true;
+      this._scriptCloses += 1;
       this._dialog.close();
       this.removeAttribute('open');
     }
@@ -813,11 +830,12 @@
         this._dialog = document.createElement('dialog');
         this._dialog.className = 'tp__custom-dialog tp__dialog';
         this._dialog.addEventListener('close', () => {
+          var byScript = this._scriptCloses > 0;
+          if (byScript) this._scriptCloses -= 1;
           // The event comes late: the dialog can be open again.
           if (this._dialog.open) return;
           this.removeAttribute('open');
-          if (!this._scriptClose) this.dispatchEvent(new Event('close', { bubbles: true }));
-          this._scriptClose = false;
+          if (!byScript) this.dispatchEvent(new Event('close', { bubbles: true }));
           var back = this._returnFocus;
           this._returnFocus = null;
           if (back && back !== document.body && typeof back.focus === 'function' && back.isConnected) back.focus();
@@ -841,7 +859,7 @@
     }
     disconnectedCallback() {
       if (this._observer) { this._observer.disconnect(); this._observer = null; }
-      if (this._dialog && this._dialog.open) { this._scriptClose = true; this._dialog.close(); }
+      if (this._dialog && this._dialog.open) { this._scriptCloses += 1; this._dialog.close(); }
     }
   }
   props(TpDialog, { label: strProp('label') });
