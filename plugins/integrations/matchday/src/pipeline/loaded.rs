@@ -20,7 +20,7 @@
 //! once per pass, not per call, so the matcher cache ages by passes.
 
 use super::{
-    by_league, cached_pool, feed_terms_fingerprint, lifecycle_side, settings_fingerprint, window_days,
+    by_league, cached_events, cached_pool, feed_terms_fingerprint, lifecycle_side, settings_fingerprint, window_days,
     INVENTORY_BUDGET_SECS, MATCH_BUDGET_SECS, MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
 };
 use crate::{
@@ -369,6 +369,7 @@ fn match_batch(
     let stored_cache = match_cache::load(input)?;
     let keywords = DetectionKeywords::builtin();
     let data_fingerprint = cache::data_fingerprint(&leagues, &days);
+    let loaded_leagues: BTreeSet<String> = leagues.iter().cloned().collect();
     let config = MatcherConfig {
         group_id: state::stable_id(input),
         generation: run.generation,
@@ -399,6 +400,7 @@ fn match_batch(
     let start = if total == 0 { 0 } else { load_cursor(input, run.batch_index) % total };
     let mut records = Vec::new();
     let mut examined = 0usize;
+    let mut extra_events: Option<BTreeMap<String, crate::model::Event>> = None;
     for step in 0..total {
         // A 3 s match budget with a whole-second clock still gives at least two
         // seconds of matching, so the inclusive comparison is safe here.
@@ -412,8 +414,29 @@ fn match_batch(
         let stream = &inventory[(start + step) % total];
         let (outcomes, classified) =
             matcher.match_stream_classified(state::stream_id(&stream.stream_key), &stream.name, today);
-        let context =
-            RecordContext { keywords: &keyword_set, corrections: &corrections, events: &events, aliases: &aliases };
+        let pinned_events = match corrections.get(input, &stream.stream_key) {
+            Some(target) if target != user::IGNORE && !events.contains_key(target) => {
+                extra_events.get_or_insert_with(|| {
+                    let extra_leagues: Vec<String> = settings
+                        .all_league_codes()
+                        .into_iter()
+                        .filter(|league| !loaded_leagues.contains(league))
+                        .collect();
+                    if extra_leagues.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        cached_events(settings, &extra_leagues, &tz, now)
+                    }
+                })
+            }
+            _ => &events,
+        };
+        let context = RecordContext {
+            keywords: &keyword_set,
+            corrections: &corrections,
+            events: pinned_events,
+            aliases: &aliases,
+        };
         records.push(build_record(stream, input, run.pass, &outcomes, &classified, &context));
         examined += 1;
     }
