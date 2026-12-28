@@ -391,3 +391,44 @@ fn series_facts_from_tmdb_survive_a_refresh_without_series_details() {
     assert_eq!(merged.release_date.as_deref(), Some("2008-01-20"));
     assert_eq!(merged.genre.as_deref(), Some("Drama, Crime"));
 }
+
+#[test]
+fn preserve_details_counts_and_checks_published_entries_after_last_staging_entry() {
+    use crate::bplustree::BPlusTree;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let dir = tempdir().expect("temp dir should be created");
+    let old_path = dir.path().join("old_trailing.db");
+    let tmp_path = dir.path().join("tmp_trailing.db");
+
+    let mut old_tree = BPlusTree::<u32, XtreamPlaylistItem>::new();
+    for id in 1..=300_u32 {
+        old_tree.insert(id, make_live_item(id, None, None, None, None, 0));
+    }
+    old_tree.store(&old_path).expect("old tree stores");
+
+    write_single_item(&tmp_path, &make_live_item(1, None, None, None, None, 0));
+
+    let outcome = preserve_details_input_xtream_playlist_cluster_to_disk(&old_path, &tmp_path)
+        .expect("trailing published entries must merge");
+    assert_eq!(outcome, PreserveDetailsOutcome::Merged { scanned: 300, updated: 0 });
+
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&old_path).expect("open published db");
+    let len = file.metadata().expect("metadata").len();
+    let corrupt_offset = len.saturating_sub(128);
+    file.seek(SeekFrom::Start(corrupt_offset)).expect("seek tail");
+    let mut tail = vec![0_u8; 128];
+    file.read_exact(&mut tail).expect("read tail");
+    for byte in &mut tail {
+        *byte ^= 0xFF;
+    }
+    file.seek(SeekFrom::Start(corrupt_offset)).expect("seek tail write");
+    file.write_all(&tail).expect("corrupt tail");
+    file.sync_all().expect("sync tail");
+    drop(file);
+
+    write_single_item(&tmp_path, &make_live_item(1, None, None, None, None, 0));
+    let error = preserve_details_input_xtream_playlist_cluster_to_disk(&old_path, &tmp_path)
+        .expect_err("corrupt trailing published entry must be reported");
+    assert!(error.to_string().contains(&old_path.display().to_string()), "unexpected error: {error}");
+}

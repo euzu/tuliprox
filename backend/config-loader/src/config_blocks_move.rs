@@ -145,6 +145,8 @@ struct Entry {
     range: Range<usize>,
     /// The part of `range` without the comment lines above the key.
     key_range: Range<usize>,
+    /// Any trailing inline comment on the key line, kept if the key itself is dropped.
+    dropped_comment: Option<String>,
     moved: String,
 }
 
@@ -190,7 +192,9 @@ fn entry(
             moved.push_str(line);
         }
     }
-    Ok(Entry { new_field, range: entry_range, key_range: key_line.start..end, moved })
+    let dropped_comment = comment_start(text, key_line)
+        .map(|pos| format!("{}{}", &text[pos..key_line.content_end], &text[key_line.content_end..key_line.end]));
+    Ok(Entry { new_field, range: entry_range, key_range: key_line.start..end, dropped_comment, moved })
 }
 
 fn present_fields<const N: usize>(fields: [(&'static str, bool); N]) -> Vec<&'static str> {
@@ -253,7 +257,7 @@ fn group_edits(
     for entry in entries {
         if present.contains(&entry.new_field) {
             // The comment above the key stays, it can hold a note of the user.
-            edits.push(TextEdit { range: entry.key_range, replacement: String::new() });
+            edits.push(TextEdit { range: entry.key_range, replacement: entry.dropped_comment.unwrap_or_default() });
             continue;
         }
         for line in entry.moved.split_inclusive('\n') {
@@ -405,6 +409,10 @@ pub async fn move_config_blocks_in_file(config: &ConfigDto, home_path: &str, con
     };
     if !config.auto_write_config_files {
         warn_still_present(config_file, &text, "auto_write_config_files is off");
+        return false;
+    }
+    if !crate::file_is_writable(Path::new(config_file)).await {
+        warn_still_present(config_file, &text, "the file is read-only");
         return false;
     }
     let mut runtime = Config::from(config);
@@ -681,5 +689,41 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("writable dir");
         assert!(!written);
         assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+    }
+
+    #[test]
+    fn inline_comment_on_dropped_flat_key_stays_as_its_own_comment_line() {
+        let text = format!(
+            "{API}custom_stream_response:\n  enabled: true\ncustom_stream_response_enabled: false # kept note\n"
+        );
+        let expected = format!("{API}custom_stream_response:\n  enabled: true\n# kept note\n");
+        let moved = moved_text(&text).expect("moved").expect("something to move");
+        assert_eq!(moved, expected);
+        assert_eq!(parse_config(&moved).expect("parses"), parse_config(&text).expect("parses"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_file_in_writable_dir_stays_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.yml");
+        let home = dir.path().to_string_lossy().into_owned();
+        let backup = dir.path().join("data").join("backup");
+        let original = format!("{API}custom_stream_response_enabled: false\ninterner_gc_interval_secs: 30\n");
+        std::fs::write(&path, &original).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("read only file");
+        let modified = std::fs::metadata(&path).expect("metadata").modified().expect("modified");
+        let config =
+            ConfigDto { storage_dir: Some("data".to_string()), auto_write_config_files: true, ..ConfigDto::default() };
+        let written = move_config_blocks_in_file(&config, &home, &path.to_string_lossy()).await;
+        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        let after_modified = std::fs::metadata(&path).expect("metadata").modified().expect("modified");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("writable file");
+        assert!(!written);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+        assert_eq!(mode, 0o444);
+        assert_eq!(after_modified, modified);
+        assert!(!backup.exists());
     }
 }

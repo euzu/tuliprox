@@ -1810,3 +1810,30 @@ async fn worker_that_panics_leaves_the_list_and_a_newer_one_stays() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_worker_ends_only_when_no_task_was_admitted_and_refuses_later_ones() {
+    let (tx, rx) = mpsc::channel::<TaskKey>(4);
+    let pending = Arc::new(DashMap::new());
+    // One producer has reserved its place but has not queued its task yet.
+    let count = Arc::new(AtomicUsize::new(1));
+    let mut worker = create_test_worker("input_a", tx.clone(), rx, Arc::clone(&pending), Arc::clone(&count));
+    let settings = MetadataUpdateRuntimeSettings { worker_idle_timeout_secs: 1, ..Default::default() };
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), worker.wait_for_runnable_task(&settings)).await.is_err(),
+        "the worker stays while a task is on its way"
+    );
+    assert!(!tx.is_closed());
+
+    count.store(0, Ordering::Relaxed);
+    assert!(worker.wait_for_runnable_task(&settings).await.is_none());
+    assert!(tx.is_closed());
+
+    let generation = std::sync::atomic::AtomicU64::new(1);
+    let task = vod_task(7, ResolveReason::Info.into());
+    let result =
+        MetadataUpdateManager::submit_task(tx, Arc::clone(&pending), count, "input_a", 4, &generation, task).await;
+    assert!(matches!(result, super::super::task_queue::SubmitTaskResult::ChannelClosed));
+    assert!(pending.is_empty());
+}

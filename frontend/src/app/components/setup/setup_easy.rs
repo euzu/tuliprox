@@ -340,7 +340,7 @@ pub fn is_loopback_host(host: &str) -> bool {
         || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
-/// The player access form: the one player user and the first api proxy server entry.
+/// The player access form: the one player user and its assigned api proxy server entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EasyPlayerForm {
     pub username: String,
@@ -362,14 +362,14 @@ impl EasyPlayerForm {
         api_proxy: Option<&ApiProxyConfigDto>,
         defaults: &ServerAddressForm,
     ) -> Self {
-        let credential = api_users.iter().flat_map(|user| user.credentials.iter()).next();
+        let credential = first_credential(api_users);
         let username = credential
             .map(|credential| credential.username.trim().to_string())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| DEFAULT_PLAYER_USERNAME.to_string());
         let password = credential.map_or_else(String::new, |credential| credential.password.clone());
 
-        let entry = api_proxy.and_then(|proxy| proxy.server.first());
+        let entry = api_proxy.and_then(|proxy| find_player_server(&proxy.server, api_users));
         let protocol = entry
             .map(|entry| entry.protocol.trim().to_string())
             .filter(|protocol| !protocol.is_empty())
@@ -397,17 +397,32 @@ impl EasyPlayerForm {
         !self.username.trim().is_empty() && !self.password.is_empty() && self.server.is_valid()
     }
 
-    /// Writes only the shown fields: the first credential and the first server entry.
+    /// Writes only the shown fields: the first credential and the server entry it is assigned to.
     /// Everything else of both DTOs stays untouched.
     pub fn write_to(&self, target: &str, api_users: &mut Vec<TargetUserDto>, api_proxy: &mut ApiProxyConfigDto) {
         write_player_credential(&self.username, &self.password, target, api_users);
-        write_server_entry(&self.server, api_proxy);
+        let server_name = player_server_name(api_users);
+        write_server_entry(&self.server, server_name, api_proxy);
     }
 
     /// Whether a player credential exists already. The form generates a password only then not.
-    pub fn has_credential(api_users: &[TargetUserDto]) -> bool {
-        api_users.iter().flat_map(|user| user.credentials.iter()).next().is_some()
-    }
+    pub fn has_credential(api_users: &[TargetUserDto]) -> bool { first_credential(api_users).is_some() }
+}
+
+fn first_credential(api_users: &[TargetUserDto]) -> Option<&ProxyUserCredentialsDto> {
+    api_users.iter().flat_map(|user| user.credentials.iter()).next()
+}
+
+fn player_server_name(api_users: &[TargetUserDto]) -> &str {
+    first_credential(api_users).and_then(|credential| credential.server.as_deref()).unwrap_or("default")
+}
+
+fn find_player_server<'a>(
+    servers: &'a [ApiProxyServerInfoDto],
+    api_users: &[TargetUserDto],
+) -> Option<&'a ApiProxyServerInfoDto> {
+    let name = player_server_name(api_users);
+    servers.iter().find(|server| server.name == name).or_else(|| servers.first())
 }
 
 fn write_player_credential(username: &str, password: &str, target: &str, api_users: &mut Vec<TargetUserDto>) {
@@ -442,7 +457,7 @@ fn write_player_credential(username: &str, password: &str, target: &str, api_use
     }
 }
 
-fn write_server_entry(server: &ServerAddressForm, api_proxy: &mut ApiProxyConfigDto) {
+fn write_server_entry(server: &ServerAddressForm, server_name: &str, api_proxy: &mut ApiProxyConfigDto) {
     let port = non_empty_trimmed(&server.port);
     if api_proxy.server.is_empty() {
         api_proxy.server.push(ApiProxyServerInfoDto {
@@ -456,7 +471,8 @@ fn write_server_entry(server: &ServerAddressForm, api_proxy: &mut ApiProxyConfig
         });
         return;
     }
-    if let Some(entry) = api_proxy.server.first_mut() {
+    let idx = api_proxy.server.iter().position(|entry| entry.name == server_name).unwrap_or(0);
+    if let Some(entry) = api_proxy.server.get_mut(idx) {
         entry.protocol = server.protocol.trim().to_string();
         entry.host = server.host.trim().to_string();
         entry.port = port;
@@ -535,9 +551,8 @@ pub fn player_data_from_config(config: &AppConfigDto) -> Option<PlayerData> {
 
 /// The login of the first player user with the server entry this user is assigned to.
 pub fn player_data_of_first_user(servers: &[ApiProxyServerInfoDto], users: &[TargetUserDto]) -> Option<PlayerData> {
-    let credential = users.iter().flat_map(|user| user.credentials.iter()).next()?;
-    let name = credential.server.as_deref().unwrap_or("default");
-    let server = servers.iter().find(|server| server.name == name).or_else(|| servers.first())?;
+    let credential = first_credential(users)?;
+    let server = find_player_server(servers, users)?;
     Some(player_data(server, &credential.username, &credential.password))
 }
 
@@ -855,6 +870,65 @@ mod tests {
     }
 
     #[test]
+    fn player_form_reads_and_writes_the_server_entry_assigned_to_the_player() {
+        let mut users = fitting_users();
+        users[0].credentials[0].server = Some("second".to_string());
+        let mut proxy = ApiProxyConfigDto {
+            server: vec![
+                ApiProxyServerInfoDto {
+                    name: "first".to_string(),
+                    protocol: "http".to_string(),
+                    host: "first.example".to_string(),
+                    port: Some("8000".to_string()),
+                    timezone: "UTC".to_string(),
+                    message: "first".to_string(),
+                    path: None,
+                },
+                ApiProxyServerInfoDto {
+                    name: "second".to_string(),
+                    protocol: "https".to_string(),
+                    host: "second.example".to_string(),
+                    port: Some("8443".to_string()),
+                    timezone: "Europe/Berlin".to_string(),
+                    message: "second".to_string(),
+                    path: Some("/iptv".to_string()),
+                },
+            ],
+            ..ApiProxyConfigDto::default()
+        };
+        let first_before = proxy.server[0].clone();
+        let defaults = ServerAddressForm::from_location_parts("http:", "127.0.0.1", "8901");
+
+        let read = EasyPlayerForm::from_dtos(&users, Some(&proxy), &defaults);
+        assert_eq!(
+            read.server,
+            ServerAddressForm {
+                protocol: "https".to_string(),
+                host: "second.example".to_string(),
+                port: "8443".to_string(),
+            }
+        );
+
+        let updated = EasyPlayerForm {
+            username: "viewer".to_string(),
+            password: "new-secret".to_string(),
+            server: ServerAddressForm {
+                protocol: "http".to_string(),
+                host: "updated.example".to_string(),
+                port: "9000".to_string(),
+            },
+        };
+        updated.write_to("provider", &mut users, &mut proxy);
+
+        assert_eq!(proxy.server[0], first_before);
+        assert_eq!(proxy.server[1].protocol, "http");
+        assert_eq!(proxy.server[1].host, "updated.example");
+        assert_eq!(proxy.server[1].port.as_deref(), Some("9000"));
+        assert_eq!(proxy.server[1].timezone, "Europe/Berlin");
+        assert_eq!(proxy.server[1].path.as_deref(), Some("/iptv"));
+    }
+
+    #[test]
     fn player_form_reads_dtos_and_falls_back_to_location_defaults() {
         let defaults = ServerAddressForm::from_location_parts("http:", "127.0.0.1", "8901");
         let empty = EasyPlayerForm::from_dtos(&[], None, &defaults);
@@ -1046,7 +1120,7 @@ mod tests {
     #[test]
     fn a_cleared_port_stays_empty_without_defaults() {
         let mut proxy = ApiProxyConfigDto::default();
-        write_server_entry(&ServerAddressForm::from_location_parts("https", "tv.example", ""), &mut proxy);
+        write_server_entry(&ServerAddressForm::from_location_parts("https", "tv.example", ""), "default", &mut proxy);
         let form = EasyPlayerForm::from_dtos(&fitting_users(), Some(&proxy), &ServerAddressForm::default());
         assert_eq!(form.server, ServerAddressForm::from_location_parts("https", "tv.example", ""));
     }

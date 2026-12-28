@@ -1,6 +1,6 @@
 use super::{
     create_test_fingerprint, create_test_live_channel, create_test_provider_app_state, create_test_shared_target,
-    evaluate_free_join, stream_response, PlaybackSource,
+    evaluate_free_join, stream_response, PlaybackSource, SessionFence,
 };
 use crate::model::ProxyUserCredentials;
 use axum::{
@@ -1133,6 +1133,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
     let bound_identity =
         app_state.active_users.session_identity(&user.username, bound_token).await.expect("bound session identity");
 
+    let mut bound_fence = SessionFence { identity: Some(bound_identity), version: Some(2), created: false };
     let bound_resp = super::try_shared_stream_response_if_any(
         &app_state,
         stream_url,
@@ -1143,8 +1144,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         create_test_live_channel(stream_url),
         bound_token,
         &HeaderMap::default(),
-        Some(2),
-        Some(bound_identity),
+        &mut bound_fence,
         None,
         false,
         false,
@@ -1181,6 +1181,8 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
             false,
         )
         .await;
+    let mut unbound_fence =
+        SessionFence { identity: Some(unbound_identity), version: Some(unbound_ver), created: true };
     let unbound_resp = super::try_shared_stream_response_if_any(
         &app_state,
         stream_url,
@@ -1191,8 +1193,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         create_test_live_channel(stream_url),
         unbound_token,
         &HeaderMap::default(),
-        Some(unbound_ver),
-        Some(unbound_identity),
+        &mut unbound_fence,
         None,
         false,
         false,
@@ -1236,6 +1237,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
     };
     app_state.active_users.bind_member(&user.username, stale_token, binding_b.clone()).await;
 
+    let mut stale_fence = SessionFence { identity: Some(stale_identity), version: Some(stale_ver), created: true };
     let stale_resp = super::try_shared_stream_response_if_any(
         &app_state,
         stream_url,
@@ -1246,8 +1248,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         create_test_live_channel(stream_url),
         stale_token,
         &HeaderMap::default(),
-        Some(stale_ver),
-        Some(stale_identity),
+        &mut stale_fence,
         None,
         false,
         false,
@@ -1305,6 +1306,7 @@ async fn refused_shared_join_releases_the_reservation_but_not_for_a_head_probe()
     let before = version().await.expect("session");
 
     for (is_head, expected_version) in [(true, before), (false, before + 1)] {
+        let mut refused_fence = SessionFence { identity: None, version: None, created: false };
         let response = super::try_shared_stream_response_if_any(
             &app_state,
             stream_url,
@@ -1315,8 +1317,7 @@ async fn refused_shared_join_releases_the_reservation_but_not_for_a_head_probe()
             create_test_live_channel(stream_url),
             token,
             &HeaderMap::default(),
-            None,
-            None,
+            &mut refused_fence,
             None,
             false,
             is_head,
@@ -1342,5 +1343,80 @@ async fn refused_shared_join_releases_the_reservation_but_not_for_a_head_probe()
         )
         .await;
         assert_eq!(version().await, Some(expected_version), "is_head={is_head}");
+    }
+}
+
+#[tokio::test]
+async fn shared_join_registration_failure_removes_only_a_session_of_this_request() {
+    let app_state = create_test_provider_app_state();
+    let stream_url = "http://provider-1.example/live/shared_refresh_fail.ts";
+    register_test_shared_stream(
+        &app_state,
+        stream_url,
+        "127.0.0.1:55180".parse().unwrap_or_else(|_| unreachable!()),
+        "owner_user",
+        "owner_token",
+    )
+    .await;
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "refresh_joiner".to_string();
+    user.max_connections = 1;
+    let addr: SocketAddr = "127.0.0.1:55181".parse().unwrap_or_else(|_| unreachable!());
+    for (token, activated_here) in [("tok-refresh-join", true), ("tok-refresh-adopted", false)] {
+        app_state.active_users.add_connection(&addr).await;
+        let (_, _, created) = app_state
+            .active_users
+            .ensure_user_session_placeholder_with_identity(
+                crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token: token,
+                    virtual_id: 99,
+                    provider: "provider_1",
+                    stream_url,
+                    addr: &addr,
+                    client_ip: "",
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                None,
+                false,
+            )
+            .await;
+        assert!(created);
+        let version = app_state
+            .active_users
+            .mark_grace_active_with_transition_version(&user.username, token)
+            .await
+            .expect("counted session");
+        assert_eq!(app_state.active_users.user_connections(&user.username).await, 1);
+        // The ended token makes the client stream registration fail while the
+        // unfenced session refresh still raises the transition version.
+        app_state.active_users.mark_session_ended(token).await;
+
+        let mut fence = SessionFence { identity: None, version: Some(version), created: activated_here };
+        let response = super::try_shared_stream_response_if_any(
+            &app_state,
+            stream_url,
+            &create_test_fingerprint(addr),
+            &user,
+            UserConnectionPermission::Allowed,
+            crate::api::model::ConnectionKind::Normal,
+            create_test_live_channel(stream_url),
+            token,
+            &HeaderMap::default(),
+            &mut fence,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("registration failure answers a rejection")
+        .into_response();
+        assert_ne!(response.status(), StatusCode::OK);
+        assert_eq!(app_state.active_users.user_connections(&user.username).await, 0);
+        let kept = app_state.active_users.session_identity(&user.username, token).await.is_some();
+        assert_eq!(kept, !activated_here, "{token}");
     }
 }

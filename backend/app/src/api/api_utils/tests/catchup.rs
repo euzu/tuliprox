@@ -279,7 +279,9 @@ fn catchup_session_key_is_sticky_only_within_the_same_archive_window() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reservation_intact() {
-    use super::{create_test_shared_target, detected_catchup_hls_response, DetectedCatchupHlsResponseParams};
+    use super::{
+        create_test_shared_target, detected_catchup_hls_response, DetectedCatchupHlsResponseParams, SessionFence,
+    };
     use crate::{
         api::model::{CreateUserSessionParams, ManagedProviderHandle, StreamDetails},
         model::{ApiProxyConfig, PlaybackKind},
@@ -382,6 +384,7 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
     stream_details.provider_handle =
         Some(ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), losing_handle));
 
+    let mut fence = SessionFence { identity: Some(stale_identity), version: Some(1), created: true };
     let response = detected_catchup_hls_response(DetectedCatchupHlsResponseParams {
         app_state: &app_state,
         stream_details,
@@ -399,6 +402,7 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
         placeholder_identity: Some(stale_identity),
         bound_member: None,
         keep_session: false,
+        session_fence: &mut fence,
     })
     .await;
 
@@ -427,4 +431,35 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
         app_state.active_provider.should_reuse_playback_provider(session_token, &input.name),
         "rejected fence must leave winning writer's provider reservation intact"
     );
+    assert_eq!((fence.identity, fence.version), (Some(stale_identity), Some(1)));
+
+    // A refresh that is accepted hands its version to the fence, so a cancel after it can release the session.
+    let current = winning_session.identity();
+    let mut fence =
+        SessionFence { identity: Some(current), version: Some(winning_session.transition_version), created: true };
+    let mut stream_details = StreamDetails::from_stream(stream::empty().boxed(), app_state.get_grace_options());
+    stream_details.provider_name = Some("provider_winner".intern());
+    stream_details.request_url = Some(winning_url.intern());
+    let response = detected_catchup_hls_response(DetectedCatchupHlsResponseParams {
+        app_state: &app_state,
+        stream_details,
+        manifest: Bytes::from_static(b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"),
+        user: &user,
+        target: &target,
+        input: &input,
+        fingerprint: &fingerprint,
+        session_token,
+        virtual_id: VirtualId::new(41),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: crate::api::model::ConnectionKind::Normal,
+        fallback_stream_url: winning_url,
+        playback_id: Some("pb-catchup"),
+        placeholder_identity: Some(current),
+        bound_member: None,
+        keep_session: false,
+        session_fence: &mut fence,
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!((fence.identity, fence.version), (Some(current), Some(winning_session.transition_version + 1)));
 }

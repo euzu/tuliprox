@@ -2182,6 +2182,23 @@ async fn wait_for_validated_account(accounts: &mut watch::Receiver<BTreeSet<Stri
         .is_ok_and(|seen| seen.is_ok())
 }
 
+fn record_observed_stream_session(
+    actual_streaming: bool,
+    actor: &tuliprox_testkit::config::Actor,
+    streams: &serde_json::Value,
+    playback_id: &str,
+    seen_stream_uids: &mut HashSet<u32>,
+    playback_session_ids: &mut HashMap<String, u64>,
+) {
+    if actual_streaming {
+        if let Some(username) = actor.username.as_deref() {
+            if let Some(session_id) = observe_new_stream_session(streams, username, seen_stream_uids) {
+                playback_session_ids.insert(playback_id.to_owned(), session_id);
+            }
+        }
+    }
+}
+
 /// The playback a DELETE of a stream stops: the named one, or the one resolved by the deleted stream's uid.
 fn playback_stopped_on_delete<'a>(named: Option<&'a str>, by_uid: Option<&'a str>) -> Option<&'a str> {
     named.or(by_uid)
@@ -5596,15 +5613,14 @@ async fn execute_scenario_steps_with_probe<'a>(
             }
             if let Ok(snapshot) = observer.runtime_snapshot().await {
                 events.push((start.playback_id.as_str(), "runtime_observed"));
-                if actual_streaming && actor.agent == "local" {
-                    if let Some(username) = actor.username.as_deref() {
-                        if let Some(session_id) =
-                            observe_new_stream_session(&snapshot.streams, username, &mut seen_stream_uids)
-                        {
-                            playback_session_ids.insert(start.playback_id.clone(), session_id);
-                        }
-                    }
-                }
+                record_observed_stream_session(
+                    actual_streaming,
+                    actor,
+                    &snapshot.streams,
+                    &start.playback_id,
+                    &mut seen_stream_uids,
+                    &mut playback_session_ids,
+                );
                 if let Some(policy) = &scenario.policy_contract {
                     if let Ok(slots) = provider_slot_count(&snapshot.status) {
                         if policy.provider_capacity().is_some_and(|limit| slots > limit) {
@@ -6088,6 +6104,25 @@ mod tests {
             Some("playback-b"),
             "a named playback wins"
         );
+    }
+
+    #[test]
+    fn remote_actor_stream_session_is_recorded_and_resolved_on_delete_without_playback_id() {
+        let actor = tuliprox_testkit::config::Actor {
+            id: "viewer".to_owned(),
+            agent: "remote-a".to_owned(),
+            username: Some("alice".to_owned()),
+            password_env: None,
+            user_agent: None,
+            client_ip: None,
+        };
+        let streams = serde_json::json!([{"uid": 27, "ts": 456, "username": "alice"}]);
+        let mut seen = HashSet::new();
+        let mut sessions = HashMap::new();
+        record_observed_stream_session(true, &actor, &streams, "remote-pb", &mut seen, &mut sessions);
+
+        assert_eq!(sessions.get("remote-pb").copied(), Some((456_u64 << 32) | 0x1b));
+        assert_eq!(playback_stopped_on_delete(None, playback_for_stream_uid(&sessions, 27)), Some("remote-pb"));
     }
 
     #[test]

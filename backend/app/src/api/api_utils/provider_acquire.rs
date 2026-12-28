@@ -16,8 +16,8 @@ use super::{
     resolve_xtream_vod_provider_url, select_provider_stream_url, should_pin_provider_for_session, stalker_stream_kind,
     stream_admission_rejected_response, try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload,
     ConnectFailedAttempt, DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass,
-    SessionActivationRequest, StreamMeteringConfig, StreamOptions, StreamResponseMode, StreamingAcquireOptions,
-    LEASE_EXPIRY_RECHECK_FLOOR,
+    SessionActivationRequest, SessionFence, StreamMeteringConfig, StreamOptions, StreamResponseMode,
+    StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
 };
 use crate::{
     api::model::{
@@ -505,6 +505,101 @@ struct ProviderStreamDerived<'a> {
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     bound_member: Option<tuliprox_session::MemberBinding>,
     recording_slot: Option<Arc<std::sync::atomic::AtomicU8>>,
+    reservation_guard: DerivedReservationGuard,
+}
+
+/// Releases an unbound session reservation if the stream open future is dropped before handoff.
+/// The guard owns the playback transition guard: an armed drop carries it into the cleanup
+/// task, so a same-token retry starts only after this session was released. A session this
+/// request only adopted keeps its row; only its counted reservation is given back.
+struct DerivedReservationGuard {
+    active_users: Arc<tuliprox_session::ActiveUserManager>,
+    username: String,
+    session_token: String,
+    session_fence: SessionFence,
+    armed: bool,
+    transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl DerivedReservationGuard {
+    fn new(
+        app_state: &Arc<AppState>,
+        username: &str,
+        session_token: &str,
+        activation: &super::activation::PlaybackActivationResult,
+        keep_session: bool,
+        transition_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Self {
+        let session_fence = SessionFence {
+            identity: activation.placeholder_identity,
+            version: activation.placeholder_transition_version,
+            created: activation.placeholder_created,
+        };
+        let armed = !keep_session && session_fence.identity.is_some() && session_fence.version.is_some();
+        Self {
+            active_users: Arc::clone(&app_state.active_users),
+            username: username.to_string(),
+            session_token: session_token.to_string(),
+            session_fence,
+            armed,
+            transition_guard: Some(transition_guard),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn arm(&mut self, identity: tuliprox_session::SessionIdentity, version: u64) {
+        self.session_fence.identity = Some(identity);
+        self.session_fence.version = Some(version);
+        self.armed = true;
+        self.session_fence.created = true;
+    }
+
+    fn update_if_armed(&mut self, identity: tuliprox_session::SessionIdentity, version: u64) {
+        if self.armed {
+            self.session_fence.identity = Some(identity);
+            self.session_fence.version = Some(version);
+        }
+    }
+
+    fn disarm(&mut self) { self.armed = false; }
+
+    fn session_fence_mut(&mut self) -> &mut SessionFence { &mut self.session_fence }
+}
+
+impl Drop for DerivedReservationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (Some(identity), Some(version)) = (self.session_fence.identity, self.session_fence.version) else {
+            return;
+        };
+        let Some(handle) = self.runtime.clone().or_else(|| tokio::runtime::Handle::try_current().ok()) else {
+            return;
+        };
+        let active_users = Arc::clone(&self.active_users);
+        let username = std::mem::take(&mut self.username);
+        let session_token = std::mem::take(&mut self.session_token);
+        let remove_session_if_unbound = self.session_fence.created;
+        let transition_guard = self.transition_guard.take();
+        handle.spawn(async move {
+            let _transition_guard = transition_guard;
+            active_users
+                .release_unbound_session_reservation_with_identity(
+                    &username,
+                    &session_token,
+                    Some(identity),
+                    Some(version),
+                    remove_session_if_unbound,
+                )
+                .await;
+        });
+    }
+}
+
+impl ProviderStreamDerived<'_> {
+    fn disarm_reservation_guard(&mut self) { self.reservation_guard.disarm(); }
 }
 
 /// The stream one provider open produced, before the response is built.
@@ -558,8 +653,6 @@ pub(crate) async fn stream_response_with_provider_handle(
         }
     }
     let mut preacquired_provider_handle = request.preacquired_provider_handle.take();
-    let _transition_guard =
-        request.app_state.active_users.acquire_playback_transition(&request.user.username, request.session_token).await;
 
     if let PlaybackSource::Group { group, .. } = &request.source {
         request.stream_channel.group_virtual_id = Some(group.group_vid.get());
@@ -571,7 +664,7 @@ pub(crate) async fn stream_response_with_provider_handle(
     if let Err(outcome) = join_existing_shared_stream(&request, &mut derived).await {
         return *outcome;
     }
-    if let Err(outcome) = check_provider_stream_admission(&request, &derived).await {
+    if let Err(outcome) = check_provider_stream_admission(&request, &mut derived).await {
         return *outcome;
     }
     if let Err(outcome) = resolve_group_grace_hold(&request, &mut derived).await {
@@ -583,7 +676,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             Ok(opened) => opened,
             Err(outcome) => return *outcome,
         };
-    opened = match probe_catchup_stream(&request, &derived, opened).await {
+    opened = match probe_catchup_stream(&request, &mut derived, opened).await {
         Ok(opened) => opened,
         Err(outcome) => return *outcome,
     };
@@ -597,36 +690,45 @@ pub(crate) async fn stream_response_with_provider_handle(
     if opened.stream_details.has_stream() || deferred_grace_hold_stream {
         build_open_stream_response(&request, &mut derived, &stream_options, opened).await
     } else {
-        no_stream_outcome(&request, &derived, opened).await
+        no_stream_outcome(&request, &mut derived, opened).await
+    }
+}
+
+fn initial_source_endpoint<'a>(
+    request: &'a ProviderStreamRequest<'a>,
+) -> EarlyStreamOutcome<(Arc<ConfigInput>, Cow<'a, str>, &'a str)> {
+    // A group stands in with its first resolvable member until the selection below picks one.
+    match &request.source {
+        PlaybackSource::Single { input, stream_url } => Ok((Arc::clone(input), Cow::Borrowed(*stream_url), stream_url)),
+        PlaybackSource::Group { group, .. } => {
+            let Some((input, url)) = group_representative(request.app_state, group) else {
+                request.app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
+                    target_id: request.target.id,
+                    group_vid: group.group_vid.get(),
+                });
+                return Err(Box::new(StreamPlaybackOutcome::failure(
+                    create_custom_video_stream_response(
+                        &request.app_state.provider_stream_ctx(),
+                        &request.fingerprint.addr,
+                        CustomVideoStreamType::ChannelUnavailable,
+                    )
+                    .into_response(),
+                    FailureClass::Capacity,
+                )));
+            };
+            Ok((input, Cow::Borrowed(url), url))
+        }
     }
 }
 
 async fn derive_provider_stream_request<'a>(
     request: &'a ProviderStreamRequest<'a>,
 ) -> EarlyStreamOutcome<ProviderStreamDerived<'a>> {
-    // A group stands in with its first resolvable member until the selection below picks one.
-    let (initial_input, initial_stream_url, initial_url): (Arc<ConfigInput>, Cow<'a, str>, &'a str) =
-        match &request.source {
-            PlaybackSource::Single { input, stream_url } => (Arc::clone(input), Cow::Borrowed(*stream_url), stream_url),
-            PlaybackSource::Group { group, .. } => {
-                let Some((input, url)) = group_representative(request.app_state, group) else {
-                    request.app_state.event_manager.send_event(EventMessage::FailoverGroupExhausted {
-                        target_id: request.target.id,
-                        group_vid: group.group_vid.get(),
-                    });
-                    return Err(Box::new(StreamPlaybackOutcome::failure(
-                        create_custom_video_stream_response(
-                            &request.app_state.provider_stream_ctx(),
-                            &request.fingerprint.addr,
-                            CustomVideoStreamType::ChannelUnavailable,
-                        )
-                        .into_response(),
-                        FailureClass::Capacity,
-                    )));
-                };
-                (input, Cow::Borrowed(url), url)
-            }
-        };
+    // Held from here until the reservation guard owns it. The early
+    // returns below drop it with this function, as the caller did before.
+    let transition_guard =
+        request.app_state.active_users.acquire_playback_transition(&request.user.username, request.session_token).await;
+    let (initial_input, initial_stream_url, initial_url) = initial_source_endpoint(request)?;
 
     let request_log_stream_url = resolve_request_url_for_logging(&initial_input, &initial_stream_url);
     if log_enabled!(log::Level::Trace) {
@@ -664,6 +766,14 @@ async fn derive_provider_stream_request<'a>(
     .await;
     // The version is no proof of ownership: an activation also bumps it on a session it only reuses.
     let keep_session = request.is_head && !activation.placeholder_created;
+    let reservation_guard = DerivedReservationGuard::new(
+        request.app_state,
+        &request.user.username,
+        request.session_token,
+        &activation,
+        keep_session,
+        transition_guard,
+    );
     let grace_mode = activation.grace_mode.or(request.grace_mode);
     let connection_permission = activation.admission.permission();
     let connection_kind = activation.admission.kind().unwrap_or(request.connection_kind);
@@ -705,6 +815,7 @@ async fn derive_provider_stream_request<'a>(
         placeholder_identity,
         bound_member: None,
         recording_slot: None,
+        reservation_guard,
     })
 }
 
@@ -733,14 +844,14 @@ async fn join_existing_shared_stream(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.activation.placeholder_transition_version,
-                derived.activation.placeholder_identity,
+                derived.reservation_guard.session_fence_mut(),
                 derived.playback_id,
                 request.is_free_join,
                 derived.keep_session,
             )
             .await
             {
+                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
         }
@@ -759,8 +870,7 @@ async fn join_existing_shared_stream(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.activation.placeholder_transition_version,
-                derived.activation.placeholder_identity,
+                derived.reservation_guard.session_fence_mut(),
                 derived.playback_id,
                 request.is_free_join,
                 derived.keep_session,
@@ -771,6 +881,7 @@ async fn join_existing_shared_stream(
                     "Opportunistic shared stream reuse for {}",
                     sanitize_sensitive_info(derived.shared_lookup_key.as_ref())
                 );
+                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
         }
@@ -781,7 +892,7 @@ async fn join_existing_shared_stream(
 
 async fn check_provider_stream_admission(
     request: &ProviderStreamRequest<'_>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
 ) -> EarlyStreamOutcome<()> {
     if request.join_shared {
         release_unbound_unless_kept(
@@ -792,6 +903,7 @@ async fn check_provider_stream_admission(
             derived.keep_session,
         )
         .await;
+        derived.disarm_reservation_guard();
         let response = crate::api::model::fallback_status_response(
             StatusCode::SERVICE_UNAVAILABLE,
             CustomVideoStreamType::ChannelUnavailable,
@@ -822,6 +934,7 @@ async fn check_provider_stream_admission(
             derived.keep_session,
         )
         .await;
+        derived.disarm_reservation_guard();
         return Err(Box::new(StreamPlaybackOutcome::failure(response, FailureClass::Capacity)));
     }
     Ok(())
@@ -855,6 +968,7 @@ async fn resolve_group_grace_hold(
                 derived.keep_session,
             )
             .await;
+            derived.disarm_reservation_guard();
             record_connect_failed_attempt(ConnectFailedAttempt {
                 app_state: request.app_state,
                 fingerprint: request.fingerprint,
@@ -889,14 +1003,14 @@ async fn resolve_group_grace_hold(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.activation.placeholder_transition_version,
-                derived.activation.placeholder_identity,
+                derived.reservation_guard.session_fence_mut(),
                 derived.playback_id,
                 false,
                 derived.keep_session,
             )
             .await
             {
+                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::success(value.into_response())));
             }
             let _ = derived.shared_lock.insert(write_lock);
@@ -972,7 +1086,7 @@ async fn open_provider_stream(
 async fn open_single_stream(
     request: &ProviderStreamRequest<'_>,
     preacquired_provider_handle: &mut Option<tuliprox_session::ManagedProviderHandle>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
     stream_options: &StreamOptions,
     input: &Arc<ConfigInput>,
     stream_url: &str,
@@ -1039,6 +1153,7 @@ async fn open_single_stream(
                 derived.keep_session,
             )
             .await;
+            derived.disarm_reservation_guard();
             error!("Failed to stream: {err}");
             return Err(Box::new(StreamPlaybackOutcome::failure(
                 crate::api::api_utils::stream_open_failure_status(&err).into_response(),
@@ -1219,7 +1334,7 @@ async fn open_group_stream(
 
 async fn group_no_member_outcome(
     request: &ProviderStreamRequest<'_>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
     group: &tuliprox_repository::FailoverGroupRecord,
     state: &GroupAttemptState,
 ) -> StreamPlaybackOutcome {
@@ -1231,6 +1346,7 @@ async fn group_no_member_outcome(
         derived.keep_session,
     )
     .await;
+    derived.disarm_reservation_guard();
     if state.maintenance_only && !state.is_recording {
         return StreamPlaybackOutcome::failure(
             maintenance_rejection_response(
@@ -1299,7 +1415,7 @@ async fn bind_group_member(
         provider: Arc::clone(&member_provider),
     };
     if let Some(identity) = derived.placeholder_identity {
-        let Some(updated) = request
+        let Some((updated_identity, updated_version)) = request
             .app_state
             .active_users
             .bind_member_and_provider_with_identity(
@@ -1314,12 +1430,15 @@ async fn bind_group_member(
         else {
             let mut opened = opened;
             request.app_state.connection_manager.release_managed_provider_handle(opened.details.provider_handle.take());
+            derived.disarm_reservation_guard();
             return Err(Box::new(StreamPlaybackOutcome::failure(
                 stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &request.user.username),
                 FailureClass::Capacity,
             )));
         };
-        derived.placeholder_identity = Some(updated);
+        derived.placeholder_identity = Some(updated_identity);
+        derived.activation.placeholder_transition_version = Some(updated_version);
+        derived.reservation_guard.update_if_armed(updated_identity, updated_version);
     } else {
         request
             .app_state
@@ -1355,7 +1474,7 @@ async fn bind_group_member(
 
 async fn probe_catchup_stream(
     request: &ProviderStreamRequest<'_>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
     mut opened: OpenedStream,
 ) -> EarlyStreamOutcome<OpenedStream> {
     if derived.item_type == PlaylistItemType::Catchup {
@@ -1365,27 +1484,28 @@ async fn probe_catchup_stream(
                 Ok(CatchupPayload::Direct(provider_stream)) => opened.stream_details.stream = Some(provider_stream),
                 Ok(CatchupPayload::HlsManifest(manifest)) => {
                     let OpenedStream { stream_details, input, stream_url, .. } = opened;
-                    return Err(Box::new(StreamPlaybackOutcome::success(
-                        detected_catchup_hls_response(DetectedCatchupHlsResponseParams {
-                            app_state: request.app_state,
-                            stream_details,
-                            manifest,
-                            user: request.user,
-                            target: request.target,
-                            input: &input,
-                            fingerprint: request.fingerprint,
-                            session_token: request.session_token,
-                            virtual_id: VirtualId::new(derived.virtual_id),
-                            connection_permission: derived.connection_permission,
-                            connection_kind: derived.connection_kind,
-                            fallback_stream_url: &stream_url,
-                            playback_id: derived.playback_id,
-                            placeholder_identity: derived.placeholder_identity,
-                            bound_member: derived.bound_member.as_ref(),
-                            keep_session: derived.keep_session,
-                        })
-                        .await,
-                    )));
+                    let response = detected_catchup_hls_response(DetectedCatchupHlsResponseParams {
+                        app_state: request.app_state,
+                        stream_details,
+                        manifest,
+                        user: request.user,
+                        target: request.target,
+                        input: &input,
+                        fingerprint: request.fingerprint,
+                        session_token: request.session_token,
+                        virtual_id: VirtualId::new(derived.virtual_id),
+                        connection_permission: derived.connection_permission,
+                        connection_kind: derived.connection_kind,
+                        fallback_stream_url: &stream_url,
+                        playback_id: derived.playback_id,
+                        placeholder_identity: derived.placeholder_identity,
+                        bound_member: derived.bound_member.as_ref(),
+                        keep_session: derived.keep_session,
+                        session_fence: derived.reservation_guard.session_fence_mut(),
+                    })
+                    .await;
+                    derived.disarm_reservation_guard();
+                    return Err(Box::new(StreamPlaybackOutcome::success(response)));
                 }
                 Err(err) => {
                     error!("Failed to inspect catch-up payload: {err}");
@@ -1397,6 +1517,7 @@ async fn probe_catchup_stream(
                         derived.keep_session,
                     )
                     .await;
+                    derived.disarm_reservation_guard();
                     return Err(Box::new(StreamPlaybackOutcome::failure(
                         StatusCode::BAD_GATEWAY.into_response(),
                         FailureClass::Transport,
@@ -1528,7 +1649,7 @@ async fn build_open_stream_response<'a>(
 
 async fn create_registered_client_stream(
     request: &ProviderStreamRequest<'_>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
     prepared: &mut PreparedStream,
     mut stream_details: crate::api::model::StreamDetails,
     stream_channel: StreamChannel,
@@ -1568,7 +1689,10 @@ async fn create_registered_client_stream(
     })
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            derived.disarm_reservation_guard();
+            outcome
+        }
         Err(error) => {
             cleanup_failed_media_session(
                 request.app_state,
@@ -1578,6 +1702,7 @@ async fn create_registered_client_stream(
                 prepared.adopted_media_version.or(derived.activation.placeholder_transition_version),
             )
             .await;
+            derived.disarm_reservation_guard();
             return Err(Box::new(StreamPlaybackOutcome::failure(
                 stream_admission_rejected_response(error, &request.user.username),
                 FailureClass::Capacity,
@@ -1589,7 +1714,7 @@ async fn create_registered_client_stream(
 
 async fn reserve_shared_stream(
     request: &ProviderStreamRequest<'_>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
     opened: &mut OpenedStream,
 ) -> EarlyStreamOutcome<PreparedStream> {
     let stream_details = &mut opened.stream_details;
@@ -1614,6 +1739,10 @@ async fn reserve_shared_stream(
         {
             Ok(cleanup) => Some(cleanup),
             Err(reason) => {
+                request
+                    .app_state
+                    .connection_manager
+                    .release_managed_provider_handle(opened.stream_details.provider_handle.take());
                 release_unbound_unless_kept(
                     request.app_state,
                     &request.user.username,
@@ -1622,6 +1751,7 @@ async fn reserve_shared_stream(
                     derived.keep_session,
                 )
                 .await;
+                derived.disarm_reservation_guard();
                 return Err(Box::new(StreamPlaybackOutcome::failure(
                     stream_admission_rejected_response(reason.into(), &request.user.username),
                     FailureClass::Capacity,
@@ -1732,6 +1862,10 @@ async fn ensure_media_session(
                 )
                 .await;
             derived.placeholder_identity = Some(identity);
+            derived.activation.placeholder_transition_version = Some(version);
+            if created {
+                derived.reservation_guard.arm(identity, version);
+            }
             if created {
                 prepared.created_media_session = Some((identity, version));
             } else {
@@ -1855,7 +1989,10 @@ async fn build_shared_stream_response(ctx: StreamResponseContext<'_>) -> EarlySt
         );
         return Ok(response);
     }
-    Ok(StatusCode::BAD_REQUEST.into_response())
+    Err(Box::new(StreamPlaybackOutcome::failure(
+        stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &request.user.username),
+        FailureClass::Capacity,
+    )))
 }
 
 async fn build_direct_stream_response(ctx: StreamResponseContext<'_>) -> EarlyStreamOutcome<axum::response::Response> {
@@ -1987,7 +2124,7 @@ async fn finalize_direct_session(
 
 async fn no_stream_outcome(
     request: &ProviderStreamRequest<'_>,
-    derived: &ProviderStreamDerived<'_>,
+    derived: &mut ProviderStreamDerived<'_>,
     mut opened: OpenedStream,
 ) -> StreamPlaybackOutcome {
     request.app_state.connection_manager.release_managed_provider_handle(opened.stream_details.provider_handle.take());
@@ -1999,6 +2136,7 @@ async fn no_stream_outcome(
         derived.keep_session,
     )
     .await;
+    derived.disarm_reservation_guard();
     if opened.stream_details.custom_reason == Some(ProviderStreamCustomReason::ProviderExhausted) {
         record_connect_failed_attempt(ConnectFailedAttempt {
             app_state: request.app_state,
@@ -2644,5 +2782,296 @@ mod tests {
             .expect("unfenced cleanup leaves the session standing");
         assert_eq!(session.transition_version, version, "unfenced cleanup advanced no version");
         assert_eq!(session.identity(), identity);
+    }
+
+    fn test_live_channel(url: &str, input_name: Arc<str>, target_id: u16) -> StreamChannel {
+        StreamChannel {
+            target_id,
+            virtual_id: 9001,
+            group_virtual_id: None,
+            provider_id: 101,
+            input_name,
+            item_type: PlaylistItemType::Live,
+            cluster: shared::model::XtreamCluster::Live,
+            group: "General".intern(),
+            title: "Live TS".intern(),
+            url: url.intern(),
+            shared: false,
+            shared_joined_existing: None,
+            shared_stream_id: None,
+            technical: None,
+            epg_channel_id: None,
+            epg_reference_ts: None,
+            upstream_user_agent: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_provider_request<'a>(
+        fingerprint: &'a Fingerprint,
+        app_state: &'a Arc<AppState>,
+        session_token: &'a str,
+        stream_channel: StreamChannel,
+        source: PlaybackSource<'a>,
+        req_headers: &'a HeaderMap,
+        target: &'a Arc<ConfigTarget>,
+        user: &'a ProxyUserCredentials,
+    ) -> ProviderStreamRequest<'a> {
+        ProviderStreamRequest {
+            fingerprint,
+            app_state,
+            session_token,
+            request_class: None,
+            stream_channel,
+            source,
+            pinned_provider: None,
+            req_headers,
+            target,
+            user,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: crate::api::model::ConnectionKind::Normal,
+            allow_exhausted_shared_reconnect: false,
+            grace_mode: None,
+            preacquired_provider_handle: None,
+            join_shared: false,
+            is_free_join: false,
+            dedicated: false,
+            is_head: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_group_member_rejection_keeps_winning_session_and_releases_slot() {
+        let env = crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv::builder(&["solis", "korath"])
+            .build()
+            .await;
+        let mut cfg = (*env.app_state.app_config.config.load_full()).clone();
+        cfg.user_access_control = true;
+        env.app_state.app_config.config.store(Arc::new(cfg));
+        let mut user = (*env.app_state.app_config.get_user_credentials("viewer").expect("viewer user")).clone();
+        user.max_connections = 2;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_243));
+        let fingerprint = Fingerprint::new("fp-bind".to_string(), "127.0.0.1".to_string(), addr);
+        let token = "tok-bind-reject";
+        env.app_state.active_users.add_connection(&addr).await;
+
+        let mut channel = test_live_channel(
+            "http://127.0.0.1/live/viewer/secret/101.ts",
+            Arc::clone(&env.group_record.members[0].input_name),
+            env.target.id,
+        );
+        channel.virtual_id = env.group_vid;
+        channel.group_virtual_id = Some(env.group_vid);
+        let source = PlaybackSource::Group {
+            group: Arc::clone(&env.group_record),
+            mode: tuliprox_session::failover_group::SelectionMode::Live,
+            prefer: None,
+            member_requested: false,
+        };
+        let req_headers = HeaderMap::default();
+        let request = test_provider_request(
+            &fingerprint,
+            &env.app_state,
+            token,
+            channel.clone(),
+            source,
+            &req_headers,
+            &env.target,
+            &user,
+        );
+        let mut derived = derive_provider_stream_request(&request).await.expect("derived");
+        let stale_identity = derived.placeholder_identity.expect("placeholder identity");
+
+        // Another request updates the member binding on the same session before bind_group_member runs.
+        let winning_binding = tuliprox_session::MemberBinding {
+            group_vid: env.group_record.group_vid.get(),
+            member_vid: env.group_record.members[1].member_vid.get(),
+            member_index: 1,
+            input_name: Arc::clone(&env.group_record.members[1].input_name),
+            member_title: Arc::clone(&env.group_record.members[1].title),
+            provider: Arc::from("korath"),
+        };
+        let (winning_identity, _) = env
+            .app_state
+            .active_users
+            .bind_member_and_provider_with_identity(
+                &user.username,
+                token,
+                winning_binding,
+                Arc::from("korath"),
+                Arc::from("http://korath.example/101.ts"),
+                stale_identity,
+            )
+            .await
+            .expect("winning request binds");
+        assert_ne!(winning_identity, stale_identity);
+
+        let solis_input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("solis input");
+        let slot = env
+            .app_state
+            .active_provider
+            .acquire_connection(&solis_input.name, &addr, 0, crate::api::model::ConnectionKind::Normal)
+            .expect("slot");
+        let mut details = crate::api::model::StreamDetails::from_stream(
+            futures::stream::empty().boxed(),
+            env.app_state.get_grace_options(),
+        );
+        details.provider_handle =
+            Some(tuliprox_session::ManagedProviderHandle::new(Arc::clone(&env.app_state.active_provider), slot));
+        let opened = OpenedGroupMember {
+            index: 0,
+            member: env.group_record.members[0].clone(),
+            tier: shared::model::CapacityTier::Free,
+            input: solis_input,
+            url: Arc::from("http://solis.example/101.ts"),
+            channel,
+            payload: ProbedPayload::Ts,
+            details,
+        };
+        let playback = group_playback_settings(&env.app_state, &env.target);
+        let outcome = bind_group_member(&request, &mut derived, opened, Arc::clone(&env.group_record), playback)
+            .await
+            .err()
+            .expect("stale identity binding must be rejected");
+        assert_eq!(outcome.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(outcome.failure_class, Some(FailureClass::Capacity));
+        assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 0, "rejected slot is released");
+        assert_eq!(
+            env.app_state.active_users.playback_resource_counts().await,
+            (0, 1),
+            "winning request keeps its session reservation"
+        );
+        let session = env.app_state.active_users.get_user_session(&user.username, token).await.expect("session");
+        assert_eq!(session.identity(), winning_identity);
+        assert_eq!(session.provider.as_ref(), "korath");
+    }
+
+    #[tokio::test]
+    async fn reserve_shared_stream_notifies_capacity_waiters_when_subscriber_cleanup_fails() {
+        let env =
+            crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv::builder(&["solis"]).build().await;
+        let input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("solis input");
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer user");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_244));
+        let fingerprint = Fingerprint::new("fp-reserve".to_string(), "127.0.0.1".to_string(), addr);
+        let stream_url = "http://127.0.0.1:1/live/user/pass/100.ts";
+        let channel = test_live_channel(stream_url, Arc::clone(&input.name), env.target.id);
+        let req_headers = HeaderMap::default();
+        let request = test_provider_request(
+            &fingerprint,
+            &env.app_state,
+            "tok-reserve-fail",
+            channel.clone(),
+            PlaybackSource::Single { input: &input, stream_url },
+            &req_headers,
+            &env.target,
+            &user,
+        );
+        let mut derived = derive_provider_stream_request(&request).await.expect("derived");
+        derived.share_stream = true;
+
+        let slot = env
+            .app_state
+            .active_provider
+            .acquire_connection(&input.name, &addr, 0, crate::api::model::ConnectionKind::Normal)
+            .expect("slot");
+        let mut details = crate::api::model::StreamDetails::from_stream(
+            futures::stream::empty().boxed(),
+            env.app_state.get_grace_options(),
+        );
+        details.provider_handle =
+            Some(tuliprox_session::ManagedProviderHandle::new(Arc::clone(&env.app_state.active_provider), slot));
+        let mut opened = OpenedStream {
+            stream_details: details,
+            input: Arc::clone(&input),
+            stream_url: Arc::from(stream_url),
+            stream_channel: channel,
+            group_runtime: None,
+            group_burst_secs: None,
+        };
+
+        let capacity_notify = env.app_state.connection_manager.capacity_notified();
+        let notified = capacity_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        env.app_state.connection_manager.shutdown().await;
+
+        let outcome = reserve_shared_stream(&request, &mut derived, &mut opened)
+            .await
+            .err()
+            .expect("shutdown rejects subscriber cleanup reservation");
+        assert_eq!(outcome.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(outcome.failure_class, Some(FailureClass::Capacity));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified).await.is_ok(),
+            "capacity waiters must be notified when the provider slot is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_shared_stream_registration_answers_service_unavailable() {
+        let env =
+            crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv::builder(&["solis"]).build().await;
+        let input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("solis input");
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer user");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_245));
+        let fingerprint = Fingerprint::new("fp-reg".to_string(), "127.0.0.1".to_string(), addr);
+        let stream_url = "http://127.0.0.1:1/live/user/pass/100.ts";
+        let channel = test_live_channel(stream_url, Arc::clone(&input.name), env.target.id);
+        let req_headers = HeaderMap::default();
+        let request = test_provider_request(
+            &fingerprint,
+            &env.app_state,
+            "tok-reg-fail",
+            channel,
+            PlaybackSource::Single { input: &input, stream_url },
+            &req_headers,
+            &env.target,
+            &user,
+        );
+        let derived = derive_provider_stream_request(&request).await.expect("derived");
+        let subscriber_id = tuliprox_core::model::SharedSubscriberId::from_stream_uid(
+            env.app_state.connection_manager.next_stream_uid(),
+        );
+        let pending_cleanup =
+            SharedStreamManager::reserve_subscriber_cleanup(&env.app_state.connection_manager, subscriber_id, addr)
+                .await
+                .expect("cleanup permit");
+        let mut prepared = PreparedStream {
+            is_stream_shared: true,
+            pending_shared_cleanup: Some(pending_cleanup),
+            metering: prepare_stream_metering(&env.app_state, stream_url, true, true, false),
+            provider_handle: None,
+            burst_secs: 0,
+            group_failover: None,
+            open_failure: None,
+            should_pin_provider: false,
+            user_agent_stream_index: None,
+            created_media_session: None,
+            adopted_media_version: None,
+        };
+        let stream_options = get_stream_options(&env.app_state.app_config, StreamResponseMode::Stream);
+        let empty_stream = futures::stream::empty::<Result<bytes::Bytes, crate::api::model::StreamError>>().boxed();
+        let provider_name: Option<Arc<str>> = Some(Arc::clone(&input.name));
+        let actual_url = Arc::from(stream_url);
+        let ctx = StreamResponseContext {
+            request: &request,
+            derived: &derived,
+            prepared: &mut prepared,
+            stream_options: &stream_options,
+            stream: empty_stream,
+            stream_uid: 1,
+            input: &input,
+            actual_request_url: &actual_url,
+            log_actual_request_url: &actual_url,
+            provider_response: None,
+            provider_name: &provider_name,
+        };
+
+        let outcome = build_shared_stream_response(ctx)
+            .await
+            .expect_err("failed shared stream registration must fail as capacity");
+        assert_eq!(outcome.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(outcome.failure_class, Some(FailureClass::Capacity));
     }
 }

@@ -384,7 +384,9 @@ where
     pub fn compact(&mut self) -> io::Result<()> { self.rewrite(|_, _| Ok(())) }
 
     /// Rewrites the database in key order and lets `change` adjust each value on the way. Entries
-    /// are streamed, so memory does not grow with the database. An error keeps the old database.
+    /// are streamed, so memory does not grow with the database. An error keeps the old database,
+    /// except when syncing the parent directory fails after the rename: in that case the new
+    /// database is already in place when the error returns.
     pub fn rewrite(&mut self, mut change: impl FnMut(&K, &mut V) -> io::Result<()>) -> io::Result<()> {
         self.commit()?;
         let filepath = self.filepath.clone();

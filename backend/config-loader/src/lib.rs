@@ -1283,6 +1283,14 @@ pub async fn write_config_text_file_without_backup(
     replace_with_temp_file(&path, &tmp_path, content).await
 }
 
+pub(crate) async fn file_is_writable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path).await else { return false };
+    if metadata.permissions().readonly() {
+        return false;
+    }
+    fs::OpenOptions::new().write(true).open(path).await.is_ok()
+}
+
 /// Atomically writes raw text content to a config file with backup.
 ///
 /// Returns `Ok(true)` when the file was written, `Ok(false)` when the content was
@@ -1659,7 +1667,17 @@ pub fn read_plans_file(plans_file: &str, resolve_env: bool) -> Result<Option<Pla
 }
 
 pub async fn save_plans(file_path: &str, backup_dir: &str, config: &PlansConfigDto) -> Result<(), TuliproxError> {
-    write_config_file(file_path, backup_dir, config, "plans.yml").await
+    env_references::save_preserving_env(
+        file_path,
+        backup_dir,
+        config,
+        "plans.yml",
+        "plans",
+        Arc::new(|dto: &mut PlansConfigDto| {
+            let _ = dto.prepare();
+        }),
+    )
+    .await
 }
 
 /// Load plans from the standalone plans.yml onto the runtime api-proxy config

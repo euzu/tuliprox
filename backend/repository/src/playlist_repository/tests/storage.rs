@@ -1105,29 +1105,21 @@ async fn cancelling_m3u_write_leaves_previous_or_complete_new_state() {
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     handle.abort();
 
+    let _ = handle.await;
     let database = crate::m3u_get_file_path_for_db(&target_path);
     let text_path = directory.path().join("catalog.m3u");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let current = (|| -> Option<M3uTestPair> {
-            let entries = BPlusTreeQuery::<u32, M3uPlaylistItem>::try_new(&database)
-                .ok()?
-                .iter()
-                .map(|entry| {
-                    let (key, item) = entry.ok()?;
-                    Some((key, item.source_ordinal, item.name.to_string()))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let text = std::fs::read_to_string(&text_path).ok()?;
-            Some((entries, text))
-        })();
-        if let Some(pair) = current {
-            if pair == before_pair || pair == after_pair {
-                break;
-            }
-        }
-        assert!(std::time::Instant::now() < deadline, "write never settled to a complete state");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let _ = handle.await;
+    let _guard = tokio::time::timeout(std::time::Duration::from_secs(10), app_config.file_locks.write_lock(&database))
+        .await
+        .expect("writer released file lock within timeout");
+    let entries = BPlusTreeQuery::<u32, M3uPlaylistItem>::try_new(&database)
+        .expect("database opens")
+        .iter()
+        .map(|entry| {
+            let (key, item) = entry.expect("entry decodes");
+            (key, item.source_ordinal, item.name.to_string())
+        })
+        .collect::<Vec<_>>();
+    let text = std::fs::read_to_string(&text_path).expect("catalog.m3u reads");
+    let pair = (entries, text);
+    assert!(pair == before_pair || pair == after_pair, "write left a partial state");
 }

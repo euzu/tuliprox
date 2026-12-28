@@ -1,13 +1,25 @@
 use crate::{
     error::Error,
-    services::{get_base_href, request_get, request_post_raw},
+    services::{get_base_href, request_post_raw, request_raw},
 };
+use gloo_net::http::Request;
 use log::error;
 use serde::Deserialize;
 use shared::{
     model::{ConfigInputDto, SetupSourceTestRequestDto, SetupSourceTestResponseDto},
     utils::concat_path_leading_slash,
 };
+use web_sys::AbortController;
+
+struct AbortOnDrop(Option<AbortController>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.0 {
+            controller.abort();
+        }
+    }
+}
 
 /// Why a source test did not deliver a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +67,17 @@ impl SetupService {
         }
     }
 
-    /// The `status` of a `/healthcheck` answer at `url`.
+    /// The `status` of a `/healthcheck` answer at `url`. Aborts the fetch if dropped early.
     pub async fn healthcheck_status(&self, url: &str) -> Result<String, Error> {
-        let status = request_get::<HealthcheckStatusDto>(url, None, None).await?;
-        Ok(status.map_or_else(String::new, |status| status.status))
+        let request = AbortOnDrop(AbortController::new().ok());
+        let signal = request.0.as_ref().map(AbortController::signal);
+        let get = Request::get(url).abort_signal(signal.as_ref());
+        let response = request_raw(get, None).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error::RequestError);
+        }
+        let dto = serde_json::from_str::<HealthcheckStatusDto>(&response.body).map_err(|_| Error::DeserializeError)?;
+        Ok(dto.status)
     }
 }
 

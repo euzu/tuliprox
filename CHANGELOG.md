@@ -4,6 +4,26 @@
 
 - Fixed: an HLS stream no longer ends right after a failover when the new group member needs a moment for its first
   segments. Tuliprox now waits for them, at most 15 seconds.
+- Fixed: a player that goes away before the provider answers no longer blocks a connection of its user for up to 30 minutes.
+- Fixed: an empty M3U playlist no longer removes channels of an input that skips live, VOD or series.
+- Fixed: a failed shared stream join no longer blocks a connection of its user either.
+- Fixed: a user deleted while the list reloads after a failed delete no longer shows up again.
+- Fixed: a sports table that fails to load after a rate limit shows Retry instead of loading without an end.
+- Fixed: a shared stream that cannot be registered answers with 503 instead of 400, and waiting requests get its slot.
+- Fixed: the rows of the catch-up loss report keep their order in playlists with more than 4096 items.
+- Fixed: a metadata task that arrives in the moment an idle worker ends is no longer lost.
+- Fixed: Easy setup shows and changes the server entry of the player and not always the first one.
+- Fixed: the last page of the setup no longer waits without an end when a proxy does not answer.
+- Fixed: saving `source.yml` no longer writes the `${env:VAR}` reference of another source over a value that is the same.
+- Fixed: a config with a `${env:VAR}` reference in a text block at the start of a list entry can be saved again.
+- Fixed: a text block elsewhere in the file no longer changes the quotes of a `${env:VAR}` reference on a save.
+- Fixed: a new `reverse_proxy.trusted_proxies` reference to an empty variable stays in `config.yml`.
+- Fixed: a refused save of `config.yml` names the field that is wrong and no longer a valid proxy url reference beside it.
+- Fixed: the move of old settings into their blocks keeps the comment behind a setting that is dropped.
+- Fixed: the first start leaves a read-only `config.yml` or `source.yml` unchanged and only logs what is outdated.
+- Fixed: a storage directory that the setup saved is used at once and not only from the next start on.
+- Fixed: saving user plans in the web UI keeps the `${env:VAR}` references of unchanged values in `plans.yml`.
+
 - **Web UI saves keep `${env:VAR}` references in `config.yml` and `source.yml`.** Saving used to write the resolved
   values back, so a secret that the file held as a reference landed in plain text. An unchanged value now keeps its
   reference as written; a changed value is written as entered. A reference typed into a field is quoted when its
@@ -34,7 +54,7 @@
   to publish the run's result across every output of each active or listed target and clear disabled-only targets. An enabled
   input that fails (network/HTTP error, refused account, empty response or quality gate) never empties a target: the
   replacement fails and existing data stays active. Only a forced update, which skips the quality gate, accepts an
-  empty response as the new content.
+  empty response as the new content, and not for M3U inputs: an empty M3U playlist always keeps the old data.
 - **Template, Sports Enricher and Matchday pages now use the UI kit.** Their buttons, inputs, selects, tabs and tables
   are the `tp-*` elements of `_sdk/ui.css` and `_sdk/ui.js`; the pages keep only their layout styles. Matchday drops
   its bundled font file and uses the web UI font of the kit. **Add alias** and **Save correction** in Matchday work now;

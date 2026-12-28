@@ -115,7 +115,7 @@ impl StandingsCtx {
                 Err(error) => {
                     if ctx.is_current(generation, &league) {
                         ctx.blocked_until.set(error_blocked_until(now_ms(), &error));
-                        if !background {
+                        if error_shows_retry(background, ctx.last_loaded.get()) {
                             ctx.set_ui.set(StandingsUi {
                                 league: Some(league),
                                 answer: None,
@@ -127,6 +127,14 @@ impl StandingsCtx {
             }
         });
     }
+}
+
+/// Whether the timer's periodic refresh runs in the background (keeping a shown table).
+const fn timer_refresh_is_background(last_loaded_ms: Option<i64>) -> bool { last_loaded_ms.is_some() }
+
+/// Whether a failed fetch switches the UI to `Failed` with a Retry action.
+const fn error_shows_retry(background: bool, last_loaded_ms: Option<i64>) -> bool {
+    !background || last_loaded_ms.is_none()
 }
 
 #[derive(Properties, Clone, PartialEq)]
@@ -225,7 +233,7 @@ pub fn StandingsView(props: &StandingsViewProps) -> Html {
                     let due = standings_refresh_due(now_ms(), ctx.last_loaded.get(), true);
                     if due && now_ms() >= ctx.blocked_until.get() {
                         if let Some(league) = league {
-                            ctx.spawn_fetch(league, true);
+                            ctx.spawn_fetch(league, timer_refresh_is_background(ctx.last_loaded.get()));
                         }
                     }
                 })
@@ -444,5 +452,21 @@ fn group_view(
                 </ul>
             }
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{error_shows_retry, timer_refresh_is_background};
+
+    #[test]
+    fn uncached_league_loaded_by_timer_shows_retry_on_failure() {
+        let last_loaded = None;
+        let background = timer_refresh_is_background(last_loaded);
+        assert!(!background, "an uncached league has no table to keep in the background");
+        assert!(error_shows_retry(background, last_loaded));
+        assert!(error_shows_retry(true, last_loaded));
+        assert!(timer_refresh_is_background(Some(1_000)));
+        assert!(!error_shows_retry(true, Some(1_000)));
     }
 }
