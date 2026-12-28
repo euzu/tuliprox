@@ -9,7 +9,7 @@ use crate::{
             input::Input,
             select::Select,
             text_button::TextButton,
-            Card, Chip, DropDownOption, DropDownSelection, IconButton, NoContent,
+            Card, Checkbox, Chip, DropDownOption, DropDownSelection, IconButton, NoContent,
         },
         ConfigContext,
     },
@@ -81,6 +81,7 @@ fn build_schedule_dto(
     epg_sources: Option<Vec<String>>,
     plugin: Option<String>,
     task: Option<String>,
+    replace_target_contents: bool,
 ) -> ScheduleConfigDto {
     let targets = match task_type {
         ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => normalize_selection(targets),
@@ -105,7 +106,8 @@ fn build_schedule_dto(
         | ScheduleTaskType::ImdbRatingsUpdate
         | ScheduleTaskType::EpgUpdate => (None, None),
     };
-    ScheduleConfigDto { schedule, task_type, targets, epg_sources, plugin, task }
+    let replace_target_contents = task_type == ScheduleTaskType::PlaylistUpdate && replace_target_contents;
+    ScheduleConfigDto { schedule, task_type, targets, epg_sources, plugin, task, replace_target_contents }
 }
 
 // The names chosen after a click, `None` for "all". A name picked while "all" is active replaces it, and picking
@@ -169,6 +171,7 @@ pub fn SchedulesConfigView() -> Html {
     let selected_type = use_state(|| ScheduleTaskType::PlaylistUpdate);
     let selected_plugin = use_state(|| None::<String>);
     let selected_task = use_state(|| None::<String>);
+    let replace_target_contents = use_state(|| false);
     let plugin_tasks = use_state(Vec::<PluginTaskOwner>::new);
     let editing_index = use_state(|| None::<usize>);
 
@@ -252,6 +255,7 @@ pub fn SchedulesConfigView() -> Html {
         let selected_type = selected_type.clone();
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
+        let replace_target_contents = replace_target_contents.clone();
         let config = config_ctx.config.as_ref().map(|c| c.config.clone());
         use_effect_with((config, *config_view_ctx.edit_mode), move |(cfg, _mode)| {
             if let Some(conf) = cfg {
@@ -267,6 +271,7 @@ pub fn SchedulesConfigView() -> Html {
             selected_type.set(ScheduleTaskType::PlaylistUpdate);
             selected_plugin.set(None);
             selected_task.set(None);
+            replace_target_contents.set(false);
             || ()
         });
     }
@@ -335,6 +340,7 @@ pub fn SchedulesConfigView() -> Html {
         let selected_type = selected_type.clone();
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
+        let replace_target_contents = replace_target_contents.clone();
         let editing_index = editing_index.clone();
         Callback::from(move |_| {
             if stale_targets || stale_epg_sources {
@@ -363,6 +369,7 @@ pub fn SchedulesConfigView() -> Html {
                             (*set_selected_epg_sources).clone(),
                             plugin,
                             task,
+                            *replace_target_contents,
                         );
 
                         let exists = new_schedules.iter().enumerate().any(|(idx, s)| {
@@ -373,6 +380,7 @@ pub fn SchedulesConfigView() -> Html {
                                 && s.epg_sources.as_deref() == dto.epg_sources.as_deref()
                                 && s.plugin == dto.plugin
                                 && s.task == dto.task
+                                && s.replace_target_contents == dto.replace_target_contents
                         });
                         if exists {
                             services.toastr.warning(translate.t("MESSAGES.SCHEDULE_EXISTS"));
@@ -393,6 +401,7 @@ pub fn SchedulesConfigView() -> Html {
                             set_selected_epg_sources.set(None);
                             selected_plugin.set(None);
                             selected_task.set(None);
+                            replace_target_contents.set(false);
                         }
                     }
                     Err(err) => {
@@ -442,6 +451,7 @@ pub fn SchedulesConfigView() -> Html {
         let selected_type = selected_type.clone();
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
+        let replace_target_contents = replace_target_contents.clone();
         let form_state = form_state.clone();
         Callback::from(move |target_index: usize| {
             if let Some(entry) = form_state.data().schedules.as_ref().and_then(|schedules| schedules.get(target_index))
@@ -461,6 +471,8 @@ pub fn SchedulesConfigView() -> Html {
                 } else {
                     None
                 });
+                replace_target_contents
+                    .set(entry.task_type == ScheduleTaskType::PlaylistUpdate && entry.replace_target_contents);
                 if entry.task_type == ScheduleTaskType::PluginTask {
                     selected_plugin.set(entry.plugin.clone());
                     selected_task.set(entry.task.clone());
@@ -480,6 +492,7 @@ pub fn SchedulesConfigView() -> Html {
         let selected_type = selected_type.clone();
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
+        let replace_target_contents = replace_target_contents.clone();
         Callback::from(move |_| {
             editing_index.set(None);
             selected_schedule.set(None);
@@ -488,6 +501,7 @@ pub fn SchedulesConfigView() -> Html {
             selected_type.set(ScheduleTaskType::PlaylistUpdate);
             selected_plugin.set(None);
             selected_task.set(None);
+            replace_target_contents.set(false);
         })
     };
 
@@ -520,14 +534,23 @@ pub fn SchedulesConfigView() -> Html {
                                         </div>}
                                     }
                                     ScheduleColumn::Schedule => html! {&entry.schedule},
-                                    ScheduleColumn::Type => html! {translator.t(match entry.task_type {
-                                        ScheduleTaskType::PlaylistUpdate => "LABEL.PLAYLIST_UPDATE",
-                                        ScheduleTaskType::LibraryScan => "LABEL.LIBRARY",
-                                        ScheduleTaskType::GeoIpUpdate => "LABEL.GEOIP",
-                                        ScheduleTaskType::ImdbRatingsUpdate => "LABEL.IMDB",
-                                        ScheduleTaskType::PluginTask => "LABEL.PLUGIN_TASK",
-                                        ScheduleTaskType::EpgUpdate => "LABEL.EPG_UPDATE",
-                                    })},
+                                    ScheduleColumn::Type => html! {
+                                        <div class="tp__config-view__tags">
+                                            <span>{translator.t(match entry.task_type {
+                                                ScheduleTaskType::PlaylistUpdate => "LABEL.PLAYLIST_UPDATE",
+                                                ScheduleTaskType::LibraryScan => "LABEL.LIBRARY",
+                                                ScheduleTaskType::GeoIpUpdate => "LABEL.GEOIP",
+                                                ScheduleTaskType::ImdbRatingsUpdate => "LABEL.IMDB",
+                                                ScheduleTaskType::PluginTask => "LABEL.PLUGIN_TASK",
+                                                ScheduleTaskType::EpgUpdate => "LABEL.EPG_UPDATE",
+                                            })}</span>
+                                            {html_if!(
+                                                entry.task_type == ScheduleTaskType::PlaylistUpdate
+                                                    && entry.replace_target_contents,
+                                                { <Chip label={translator.t("MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS")} /> }
+                                            )}
+                                        </div>
+                                    },
                                     ScheduleColumn::Targets => if entry.task_type == ScheduleTaskType::PluginTask {
                                         let label = match (entry.plugin.as_deref(), entry.task.as_deref()) {
                                             (Some(plugin), Some(task)) => format!("{plugin} / {task}"),
@@ -665,6 +688,7 @@ pub fn SchedulesConfigView() -> Html {
             let selected_task = selected_task.clone();
             let selected_epg_sources = selected_epg_sources.clone();
             let selected_schedule = selected_schedule.clone();
+            let replace_target_contents = replace_target_contents.clone();
             Callback::from(move |(_name, selections): (String, DropDownSelection)| {
                 if let DropDownSelection::Single(option) = selections {
                     match option.as_str() {
@@ -693,6 +717,9 @@ pub fn SchedulesConfigView() -> Html {
                     }
                     if option != "EpgUpdate" {
                         selected_epg_sources.set(None);
+                    }
+                    if option != "PlaylistUpdate" {
+                        replace_target_contents.set(false);
                     }
                 }
             })
@@ -759,6 +786,27 @@ pub fn SchedulesConfigView() -> Html {
                         options={target_options.clone()}
                     />
                 }})
+            })}
+            {html_if!(*selected_type == ScheduleTaskType::PlaylistUpdate, {
+                config_field_child!(
+                    translate.t("MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS"),
+                    "SCHEDULES_CONFIG.REPLACE_TARGET_CONTENTS",
+                    {
+                        let replace_target_contents_state = replace_target_contents.clone();
+                        let on_change = Callback::from(move |event: Event| {
+                            if let Some(target) = event.target_dyn_into::<web_sys::HtmlInputElement>() {
+                                replace_target_contents_state.set(target.checked());
+                            }
+                        });
+                        html! {
+                            <Checkbox
+                                checked={*replace_target_contents}
+                                aria_label={Some(translate.t("MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS"))}
+                                onchange={on_change}
+                            />
+                        }
+                    }
+                )
             })}
             {html_if!(*selected_type == ScheduleTaskType::EpgUpdate, {
                 <>
@@ -859,12 +907,14 @@ mod tests {
             selection(&["guide"]),
             None,
             None,
+            false,
         );
         assert_eq!(dto.task_type, ScheduleTaskType::EpgUpdate);
         assert_eq!(dto.targets, selection(&["main"]));
         assert_eq!(dto.epg_sources, selection(&["guide"]));
         assert_eq!(dto.plugin, None);
         assert_eq!(dto.task, None);
+        assert!(!dto.replace_target_contents);
     }
 
     #[test]
@@ -904,6 +954,7 @@ mod tests {
             selection(&["__all_epg_sources__"]),
             None,
             None,
+            false,
         );
         assert_eq!(dto.epg_sources, selection(&["__all_epg_sources__"]));
         assert_eq!(dto.targets, selection(&["__all_targets__"]));
@@ -911,7 +962,8 @@ mod tests {
 
     #[test]
     fn no_selection_saves_as_none() {
-        let dto = build_schedule_dto("0 0 5 * * * *".to_string(), ScheduleTaskType::EpgUpdate, None, None, None, None);
+        let dto =
+            build_schedule_dto("0 0 5 * * * *".to_string(), ScheduleTaskType::EpgUpdate, None, None, None, None, false);
         assert_eq!(dto.targets, None);
         assert_eq!(dto.epg_sources, None);
 
@@ -922,6 +974,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert_eq!(empty.targets, None);
         assert_eq!(empty.epg_sources, None);
@@ -936,24 +989,38 @@ mod tests {
             selection(&["guide"]),
             None,
             None,
+            true,
         );
         assert_eq!(playlist.targets, selection(&["main"]));
         assert_eq!(playlist.epg_sources, None);
         assert_eq!(playlist.plugin, None);
         assert_eq!(playlist.task, None);
+        assert!(playlist.replace_target_contents);
 
-        let scan = build_schedule_dto(
-            "0 0 20 * * * *".to_string(),
+        for task_type in [
             ScheduleTaskType::LibraryScan,
-            selection(&["main"]),
-            selection(&["guide"]),
-            Some("sports".to_string()),
-            Some("refresh".to_string()),
-        );
-        assert_eq!(scan.targets, None);
-        assert_eq!(scan.epg_sources, None);
-        assert_eq!(scan.plugin, None);
-        assert_eq!(scan.task, None);
+            ScheduleTaskType::GeoIpUpdate,
+            ScheduleTaskType::ImdbRatingsUpdate,
+            ScheduleTaskType::EpgUpdate,
+            ScheduleTaskType::PluginTask,
+        ] {
+            let other = build_schedule_dto(
+                "0 0 20 * * * *".to_string(),
+                task_type,
+                selection(&["main"]),
+                selection(&["guide"]),
+                Some("sports".to_string()),
+                Some("refresh".to_string()),
+                true,
+            );
+            assert!(!other.replace_target_contents, "{task_type:?} must clear replace_target_contents");
+            if task_type == ScheduleTaskType::LibraryScan {
+                assert_eq!(other.targets, None);
+                assert_eq!(other.epg_sources, None);
+                assert_eq!(other.plugin, None);
+                assert_eq!(other.task, None);
+            }
+        }
     }
 
     #[test]
@@ -965,11 +1032,13 @@ mod tests {
             selection(&["guide"]),
             Some("sports".to_string()),
             Some("refresh".to_string()),
+            false,
         );
         assert_eq!(dto.plugin.as_deref(), Some("sports"));
         assert_eq!(dto.task.as_deref(), Some("refresh"));
         assert_eq!(dto.targets, None);
         assert_eq!(dto.epg_sources, None);
+        assert!(!dto.replace_target_contents);
     }
 
     #[test]

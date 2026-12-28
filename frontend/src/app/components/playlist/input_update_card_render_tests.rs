@@ -247,7 +247,7 @@ fn pipeline_transparency_input_update_card_series_failure_survives_reload_and_fo
             connection_context: connection,
             run_id: "R2".into(),
             input_ids: vec![17],
-            refresh_policy: InputRefreshPolicy::REFRESH,
+            refresh_policy: Some(InputRefreshPolicy::REFRESH),
         }));
         let current = project(&queued);
         assert_eq!(current.run_id.as_ref().map(AsRef::as_ref), Some("R1"));
@@ -971,4 +971,53 @@ fn population_labels_name_the_provider_counts_in_every_locale() {
             "{locale} EXPLANATION.PLAYLIST_UPDATE_POPULATION"
         );
     }
+}
+
+#[test]
+fn disabled_card_details_omit_update_mode() {
+    use crate::model::{PlaylistUpdateAcceptedScope, PlaylistUpdateCardStatusAction};
+    use shared::model::{PlaylistUpdateRunStateEvent, PlaylistUpdateState};
+    use std::rc::Rc;
+
+    let sources = SourcesConfigDto {
+        inputs: vec![ConfigInputDto {
+            id: 17,
+            enabled: false,
+            input_type: InputType::Xtream,
+            ..ConfigInputDto::default()
+        }],
+        ..SourcesConfigDto::default()
+    };
+    let persisted = PlaylistUpdateStatusDto::default();
+    let cards = build_input_update_card_models(&sources, &persisted);
+    let connection = WebSocketConnectionContext::new(1, true);
+    let accepted = Rc::new(PlaylistUpdateCardStatuses::for_connection(connection))
+        .reduce(PlaylistUpdateCardStatusAction::Accepted(PlaylistUpdateAcceptedScope {
+            connection_context: connection,
+            run_id: "disabled-replace".into(),
+            input_ids: vec![17],
+            refresh_policy: cards[0]
+                .capabilities
+                .supports(InputRefreshPolicy::NORMAL)
+                .then_some(InputRefreshPolicy::NORMAL),
+        }))
+        .reduce(PlaylistUpdateCardStatusAction::Completed {
+            connection_context: connection,
+            completed: PlaylistUpdateRunStateEvent::correlated(
+                "disabled-replace".into(),
+                1.into(),
+                PlaylistUpdateState::Success,
+            ),
+        });
+    let mut view = build_input_update_run_views(&sources, &cards, &accepted, &persisted).remove(0);
+    assert_eq!(view.refresh_policy, None);
+    let expanded_after_action = visible_text(&render_content(&cards[0], &view), true);
+    assert!(
+        !expanded_after_action.contains("MESSAGES.PLAYLIST_UPDATE.MODE"),
+        "unexpected mode in: {expanded_after_action}"
+    );
+
+    view.refresh_policy = Some(InputRefreshPolicy::NORMAL);
+    let expanded = visible_text(&render_content(&cards[0], &view), true);
+    assert!(!expanded.contains("MESSAGES.PLAYLIST_UPDATE.MODE"), "unexpected mode in: {expanded}");
 }

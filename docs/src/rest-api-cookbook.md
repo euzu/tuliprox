@@ -284,8 +284,26 @@ curl -s -X POST "$BASE_URL/api/v1/playlist/update" \
 Typical use:
 
 - trigger a manual processing run for one or more targets
+- replace a target whose inputs are all disabled by sending `target_ids`,
+  `replace_target_contents: true`, and an `If-Match` scope revision header
 - verify `playlist.write` permission
 - integrate Tuliprox into external automation
+
+Notes:
+
+- You can send either a legacy array of target names (`["main"]`) or an object with `targets` /
+  `target_ids`, an optional `input_action` (or legacy `input_refresh`), and
+  `replace_target_contents`.
+- Sending `replace_target_contents: true` always requires a matching `If-Match` header with the
+  current playlist update scope revision (`428` if missing, `412` if stale).
+- `input_action` / `input_refresh` may be omitted with `replace_target_contents: true` only when
+  explicit `target_ids` are given and every selected active target has no enabled input; otherwise
+  an input action is required (`400 Bad Request`).
+- Disabled-only targets download nothing and publish an empty result on every output (including EPG
+  and cache cleanup). An enabled input that fails (due to a network error, HTTP error, refused
+  account, empty response or quality gate) never empties a target: the replacing run fails and old
+  data remains active. Only a forced update, which skips the quality gate, accepts an empty response
+  as the new content.
 
 ## Example 10: Preview a Stalker live input in the Web UI playlist API
 

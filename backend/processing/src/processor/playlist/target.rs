@@ -11,7 +11,7 @@ use shared::{
     model::{FieldDelta, ItemOverride, TargetType},
     utils::sanitize_sensitive_info,
 };
-use tuliprox_core::model::MovieGuideChannels;
+use tuliprox_core::model::{ConfigSource, MovieGuideChannels, SourcesConfig};
 
 pub(crate) fn join_arc_strs(values: &[Arc<str>], separator: &str) -> String {
     let mut result = String::new();
@@ -253,6 +253,53 @@ fn emit_replacement_failure<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
     }
 }
 
+pub(super) fn source_report_input_ids(
+    sources: &SourcesConfig,
+    source: &ConfigSource,
+    user_targets: &ProcessTargets,
+) -> Vec<u16> {
+    let mut input_ids = Vec::new();
+    for input in source
+        .inputs
+        .iter()
+        .filter_map(|name| sources.get_input_by_name(name))
+        .filter(|input| is_input_enabled(input, user_targets))
+    {
+        if !input_ids.contains(&input.id) {
+            input_ids.push(input.id);
+        }
+    }
+    if input_ids.is_empty() {
+        for input in source.inputs.iter().filter_map(|name| sources.get_input_by_name(name)) {
+            if !input_ids.contains(&input.id) {
+                input_ids.push(input.id);
+            }
+        }
+    }
+    input_ids
+}
+
+fn job_report_input_ids<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
+    ctx: &PlaylistProcessingContext<E, M, P>,
+    target_name: &str,
+    playlists: &[FetchedPlaylist<'_>],
+) -> Vec<u16> {
+    if !playlists.is_empty() {
+        return playlists.iter().map(|playlist| playlist.input.id).collect();
+    }
+    let sources = ctx.config.sources.load();
+    let mut input_ids = Vec::new();
+    for source in sources.sources.iter().filter(|source| source.targets.iter().any(|target| target.name == target_name))
+    {
+        for input_id in source_report_input_ids(&sources, source, &ctx.user_targets) {
+            if !input_ids.contains(&input_id) {
+                input_ids.push(input_id);
+            }
+        }
+    }
+    input_ids
+}
+
 pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
     timeout: Option<(&[String], &str)>,
@@ -265,14 +312,7 @@ pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateS
     let sources = ctx.config.sources.load();
     let mut targets_by_input = std::collections::BTreeMap::<u16, Vec<&str>>::new();
     for source in &sources.sources {
-        let inputs = || {
-            source
-                .inputs
-                .iter()
-                .filter_map(|name| sources.get_input_by_name(name))
-                .filter(|input| is_input_enabled(input, &ctx.user_targets))
-                .map(|input| input.id)
-        };
+        let input_ids = source_report_input_ids(&sources, source, &ctx.user_targets);
         for target in source.targets.iter().filter(|target| {
             is_target_enabled(target, &ctx.user_targets)
                 && timeout.is_none_or(|(published, _)| !published.contains(&target.name))
@@ -281,11 +321,11 @@ pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateS
                 emit_replacement_failure(
                     ctx,
                     &target.name,
-                    inputs(),
+                    input_ids.iter().copied(),
                     &replacement_failure_message(&target.name, reason),
                 );
             } else if timeout.is_some() {
-                for input_id in inputs() {
+                for &input_id in &input_ids {
                     targets_by_input.entry(input_id).or_default().push(&target.name);
                 }
             }
@@ -389,9 +429,9 @@ pub(crate) async fn process_targets<E: EventSink + Clone + 'static, M: MetadataU
     let mut completion_receivers: Vec<watch::Receiver<bool>> = Vec::with_capacity(targets.len());
     let mut tasks = JoinSet::new();
     let mut results = Vec::with_capacity(targets.len());
-    let input_ids: Arc<[u16]> = playlists.iter().map(|playlist| playlist.input.id).collect();
 
     for (index, target) in targets.iter().enumerate() {
+        let input_ids: Arc<[u16]> = job_report_input_ids(ctx, &target.name, playlists).into();
         wait_for_target_finalizer_slot(&mut tasks, &mut results, errors).await;
         let predecessors = resources[..index]
             .iter()
@@ -502,12 +542,8 @@ fn record_target_job_errors<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
     errors: &mut Vec<TuliproxError>,
     target_errors: Vec<TuliproxError>,
 ) {
-    errors.extend(target_job_errors(
-        ctx,
-        target_name,
-        playlists.iter().map(|playlist| playlist.input.id),
-        target_errors,
-    ));
+    let input_ids = job_report_input_ids(ctx, target_name, playlists);
+    errors.extend(target_job_errors(ctx, target_name, input_ids.into_iter(), target_errors));
 }
 
 fn target_job_errors<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(

@@ -12,14 +12,13 @@ use shared::{
     model::{
         ChannelOrderDto, ChannelOrderSaveRequest, ChannelOrderSaveResponse, EpgChannel, EpgChannelFilter,
         EpgGridRequest, EpgGridRow, EpgGroupInfo, EpgGroupsRequest, EpgProposalRequestDto, EpgProposalsResponseDto,
-        EpgSearchResultDto, EpgTv, FieldError, InputRefreshOverride, InputRefreshPolicy, OperationRunAccepted,
-        OverrideConflictDto, OverrideDiscardRequest, OverrideFieldErrorsDto, OverrideFileDto, OverrideItemKind,
-        OverrideOrphansDto, OverrideProvenanceDto, OverrideRevisionDto, OverrideSaveRequest, OverrideScopeDto,
-        PlaylistEpgRequest, PlaylistRequest, PlaylistUpdateRequestDto, PlaylistUpdateViewSnapshotDto,
-        PlaylistUrlResolveRequest, SeriesStreamProperties, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse,
-        TargetAnalyticsResponseDto, TargetGroupCluster, TargetGroupOrderDto, TargetGroupOrderSaveRequest,
-        TargetGroupOrderSaveResponse, UiPlaylistCategories, UiPlaylistGroup, UiPlaylistItem, XtreamCluster,
-        XtreamSeriesInfoDoc,
+        EpgSearchResultDto, EpgTv, FieldError, InputRefreshOverride, OperationRunAccepted, OverrideConflictDto,
+        OverrideDiscardRequest, OverrideFieldErrorsDto, OverrideFileDto, OverrideItemKind, OverrideOrphansDto,
+        OverrideProvenanceDto, OverrideRevisionDto, OverrideSaveRequest, OverrideScopeDto, PlaylistEpgRequest,
+        PlaylistRequest, PlaylistUpdateRequestDto, PlaylistUpdateViewSnapshotDto, PlaylistUrlResolveRequest,
+        SeriesStreamProperties, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetAnalyticsResponseDto,
+        TargetGroupCluster, TargetGroupOrderDto, TargetGroupOrderSaveRequest, TargetGroupOrderSaveResponse,
+        UiPlaylistCategories, UiPlaylistGroup, UiPlaylistItem, XtreamCluster, XtreamSeriesInfoDoc,
     },
     utils::{concat_path_leading_slash, HEADER_EPG_GRID_NEXT_OFFSET, HEADER_IF_MATCH, HEADER_PLAYLIST_SCOPE_REVISION},
 };
@@ -201,12 +200,10 @@ impl PlaylistService {
     pub async fn replace_target_contents(
         &self,
         target_ids: &[u16],
-        provider_input_id: u16,
-        policy: InputRefreshPolicy,
+        input_refresh: Option<InputRefreshOverride>,
         revision: &str,
     ) -> Result<OperationRunAccepted, Error> {
-        let request =
-            build_replacement_update_request(target_ids, InputRefreshOverride { input_id: provider_input_id, policy })?;
+        let request = build_replacement_update_request(target_ids, input_refresh)?;
         self.submit_update_request_with_revision(&request, Some(revision)).await
     }
 
@@ -744,11 +741,11 @@ fn build_target_id_update_request(target_ids: &[u16]) -> Result<PlaylistUpdateRe
 
 fn build_replacement_update_request(
     target_ids: &[u16],
-    input_refresh: InputRefreshOverride,
+    input_refresh: Option<InputRefreshOverride>,
 ) -> Result<PlaylistUpdateRequestDto, Error> {
     let mut request = build_target_id_update_request(target_ids)?;
     request.replace_target_contents = true;
-    request.input_refresh = Some(input_refresh);
+    request.input_refresh = input_refresh;
     Ok(request)
 }
 
@@ -916,11 +913,26 @@ mod tests {
     fn playlist_update_replacement_preserves_the_selected_policy() {
         for policy in [InputRefreshPolicy::NORMAL, InputRefreshPolicy::REFRESH, InputRefreshPolicy::FORCE] {
             let refresh = InputRefreshOverride { input_id: 7, policy };
-            let request = super::build_replacement_update_request(&[30, 20], refresh).unwrap();
+            let request = super::build_replacement_update_request(&[30, 20], Some(refresh)).unwrap();
             assert!(request.replace_target_contents);
             assert_eq!(request.target_ids, Some(vec![30, 20]));
             assert_eq!(request.input_refresh, Some(refresh));
+            assert_eq!(request.input_action, None);
         }
+        let disabled_request = super::build_replacement_update_request(&[30, 20], None).unwrap();
+        assert!(disabled_request.replace_target_contents);
+        assert_eq!(disabled_request.target_ids, Some(vec![30, 20]));
+        assert_eq!(disabled_request.input_refresh, None);
+        assert_eq!(disabled_request.input_action, None);
+        let wire = serde_json::to_value(&disabled_request).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "targets": [],
+                "target_ids": [30, 20],
+                "replace_target_contents": true
+            })
+        );
     }
 
     #[test]

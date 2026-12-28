@@ -88,31 +88,19 @@ async fn setup_fixture() -> Fixture {
         }),
         ..Default::default()
     };
+    let schedule_entry = |schedule: &str, task_type: ScheduleTaskType, targets: Option<Vec<String>>| ScheduleConfig {
+        schedule: schedule.to_string(),
+        task_type,
+        epg_sources: None,
+        targets,
+        plugin: None,
+        task: None,
+        replace_target_contents: false,
+    };
     let schedules = vec![
-        ScheduleConfig {
-            schedule: "0 0 12 * * * *".to_string(),
-            task_type: ScheduleTaskType::PlaylistUpdate,
-            epg_sources: None,
-            targets: Some(vec!["target-alpha".to_string()]),
-            plugin: None,
-            task: None,
-        },
-        ScheduleConfig {
-            schedule: "0 0 18 * * * *".to_string(),
-            task_type: ScheduleTaskType::PlaylistUpdate,
-            epg_sources: None,
-            targets: None,
-            plugin: None,
-            task: None,
-        },
-        ScheduleConfig {
-            schedule: "0 0 6 * * * *".to_string(),
-            task_type: ScheduleTaskType::LibraryScan,
-            epg_sources: None,
-            targets: None,
-            plugin: None,
-            task: None,
-        },
+        schedule_entry("0 0 12 * * * *", ScheduleTaskType::PlaylistUpdate, Some(vec!["target-alpha".to_string()])),
+        schedule_entry("0 0 18 * * * *", ScheduleTaskType::PlaylistUpdate, None),
+        schedule_entry("0 0 6 * * * *", ScheduleTaskType::LibraryScan, None),
     ];
     let config = Config {
         web_ui: Some((&web_ui).into()),
@@ -335,6 +323,7 @@ fn test_schedule_filtering_and_next_run_helper() {
             targets: Some(vec!["target-alpha".to_string()]),
             plugin: None,
             task: None,
+            replace_target_contents: false,
         },
         ScheduleConfig {
             schedule: "0 0 14 * * * *".to_string(), // next: 14:00 (timestamp: 1761919200)
@@ -343,6 +332,7 @@ fn test_schedule_filtering_and_next_run_helper() {
             targets: None, // applies to all
             plugin: None,
             task: None,
+            replace_target_contents: false,
         },
         ScheduleConfig {
             schedule: "0 0 11 * * * *".to_string(),   // next: 11:00
@@ -351,6 +341,7 @@ fn test_schedule_filtering_and_next_run_helper() {
             targets: None,
             plugin: None,
             task: None,
+            replace_target_contents: false,
         },
     ];
 

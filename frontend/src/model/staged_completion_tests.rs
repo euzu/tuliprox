@@ -78,7 +78,7 @@ fn playlist_update_status_pipeline_transparency_reload_restores_running_target_r
             connection_context: connection,
             run_id: "follow-up".into(),
             input_ids: vec![8],
-            refresh_policy: shared::model::InputRefreshPolicy::FORCE,
+            refresh_policy: Some(shared::model::InputRefreshPolicy::FORCE),
         }));
         let rebuilding = build_input_update_run_views(&sources, &cards, &state, &status).remove(0);
         assert_eq!(rebuilding.run_id, own.run_id);
