@@ -40,6 +40,9 @@ else
   if [ -z "${TRUNK_BIN}" ]; then
     die "'${TRUNK:-trunk}' is required. Install it with 'make trunk'."
   fi
+  if [[ "${TRUNK_BIN}" == */* && "${TRUNK_BIN}" != /* ]]; then
+    TRUNK_BIN="$(cd -- "$(dirname -- "${TRUNK_BIN}")" && pwd -P)/$(basename -- "${TRUNK_BIN}")"
+  fi
 fi
 
 cd "${WORKING_DIR}/frontend"
