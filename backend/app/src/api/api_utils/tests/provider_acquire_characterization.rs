@@ -677,6 +677,7 @@ async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_cou
     });
 
     let app_state = provider_state_with_input_url(&format!("http://{origin_addr}"));
+    enable_user_limits(&app_state);
     let task_state = Arc::clone(&app_state);
     let task = tokio::spawn(async move {
         let input = task_state.app_config.get_input_by_name(&"provider_1".intern()).expect("provider input");
@@ -700,18 +701,24 @@ async fn abort_while_the_provider_open_waits_for_headers_frees_slot_and_user_cou
 
     tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await.expect("the open reached the origin");
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 1, "the open holds its slot");
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (0, 1), "the open holds its user reservation");
+    assert!(app_state.active_users.get_user_session("abort-user", "abort-token").await.is_some());
     task.abort();
     assert!(task.await.is_err(), "the aborted open must not produce an outcome");
 
     wait_for_provider_zero(&app_state).await;
     assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
     for _ in 0..100 {
-        if app_state.active_users.user_connections("abort-user").await == 0 {
+        if app_state.active_users.user_connections("abort-user").await == 0
+            && app_state.active_users.get_user_session("abort-user", "abort-token").await.is_none()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(app_state.active_users.user_connections("abort-user").await, 0);
+    assert_eq!(app_state.active_users.playback_resource_counts().await, (0, 0));
+    assert!(app_state.active_users.get_user_session("abort-user", "abort-token").await.is_none());
     server_task.abort();
 }
 

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fixed: a user deleted while the list reloads after a failed delete no longer shows up again.
+- Fixed: a sports table that fails to load after a rate limit shows Retry instead of loading without an end.
+- Fixed: a stream request that is cancelled before the provider answers frees the connection of the user at once.
+- Fixed: a shared stream that cannot be registered answers with 503 instead of 400, and waiting requests get its slot.
+- Fixed: the rows of the catch-up loss report keep their order in playlists with more than 4096 items.
+- Fixed: a metadata task that arrives in the moment an idle worker ends is no longer lost.
+- Fixed: Easy setup shows and changes the server entry of the player and not always the first one.
+- Fixed: the last page of the setup no longer waits without an end when a proxy does not answer.
 - Fixed: saving `source.yml` no longer writes the `${env:VAR}` reference of another source over a value that is the same.
 - Fixed: a config with a `${env:VAR}` reference in a text block at the start of a list entry can be saved again.
 - Fixed: a text block elsewhere in the file no longer changes the quotes of a `${env:VAR}` reference on a save.

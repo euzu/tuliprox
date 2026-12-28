@@ -1081,6 +1081,9 @@ impl InputWorker {
             if let Some(snapshot) = self.take_runnable_parked_task() {
                 return Some(snapshot);
             }
+            if !channel_open && self.pending_tasks.is_empty() && self.scheduled_requeues.is_empty() {
+                return None;
+            }
 
             // When idle, release read handles to avoid writer starvation.
             self.release_db_handles();
@@ -1135,7 +1138,13 @@ impl InputWorker {
                         && self.receiver.is_empty()
                         && self.scheduled_requeues.is_empty()
                     {
-                        return None;
+                        self.receiver.close();
+                        if self.pending_tasks.is_empty()
+                            && self.receiver.is_empty()
+                            && self.scheduled_requeues.is_empty()
+                        {
+                            return None;
+                        }
                     }
                 }
             }

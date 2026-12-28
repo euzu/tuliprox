@@ -13,7 +13,7 @@ pub(crate) const FAILED_SERIES_TTL: Duration = Duration::from_mins(10);
 /// Maximum number of failed series entries held in memory at once.
 pub(crate) const MAX_FAILED_SERIES_ENTRIES: usize = 1000;
 
-type SeriesKey = (String, u32);
+type SeriesKey = (Arc<str>, u32);
 
 #[derive(Debug, Clone, Copy)]
 struct FailedSeriesEntry {
@@ -47,12 +47,12 @@ impl SeriesLoadCoordinator {
 
     /// Returns the single-flight lock for `(target, series_id)`.
     pub(crate) fn guard_for(&self, target: &str, series_id: u32) -> Arc<Mutex<()>> {
-        self.guards.lock_for(&(target.to_string(), series_id))
+        self.guards.lock_for(&(Arc::from(target), series_id))
     }
 
     /// True when `(target, series_id)` failed recently for `epoch`. Drops expired or stale entries.
     pub(crate) fn is_failed(&self, target: &str, series_id: u32, epoch: u64) -> bool {
-        let key = (target.to_string(), series_id);
+        let key = (Arc::from(target), series_id);
         let now = Instant::now();
         let mut cache = self.lock_failed();
         let Some(entry) = cache.get(&key).copied() else {
@@ -73,25 +73,26 @@ impl SeriesLoadCoordinator {
         let stale: Vec<SeriesKey> = cache
             .iter()
             .filter(|((entry_target, _), entry)| {
-                entry.expires_at <= now || (entry_target == target && entry.epoch != epoch)
+                entry.expires_at <= now || (entry_target.as_ref() == target && entry.epoch != epoch)
             })
             .map(|(key, _)| key.clone())
             .collect();
         for key in stale {
             cache.pop(&key);
         }
-        cache.put((target.to_string(), series_id), FailedSeriesEntry { expires_at: now + self.ttl, epoch });
+        cache.put((Arc::from(target), series_id), FailedSeriesEntry { expires_at: now + self.ttl, epoch });
     }
 
     /// Clears a remembered failure after episodes are available.
     pub(crate) fn clear_entry(&self, target: &str, series_id: u32) {
-        self.lock_failed().pop(&(target.to_string(), series_id));
+        self.lock_failed().pop(&(Arc::from(target), series_id));
     }
 
     /// Clears every remembered failure for `target`.
     pub(crate) fn clear_target(&self, target: &str) {
         let mut cache = self.lock_failed();
-        let keys: Vec<SeriesKey> = cache.iter().filter(|((t, _), _)| t == target).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<SeriesKey> =
+            cache.iter().filter(|((t, _), _)| t.as_ref() == target).map(|(k, _)| k.clone()).collect();
         for key in keys {
             cache.pop(&key);
         }

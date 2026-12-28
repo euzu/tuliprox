@@ -90,3 +90,77 @@ fn a_saved_plan_loads_the_plans_again() {
     assert!(plans_may_have_changed(&EventMessage::ConfigChange(ConfigType::ApiProxy)));
     assert!(!plans_may_have_changed(&EventMessage::ConfigChange(ConfigType::Sources)));
 }
+
+#[test]
+fn delete_while_cleanup_reload_runs_keeps_second_user_hidden_and_reloads_again() {
+    use futures::{channel::oneshot, executor::LocalPool, task::LocalSpawnExt};
+
+    let make_user = |name: &str| {
+        Rc::new(TargetUser {
+            target: "main".to_string(),
+            credentials: Rc::new(ProxyUserCredentialsDto { username: name.to_string(), ..Default::default() }),
+        })
+    };
+
+    let state = Rc::new(DeleteReloadState::default());
+    let users_state: Rc<RefCell<Vec<Rc<TargetUser>>>> =
+        Rc::new(RefCell::new(vec![make_user("alice"), make_user("bob")]));
+    let (load1_tx, load1_rx) = oneshot::channel::<Vec<Rc<TargetUser>>>();
+    let (load2_tx, load2_rx) = oneshot::channel::<Vec<Rc<TargetUser>>>();
+    let loads = Rc::new(RefCell::new(vec![load1_rx, load2_rx].into_iter()));
+    let load_calls = Rc::new(Cell::new(0_usize));
+
+    let mut pool = LocalPool::new();
+    let spawner = pool.spawner();
+    let reload_task = {
+        let state = Rc::clone(&state);
+        let users_state = Rc::clone(&users_state);
+        let loads = Rc::clone(&loads);
+        let load_calls = Rc::clone(&load_calls);
+        spawner
+            .spawn_local_with_handle(async move {
+                state
+                    .run_reload(|| {
+                        let users_state = Rc::clone(&users_state);
+                        let load_calls = Rc::clone(&load_calls);
+                        let rx = loads.borrow_mut().next().expect("load channel");
+                        async move {
+                            load_calls.set(load_calls.get() + 1);
+                            let loaded = rx.await.expect("loaded users");
+                            *users_state.borrow_mut() = loaded;
+                        }
+                    })
+                    .await;
+            })
+            .expect("spawn reload")
+    };
+
+    pool.run_until_stalled();
+    assert_eq!(load_calls.get(), 1, "first cleanup reload started");
+
+    // Second user ("bob") is deleted while load 1 is still in flight.
+    state.mark_deleted("main", "bob");
+    let remaining = remove_user_from_list(Some(&Rc::new(users_state.borrow().clone())), "main", "bob").expect("list");
+    *users_state.borrow_mut() = (*remaining).clone();
+
+    // Load 1 returns stale snapshot before "bob" was deleted on the server.
+    load1_tx.send(vec![make_user("bob")]).expect("send load 1");
+    pool.run_until_stalled();
+
+    let shown: Vec<String> = state
+        .filter_users(&Rc::new(users_state.borrow().clone()))
+        .iter()
+        .map(|u| u.credentials.username.clone())
+        .collect();
+    assert!(shown.is_empty(), "deleted second user must not reappear: {shown:?}");
+    assert_eq!(load_calls.get(), 2, "stale reload triggers a follow-up reload");
+
+    load2_tx.send(Vec::new()).expect("send load 2");
+    pool.run_until(reload_task);
+    assert_eq!(load_calls.get(), 2);
+
+    // A later user with the same name after reload finishes is shown again.
+    let recreated = Rc::new(vec![make_user("bob")]);
+    let after: Vec<String> = state.filter_users(&recreated).iter().map(|u| u.credentials.username.clone()).collect();
+    assert_eq!(after, vec!["bob".to_string()]);
+}

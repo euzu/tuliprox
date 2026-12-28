@@ -1810,3 +1810,40 @@ async fn worker_that_panics_leaves_the_list_and_a_newer_one_stays() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_exit_closes_receiver_and_drains_buffered_task_before_stopping() {
+    let (tx, rx) = mpsc::channel::<TaskKey>(4);
+    let pending = Arc::new(DashMap::new());
+    let mut worker = create_test_worker("input_a", tx.clone(), rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(0)));
+    let settings = MetadataUpdateRuntimeSettings { worker_idle_timeout_secs: 1, ..Default::default() };
+
+    let settings_clone = settings.clone();
+    let handle = tokio::spawn(async move {
+        let waited = worker.wait_for_runnable_task(&settings_clone).await;
+        (waited, worker)
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (waited, mut worker) = handle.await.expect("idle wait finishes");
+    assert!(waited.is_none());
+    assert!(tx.is_closed(), "idle exit closes the receiver before returning");
+
+    // A task that slipped in right before close still drains, and once finished the closed empty worker stops immediately.
+    let (tx2, rx2) = mpsc::channel::<TaskKey>(4);
+    let task = vod_task(7, ResolveReason::Info.into());
+    let key = TaskKey::from_task(&task);
+    let pending2 = pending_with(&[(task, 1)]);
+    let mut worker2 =
+        create_test_worker("input_b", tx2.clone(), rx2, Arc::clone(&pending2), Arc::new(AtomicUsize::new(1)));
+    tx2.try_send(key.clone()).expect("send before close succeeds");
+    worker2.receiver.close();
+    let drained = worker2.wait_for_runnable_task(&settings).await;
+    assert_eq!(drained.map(|(k, _, gen)| (k, gen)), Some((key.clone(), 1)));
+    pending2.remove(&key);
+
+    let done = tokio::time::timeout(Duration::ZERO, worker2.wait_for_runnable_task(&settings)).await;
+    assert!(done.is_ok(), "closed empty worker ends without waiting another idle period");
+    assert!(done.expect("no timeout").is_none());
+    let _ = &mut worker;
+}

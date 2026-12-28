@@ -22,7 +22,14 @@ use shared::{
     model::{permission::Permission, ConfigType, ProxyUserCredentialsDto, SortOrder, UserPlanDto},
     utils::{unix_ts_to_str, Substring},
 };
-use std::{cell::Cell, cmp::Ordering, collections::HashSet, rc::Rc, str::FromStr};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    collections::HashSet,
+    future::Future,
+    rc::Rc,
+    str::FromStr,
+};
 use yew::{platform::spawn_local, prelude::*};
 
 crate::app::components::define_table_columns! {
@@ -178,6 +185,9 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let dialog = use_context::<DialogService>().expect("Dialog service not found");
     let userlist_context = use_context::<UserlistContext>().expect("Userlist context not found");
+    let latest_users = use_mut_ref(|| None::<Rc<Vec<Rc<TargetUser>>>>);
+    *latest_users.borrow_mut() = (*userlist_context.users).clone();
+    let delete_reload = use_memo((), |()| Rc::new(DeleteReloadState::default()));
     let can_read_users = service_ctx.auth.has_permission(Permission::UserRead);
     let can_write_users = service_ctx.auth.has_permission(Permission::UserWrite);
     let music_enabled = music_scrobbling_usable(config_ctx.config.as_deref());
@@ -251,9 +261,13 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         });
     }
     let user_list = {
-        let listed = use_memo((props.users.clone(), (*plans).clone(), *sort), |(users, plans, sort)| {
-            users.as_ref().map(|users| sorted_users(users, plans, *sort))
-        });
+        let delete_reload = (*delete_reload).clone();
+        let listed = use_memo(
+            (props.users.clone(), (*plans).clone(), *sort, delete_reload.epoch()),
+            |(users, plans, sort, _)| {
+                users.as_ref().map(|users| sorted_users(&delete_reload.filter_users(users), plans, *sort))
+            },
+        );
         (*listed).clone()
     };
 
@@ -466,24 +480,19 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                         let services = services.clone();
                         let userlist = ul_context.clone();
                         let selected_user = selected_dto.clone();
+                        let latest_users = latest_users.clone();
+                        let delete_reload = (*delete_reload).clone();
                         spawn_local(async move {
                             let result = confirm.confirm(&translator.t("MESSAGES.CONFIRM_DELETE")).await;
                             if result == DialogResult::Ok {
                                 if let Some(dto) = &*selected_user {
                                     let remove_selected_user = || {
-                                        if let Some(user_list) = userlist.users.as_ref() {
-                                            let new_list: Vec<Rc<TargetUser>> = user_list
-                                                .iter()
-                                                .filter(|target_user| {
-                                                    !(target_user.target.eq(&dto.target)
-                                                        && target_user
-                                                            .credentials
-                                                            .username
-                                                            .eq(&dto.credentials.username))
-                                                })
-                                                .map(Rc::clone)
-                                                .collect();
-                                            let new_list_rc = Rc::new(new_list);
+                                        let current = latest_users.borrow().clone();
+                                        let base = current.as_ref().or(userlist.users.as_ref());
+                                        if let Some(new_list_rc) =
+                                            remove_user_from_list(base, &dto.target, &dto.credentials.username)
+                                        {
+                                            *latest_users.borrow_mut() = Some(new_list_rc.clone());
                                             userlist.users.set(Some(new_list_rc.clone()));
                                             userlist.filtered_users.set(None);
                                             if let Some(on_users_change) = userlist.on_users_change.as_ref() {
@@ -504,13 +513,16 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                                         .delete_user(dto.target.clone(), dto.credentials.username.clone())
                                         .await
                                     {
-                                        Ok(()) => remove_selected_user(),
+                                        Ok(()) => {
+                                            delete_reload.mark_deleted(&dto.target, &dto.credentials.username);
+                                            remove_selected_user();
+                                        }
                                         // A delete can fail after the account removal is
                                         // committed (cleanup errors): reload the list so
                                         // the removed account does not stay, and keep the message.
                                         Err(err) => {
                                             services.toastr.error(err.to_string());
-                                            services.config.get_server_config().await;
+                                            delete_reload.run_reload(|| services.config.get_server_config()).await;
                                         }
                                     }
                                 }
@@ -586,6 +598,77 @@ pub fn UserTable(props: &UserTableProps) -> Html {
              }
           }
         </div>
+    }
+}
+
+fn remove_user_from_list(
+    users: Option<&Rc<Vec<Rc<TargetUser>>>>,
+    target: &str,
+    username: &str,
+) -> Option<Rc<Vec<Rc<TargetUser>>>> {
+    let user_list = users?;
+    let new_list: Vec<Rc<TargetUser>> = user_list
+        .iter()
+        .filter(|target_user| !(target_user.target == target && target_user.credentials.username == username))
+        .map(Rc::clone)
+        .collect();
+    Some(Rc::new(new_list))
+}
+
+#[derive(Default)]
+struct DeleteReloadState {
+    delete_epoch: Cell<u64>,
+    reload_running: Cell<bool>,
+    reload_requested: Cell<bool>,
+    deleted_during_reload: RefCell<HashSet<(String, String)>>,
+}
+
+impl DeleteReloadState {
+    fn epoch(&self) -> u64 { self.delete_epoch.get() }
+
+    fn mark_deleted(&self, target: &str, username: &str) {
+        self.delete_epoch.set(self.delete_epoch.get().wrapping_add(1));
+        if self.reload_running.get() {
+            self.deleted_during_reload.borrow_mut().insert((target.to_string(), username.to_string()));
+        }
+    }
+
+    fn filter_users(&self, users: &Rc<Vec<Rc<TargetUser>>>) -> Rc<Vec<Rc<TargetUser>>> {
+        if !self.reload_running.get() {
+            return Rc::clone(users);
+        }
+        let deleted = self.deleted_during_reload.borrow();
+        if deleted.is_empty() {
+            return Rc::clone(users);
+        }
+        let filtered: Vec<Rc<TargetUser>> = users
+            .iter()
+            .filter(|user| !deleted.contains(&(user.target.clone(), user.credentials.username.clone())))
+            .map(Rc::clone)
+            .collect();
+        Rc::new(filtered)
+    }
+
+    async fn run_reload<F, Fut, T>(&self, mut load: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        self.reload_requested.set(true);
+        if self.reload_running.get() {
+            return;
+        }
+        self.reload_running.set(true);
+        loop {
+            self.reload_requested.set(false);
+            let epoch = self.delete_epoch.get();
+            let _ = load().await;
+            if !self.reload_requested.get() && self.delete_epoch.get() == epoch {
+                break;
+            }
+        }
+        self.reload_running.set(false);
+        self.deleted_during_reload.borrow_mut().clear();
     }
 }
 

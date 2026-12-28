@@ -108,6 +108,19 @@ where
         })
         .map_err(staging_error)?;
 
+    // Count and validate published entries that sit beyond the last staging key.
+    for entry in published {
+        let _ = entry
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot read published Xtream tree {}: {error}", published_path.display()),
+                )
+            })
+            .map_err(staging_error)?;
+        scanned = scanned.saturating_add(1);
+    }
+
     Ok(PreserveDetailsOutcome::Merged { scanned, updated })
 }
 
