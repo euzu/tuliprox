@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-- **Template, Sports Enricher and Matchday pages now use the UI kit.** Their buttons, inputs, selects, tabs and tables
-  are the `tp-*` elements of `_sdk/ui.css` and `_sdk/ui.js`; the pages keep only their layout styles. Matchday drops
-  its bundled font file and uses the web UI font of the kit. **Add alias** and **Save correction** in Matchday work now;
-  the sandbox of the page blocked them before.
-
 - **UI kit for plugin pages, delivered by the server.** Frame pages can load `_sdk/ui.css` and `_sdk/ui.js` next to
   `_sdk/bridge.js` and get the controls of the web UI in the theme of the app: buttons, icon buttons, inputs,
   checkboxes, selects (with optional search), tables, cards, tabs and dialogs as `tp-*` elements, with the web UI
@@ -22,6 +17,10 @@
   a value in the block wins over the old key of the same field, and the log names the old keys that
   stay in the file. An older version does not know the new blocks and refuses a file that uses them,
   so convert the blocks back to the flat keys before a downgrade.
+- **Template, Sports Enricher and Matchday pages now use the UI kit.** Their buttons, inputs, selects, tabs and tables
+  are the `tp-*` elements of `_sdk/ui.css` and `_sdk/ui.js`; the pages keep only their layout styles. Matchday drops
+  its bundled font file and uses the web UI font of the kit. **Add alias** and **Save correction** in Matchday work now;
+  the sandbox of the page blocked them before.
 - **Setup wizard with Easy and Expert mode.** *Easy* needs four steps: administrator, source, player access and finish.
   *Expert* has every step as before; changing the mode keeps the entries. **Test source** checks address and
   login and names the problem. The server then starts without a manual restart and loads the playlist once, and
