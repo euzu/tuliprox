@@ -544,7 +544,13 @@ impl ConfigInputDto {
         if username.is_none() || password.is_none() || base_url.is_none() {
             Err(format!("auto_epg is enabled for input {}, but no credentials could be extracted", self.name))
         } else if let Some(base) = base_url {
-            let clean_base = base.split('?').next().unwrap_or(&base);
+            let clean_base = trim_last_slash(base.split('?').next().unwrap_or(&base));
+            // the address of an m3u playlist ends in get.php; the guide is next to it, not below it
+            // (`:/` is left over when `get.php` is the host and not the path)
+            let clean_base = clean_base
+                .strip_suffix("/get.php")
+                .filter(|base| self.input_type.is_m3u() && !base.ends_with(":/"))
+                .unwrap_or(&clean_base);
 
             let provider_epg_url = format!(
                 "{}/xmltv.php?username={}&password={}",
