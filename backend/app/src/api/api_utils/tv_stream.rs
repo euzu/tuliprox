@@ -693,12 +693,12 @@ async fn activate_tv_viewer_session(
         if registered.is_none() {
             return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
         }
-        registered.map(|(_, session_identity)| session_identity)
+        registered.map(|(_, session_identity, _)| session_identity)
     } else {
         // Checked creation returns its identity: no lookup suspension before publishing.
         let created =
             app_state.active_users.create_user_session_checked_with_playback_id(params, None, playback_id).await;
-        let identity = created.map(|(_, identity)| identity);
+        let identity = created.map(|(_, identity, _)| identity);
         if !existed_before {
             session_guard.note_created(identity);
         }

@@ -16,8 +16,8 @@ use super::{
     resolve_xtream_vod_provider_url, select_provider_stream_url, should_pin_provider_for_session, stalker_stream_kind,
     stream_admission_rejected_response, try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload,
     ConnectFailedAttempt, DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass,
-    SessionActivationRequest, StreamMeteringConfig, StreamOptions, StreamResponseMode, StreamingAcquireOptions,
-    LEASE_EXPIRY_RECHECK_FLOOR,
+    SessionActivationRequest, SharedJoinSessionFence, StreamMeteringConfig, StreamOptions, StreamResponseMode,
+    StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
 };
 use crate::{
     api::model::{
@@ -509,11 +509,17 @@ struct ProviderStreamDerived<'a> {
 }
 
 /// Releases an unbound session reservation if the stream open future is dropped before handoff.
+/// The guard owns the playback transition guard: an armed drop carries it into the cleanup
+/// task, so a same-token retry starts only after this session was released. A session this
+/// request only adopted keeps its row; only its counted reservation is given back.
 struct DerivedReservationGuard {
     active_users: Arc<tuliprox_session::ActiveUserManager>,
     username: String,
     session_token: String,
-    armed: Option<(tuliprox_session::SessionIdentity, u64)>,
+    session_fence: SharedJoinSessionFence,
+    armed: bool,
+    remove_session_if_unbound: bool,
+    transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -524,37 +530,50 @@ impl DerivedReservationGuard {
         session_token: &str,
         activation: &super::activation::PlaybackActivationResult,
         keep_session: bool,
+        transition_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
-        let armed = if keep_session {
-            None
-        } else {
-            activation.placeholder_identity.zip(activation.placeholder_transition_version)
+        let session_fence = SharedJoinSessionFence {
+            identity: activation.placeholder_identity,
+            version: activation.placeholder_transition_version,
         };
+        let armed = !keep_session && session_fence.identity.is_some() && session_fence.version.is_some();
         Self {
             active_users: Arc::clone(&app_state.active_users),
             username: username.to_string(),
             session_token: session_token.to_string(),
+            session_fence,
             armed,
+            remove_session_if_unbound: activation.placeholder_created,
+            transition_guard: Some(transition_guard),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
     fn arm(&mut self, identity: tuliprox_session::SessionIdentity, version: u64) {
-        self.armed = Some((identity, version));
+        self.session_fence.identity = Some(identity);
+        self.session_fence.version = Some(version);
+        self.armed = true;
+        self.remove_session_if_unbound = true;
     }
 
     fn update_if_armed(&mut self, identity: tuliprox_session::SessionIdentity, version: u64) {
-        if self.armed.is_some() {
-            self.armed = Some((identity, version));
+        if self.armed {
+            self.session_fence.identity = Some(identity);
+            self.session_fence.version = Some(version);
         }
     }
 
-    fn disarm(&mut self) { self.armed = None; }
+    fn disarm(&mut self) { self.armed = false; }
+
+    fn join_fence(&mut self) -> &mut SharedJoinSessionFence { &mut self.session_fence }
 }
 
 impl Drop for DerivedReservationGuard {
     fn drop(&mut self) {
-        let Some((identity, version)) = self.armed.take() else {
+        if !self.armed {
+            return;
+        }
+        let (Some(identity), Some(version)) = (self.session_fence.identity, self.session_fence.version) else {
             return;
         };
         let Some(handle) = self.runtime.clone().or_else(|| tokio::runtime::Handle::try_current().ok()) else {
@@ -563,14 +582,17 @@ impl Drop for DerivedReservationGuard {
         let active_users = Arc::clone(&self.active_users);
         let username = std::mem::take(&mut self.username);
         let session_token = std::mem::take(&mut self.session_token);
+        let remove_session_if_unbound = self.remove_session_if_unbound;
+        let transition_guard = self.transition_guard.take();
         handle.spawn(async move {
+            let _transition_guard = transition_guard;
             active_users
                 .release_unbound_session_reservation_with_identity(
                     &username,
                     &session_token,
                     Some(identity),
                     Some(version),
-                    true,
+                    remove_session_if_unbound,
                 )
                 .await;
         });
@@ -632,8 +654,6 @@ pub(crate) async fn stream_response_with_provider_handle(
         }
     }
     let mut preacquired_provider_handle = request.preacquired_provider_handle.take();
-    let _transition_guard =
-        request.app_state.active_users.acquire_playback_transition(&request.user.username, request.session_token).await;
 
     if let PlaybackSource::Group { group, .. } = &request.source {
         request.stream_channel.group_virtual_id = Some(group.group_vid.get());
@@ -705,6 +725,10 @@ fn initial_source_endpoint<'a>(
 async fn derive_provider_stream_request<'a>(
     request: &'a ProviderStreamRequest<'a>,
 ) -> EarlyStreamOutcome<ProviderStreamDerived<'a>> {
+    // Held from here until the reservation guard owns it. The early
+    // returns below drop it with this function, as the caller did before.
+    let transition_guard =
+        request.app_state.active_users.acquire_playback_transition(&request.user.username, request.session_token).await;
     let (initial_input, initial_stream_url, initial_url) = initial_source_endpoint(request)?;
 
     let request_log_stream_url = resolve_request_url_for_logging(&initial_input, &initial_stream_url);
@@ -749,6 +773,7 @@ async fn derive_provider_stream_request<'a>(
         request.session_token,
         &activation,
         keep_session,
+        transition_guard,
     );
     let grace_mode = activation.grace_mode.or(request.grace_mode);
     let connection_permission = activation.admission.permission();
@@ -820,8 +845,7 @@ async fn join_existing_shared_stream(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.activation.placeholder_transition_version,
-                derived.activation.placeholder_identity,
+                derived.reservation_guard.join_fence(),
                 derived.playback_id,
                 request.is_free_join,
                 derived.keep_session,
@@ -847,8 +871,7 @@ async fn join_existing_shared_stream(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.activation.placeholder_transition_version,
-                derived.activation.placeholder_identity,
+                derived.reservation_guard.join_fence(),
                 derived.playback_id,
                 request.is_free_join,
                 derived.keep_session,
@@ -981,8 +1004,7 @@ async fn resolve_group_grace_hold(
                 request.stream_channel.clone(),
                 request.session_token,
                 request.req_headers,
-                derived.activation.placeholder_transition_version,
-                derived.activation.placeholder_identity,
+                derived.reservation_guard.join_fence(),
                 derived.playback_id,
                 false,
                 derived.keep_session,
@@ -1841,7 +1863,7 @@ async fn ensure_media_session(
                 .await;
             derived.placeholder_identity = Some(identity);
             derived.activation.placeholder_transition_version = Some(version);
-            if created || !derived.keep_session {
+            if created {
                 derived.reservation_guard.arm(identity, version);
             }
             if created {

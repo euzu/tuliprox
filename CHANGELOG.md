@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed: a player that goes away before the provider answers no longer blocks a connection of its user for up to 30 minutes.
+- Fixed: a failed shared stream join no longer blocks a connection of its user either.
 - Fixed: a user deleted while the list reloads after a failed delete no longer shows up again.
 - Fixed: a sports table that fails to load after a rate limit shows Retry instead of loading without an end.
 - Fixed: a shared stream that cannot be registered answers with 503 instead of 400, and waiting requests get its slot.

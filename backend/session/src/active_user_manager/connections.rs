@@ -152,6 +152,11 @@ impl UserSession {
         self.change_signal.signal();
     }
 
+    pub(super) fn preserve_on_release(&mut self) {
+        self.lifecycle = PlaybackLifecycle::Preserved;
+        self.change_signal.signal();
+    }
+
     /// Whether the session may still serve requests: neither expired nor exhausted.
     pub(super) fn is_live(&self) -> bool {
         !matches!(self.lifecycle, PlaybackLifecycle::Expired) && self.permission != UserConnectionPermission::Exhausted

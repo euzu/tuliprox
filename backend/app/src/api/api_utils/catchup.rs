@@ -156,7 +156,7 @@ pub(super) async fn detected_catchup_hls_response(
         socket_bound: false,
     };
     let created_session_token = if let Some(identity) = placeholder_identity {
-        let Some((token, _)) = app_state
+        let Some((token, _, _)) = app_state
             .active_users
             .create_user_session_checked_with_playback_id(session_params, Some((identity, bound_member)), playback_id)
             .await

@@ -316,7 +316,7 @@ use self::{
     streaming::{
         attach_stream_uid_header_if_eligible, create_stream_response_details, force_stream_response,
         is_hop_by_hop_response_header, no_custom_video_fallback_status, prepare_body_stream,
-        try_shared_stream_response_if_any, StreamingAcquireOptions,
+        try_shared_stream_response_if_any, SharedJoinSessionFence, StreamingAcquireOptions,
     },
 };
 pub use self::{

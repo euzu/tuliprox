@@ -1178,7 +1178,15 @@ impl ActiveUserManager {
             if connection_data.sessions[session_index].lifecycle.is_counted() {
                 let kind = connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal);
                 connection_data.decrement_kind(kind);
-                connection_data.sessions[session_index].expire();
+                // A fenced release that keeps the session only gives back
+                // this request's counted reservation. The session returns
+                // to Preserved, the state a finished stream leaves behind,
+                // so the next request can still fence on it as live.
+                if expected_identity.is_some() && !remove_session_if_unbound {
+                    connection_data.sessions[session_index].preserve_on_release();
+                } else {
+                    connection_data.sessions[session_index].expire();
+                }
                 connection_changed = true;
             }
             connection_data.sessions[session_index].transition_version =

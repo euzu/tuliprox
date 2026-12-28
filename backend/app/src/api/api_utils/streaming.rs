@@ -1297,6 +1297,14 @@ pub(crate) fn get_hls_playback_ttl_secs(app_state: &Arc<AppState>, kind: Playbac
     }
 }
 
+/// Session fence of one shared join. The join refreshes it with the
+/// identity and transition version its session refresh committed, so
+/// its own release and the caller guard fence on the fresh values.
+pub(super) struct SharedJoinSessionFence {
+    pub(super) identity: Option<tuliprox_session::SessionIdentity>,
+    pub(super) version: Option<u64>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn try_shared_stream_response_if_any(
     app_state: &Arc<AppState>,
@@ -1308,8 +1316,7 @@ pub(super) async fn try_shared_stream_response_if_any(
     mut stream_channel: StreamChannel,
     session_token: &str,
     req_headers: &HeaderMap,
-    placeholder_transition_version: Option<u64>,
-    placeholder_identity: Option<tuliprox_session::SessionIdentity>,
+    session_fence: &mut SharedJoinSessionFence,
     playback_id: Option<&str>,
     is_free_join: bool,
     keep_session: bool,
@@ -1342,7 +1349,7 @@ pub(super) async fn try_shared_stream_response_if_any(
                 app_state,
                 &user.username,
                 session_token,
-                placeholder_transition_version,
+                session_fence.version,
                 keep_session,
             )
             .await;
@@ -1380,7 +1387,10 @@ pub(super) async fn try_shared_stream_response_if_any(
             connection_kind: Some(connection_kind),
             socket_bound,
         };
-        if let Some(identity) = placeholder_identity {
+        // Only the activation of this request sets a version. Without one the session was there before
+        // and stays when the join fails, although the refresh below reports a version for it.
+        let remove_on_failure = session_fence.version.is_some();
+        if let Some(identity) = session_fence.identity {
             let refreshed = if let Some(expected_binding) =
                 app_state.active_users.session_member_binding_if_current(&user.username, session_token, identity).await
             {
@@ -1395,16 +1405,25 @@ pub(super) async fn try_shared_stream_response_if_any(
             } else {
                 None
             };
-            if refreshed.is_none() {
-                // Fence rejected: a concurrent writer already owns or ended this session.
-                // Dropping `stream_details` releases this request's shared subscription.
-                return Some(stream_admission_rejected_response(
-                    crate::api::model::StreamAdmissionError::RegistrationRejected,
-                    &user.username,
-                ));
+            match refreshed {
+                Some((_, refreshed_identity, refreshed_version)) => {
+                    session_fence.identity = Some(refreshed_identity);
+                    session_fence.version = Some(refreshed_version);
+                }
+                None => {
+                    // Fence rejected: a concurrent writer already owns or ended this session.
+                    // Dropping `stream_details` releases this request's shared subscription.
+                    return Some(stream_admission_rejected_response(
+                        crate::api::model::StreamAdmissionError::RegistrationRejected,
+                        &user.username,
+                    ));
+                }
             }
-        } else {
-            let _ = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
+        } else if let Some((_, identity, version)) =
+            app_state.active_users.create_user_session_checked_with_playback_id(session_params, None, playback_id).await
+        {
+            session_fence.identity = Some(identity);
+            session_fence.version = Some(version);
         }
         stream_channel.shared = true;
         stream_channel.shared_joined_existing = Some(true);
@@ -1446,14 +1465,18 @@ pub(super) async fn try_shared_stream_response_if_any(
                 outcome
             }
             Err(error) => {
-                super::provider_acquire::release_unbound_unless_kept(
-                    app_state,
-                    &user.username,
-                    session_token,
-                    placeholder_transition_version,
-                    keep_session,
-                )
-                .await;
+                if !keep_session {
+                    app_state
+                        .active_users
+                        .release_unbound_session_reservation_with_identity(
+                            &user.username,
+                            session_token,
+                            session_fence.identity,
+                            session_fence.version,
+                            remove_on_failure,
+                        )
+                        .await;
+                }
                 return Some(stream_admission_rejected_response(error, &user.username));
             }
         };
