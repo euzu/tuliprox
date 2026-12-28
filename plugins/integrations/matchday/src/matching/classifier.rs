@@ -937,6 +937,7 @@ pub fn clean_team_name(name: &str, is_team2: bool, keywords: &DetectionKeywords)
     static CHANNEL_DASH: OnceLock<Option<Regex>> = OnceLock::new();
     static CHANNEL_COLON: OnceLock<Option<Regex>> = OnceLock::new();
     static CHANNEL_NUMBER: OnceLock<Option<Regex>> = OnceLock::new();
+    static TOUR_TITLE: OnceLock<Option<Regex>> = OnceLock::new();
     static SHOW_PREFIX: OnceLock<Option<Regex>> = OnceLock::new();
     static SHOW_PREFIX_BARE: OnceLock<Option<Regex>> = OnceLock::new();
     static LEAGUE_PREFIX: OnceLock<Option<Regex>> = OnceLock::new();
@@ -1017,6 +1018,9 @@ pub fn clean_team_name(name: &str, is_team2: bool, keywords: &DetectionKeywords)
     value = sub(&CHANNEL_NUMBER, r"^\d{1,2}\s+(?!-\s*)", &value, "");
 
     if !is_team2 {
+        // "New Zealand tour of Australia 2026-27 - 3rd Test - Australia": the tour
+        // title names both teams, so it must not stay in front of the first one.
+        value = sub(&TOUR_TITLE, r"^.*\btour of\b.*\s-\s+", &value, "");
         value = sub(&SHOW_PREFIX, r"^[A-Za-z][A-Za-z\s+]*\d*:\s*", &value, "");
         let mut previous = String::new();
         while previous != value {
@@ -1702,9 +1706,31 @@ fn apply_custom_datetime_regex(
     }
 }
 
+/// The sport a tour title with a match format states ("England tour of South
+/// Africa - 2nd Test"). Rugby tours play Tests too. The format may also open the
+/// matchup after a pipe ("... | 2nd Test - South Africa vs England"); a format in a
+/// channel label is not read.
+fn detect_tour_sport_hint(text: &str) -> Option<Hint> {
+    static TITLE: OnceLock<Option<Regex>> = OnceLock::new();
+    static LIMITED_OVERS: OnceLock<Option<Regex>> = OnceLock::new();
+    static TEST: OnceLock<Option<Regex>> = OnceLock::new();
+    let title = captures(cached(&TITLE, r"\btour of\b([^|]*)(?:\|([^|]*)\s-\s)?")?, text)?;
+    for part in [title.get(1), title.get(2)].into_iter().flatten() {
+        if is_match(&LIMITED_OVERS, r"\b(?:ODI|T20I?)s?\b", part.as_str()) {
+            return Some(Hint::One("cricket".to_string()));
+        }
+        if is_match(&TEST, r"\bTest\b", part.as_str()) {
+            return Some(Hint::Many(vec!["cricket".to_string(), "rugby".to_string()]));
+        }
+    }
+    None
+}
+
 fn resolve_hints(text: &str, stream_name: &str, options: &ClassifyOptions<'_>) -> (Option<Hint>, Option<Hint>) {
     let mut league_hint = detect_league_hint(text, options.keywords);
-    let sport_hint = detect_sport_hint(text, options.keywords);
+    // A tour title speaks for the match, a sport word elsewhere may only name the
+    // channel ("... | US: SOCCER PPV 28").
+    let sport_hint = detect_tour_sport_hint(text).or_else(|| detect_sport_hint(text, options.keywords));
     if let Some(hint) = &league_hint {
         if hint.len() > 1 {
             league_hint = Some(narrow_by_gender(hint, stream_name));

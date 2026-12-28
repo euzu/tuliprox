@@ -39,6 +39,16 @@ pub fn standings_base_url(base_url: &str) -> String {
     }
 }
 
+/// The scoreboard header URL for a configured site API base URL, on the same
+/// host as [`standings_base_url`]. Any other base is kept, with `scoreboard/header`
+/// below it.
+fn scoreboard_header_url(base_url: &str) -> String {
+    match base_url.strip_suffix(SITE_SPORTS_SUFFIX) {
+        Some(root) if !root.is_empty() => format!("{root}/apis/v2/scoreboard/header"),
+        _ => format!("{base_url}/scoreboard/header"),
+    }
+}
+
 /// ESPN answers its site API to curl, so that is the agent it is asked with.
 const USER_AGENT: &str = "curl/8.7.1";
 /// The teams endpoint caps its list; ask for every team of a league.
@@ -121,6 +131,12 @@ impl Client {
     pub fn scoreboard_range(&self, sport: &str, league: &str, from_day: i64, to_day: i64) -> Result<Value, Error> {
         let dates = format!("{from_day:08}-{to_day:08}");
         self.get_json(&format!("{}/{sport}/{league}/scoreboard?dates={dates}", self.base_url))
+    }
+
+    /// Every league of a sport that plays on `day` (`YYYYMMDD`), with its events.
+    pub fn scoreboard_header(&self, sport: &str, day: i64) -> Result<Value, Error> {
+        let url = format!("{}?sport={sport}&dates={day:08}", scoreboard_header_url(&self.base_url));
+        self.get_json_routed(&url, &format!("{sport}/header"))
     }
 
     /// Every team of a league.
@@ -270,6 +286,15 @@ mod tests {
             url,
             http::Response::new(status, vec![("retry-after".to_string(), retry_after.to_string())], Vec::new()),
         );
+    }
+
+    #[test]
+    fn the_scoreboard_header_sits_beside_the_site_api() {
+        assert_eq!(
+            scoreboard_header_url("https://site.api.espn.com/apis/site/v2/sports"),
+            "https://site.api.espn.com/apis/v2/scoreboard/header"
+        );
+        assert_eq!(scoreboard_header_url("http://127.0.0.1:18980"), "http://127.0.0.1:18980/scoreboard/header");
     }
 
     #[test]

@@ -12,6 +12,9 @@ channel per event with a pregame, event and postgame guide.
   `days_ahead` days, and caches each day separately. Each row in
   `data/leagues.json` names its provider (ESPN by default; unknown dotted codes
   route to ESPN soccer). For ESPN leagues, it fetches the scoreboard per day.
+  For `cricket-test`, `cricket-odi` and `cricket-t20i` (men's internationals),
+  it fetches ESPN's list of cricket tours per day, then the scoreboard of every
+  tour that plays the class.
   For OpenLigaDB leagues (`https://api.openligadb.de`, no API key), it sends one
   season request (`getmatchdata/<shortcut>/<season>`) per league per run, only
   when a window day or a configured team's schedule is stale (season = start
