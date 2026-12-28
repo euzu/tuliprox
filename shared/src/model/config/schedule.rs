@@ -85,6 +85,20 @@ pub struct ScheduleConfigDto {
     pub plugin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// `type: PlaylistUpdate` only: replace target contents after a successful run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_target_contents: bool,
+}
+
+impl ScheduleConfigDto {
+    pub fn prepare(&self) -> Result<(), crate::error::TuliproxError> {
+        if self.replace_target_contents && self.task_type != ScheduleTaskType::PlaylistUpdate {
+            return Err(crate::error::TuliproxError::ConfigBase(
+                "Schedule `replace_target_contents` is only supported for PlaylistUpdate schedules".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -151,5 +165,39 @@ mod tests {
         assert_eq!(dto.task_type, ScheduleTaskType::PluginTask);
         assert_eq!(dto.plugin.as_deref(), Some("sports-enricher"));
         assert_eq!(dto.task.as_deref(), Some("refresh-fixtures"));
+        assert!(!dto.replace_target_contents);
+    }
+
+    #[test]
+    fn replace_target_contents_parses_skips_default_serialization_and_validates_type() {
+        let default_dto: ScheduleConfigDto =
+            serde_saphyr::from_str("schedule: \"0 0 * * * * *\"").expect("default schedule should parse");
+        assert!(!default_dto.replace_target_contents);
+        default_dto.prepare().expect("default playlist schedule is valid");
+        let serialized_default = serde_saphyr::to_string(&default_dto).expect("default schedule should serialize");
+        assert!(
+            !serialized_default.contains("replace_target_contents"),
+            "default false must not serialize: {serialized_default}"
+        );
+
+        let replacing_dto: ScheduleConfigDto =
+            serde_saphyr::from_str("schedule: \"0 0 * * * * *\"\nreplace_target_contents: true")
+                .expect("replacing schedule should parse");
+        assert!(replacing_dto.replace_target_contents);
+        replacing_dto.prepare().expect("playlist update replacement schedule is valid");
+        let serialized_replacing =
+            serde_saphyr::to_string(&replacing_dto).expect("replacing schedule should serialize");
+        assert!(
+            serialized_replacing.contains("replace_target_contents: true"),
+            "enabled flag must serialize: {serialized_replacing}"
+        );
+
+        for task_type in ["LibraryScan", "GeoIpUpdate", "ImdbRatingsUpdate", "EpgUpdate", "PluginTask"] {
+            let yaml = format!("schedule: \"0 0 * * * * *\"\ntype: {task_type}\nreplace_target_contents: true");
+            let dto: ScheduleConfigDto = serde_saphyr::from_str(&yaml).expect("schedule should parse");
+            assert!(dto.prepare().is_err(), "{task_type} must reject replace_target_contents");
+            let mut config = crate::model::ConfigDto { schedules: Some(vec![dto]), ..Default::default() };
+            assert!(config.prepare(false).is_err(), "ConfigDto::prepare must reject {task_type}");
+        }
     }
 }

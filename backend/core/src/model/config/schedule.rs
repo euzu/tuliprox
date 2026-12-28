@@ -11,6 +11,8 @@ pub struct ScheduleConfig {
     /// `PluginTask` only: the plugin id and its task id.
     pub plugin: Option<String>,
     pub task: Option<String>,
+    /// `PlaylistUpdate` only: replace target contents after a successful run.
+    pub replace_target_contents: bool,
 }
 
 macros::from_impl!(ScheduleConfig);
@@ -23,6 +25,7 @@ impl From<&ScheduleConfigDto> for ScheduleConfig {
             epg_sources: dto.epg_sources.clone(),
             plugin: dto.plugin.clone(),
             task: dto.task.clone(),
+            replace_target_contents: dto.replace_target_contents,
         }
     }
 }
@@ -35,6 +38,7 @@ impl From<&ScheduleConfig> for ScheduleConfigDto {
             epg_sources: dto.epg_sources.clone(),
             plugin: dto.plugin.clone(),
             task: dto.task.clone(),
+            replace_target_contents: dto.replace_target_contents,
         }
     }
 }

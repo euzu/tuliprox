@@ -34,6 +34,7 @@ mod browser_fixture;
 const POLICY_NORMAL: &str = "normal";
 const POLICY_REFRESH: &str = "refresh";
 const POLICY_FORCE: &str = "force";
+const ACTION_REPLACE_TARGET_CONTENTS: &str = "replace_target_contents";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TargetSelectionState {
@@ -68,9 +69,17 @@ enum ConfirmationSubmissionDecision {
     IgnoreStale,
 }
 
+const fn target_selectable_for_capabilities(
+    capabilities: InputUpdateCapabilities,
+    target: &InputUpdateCardTarget,
+) -> bool {
+    !matches!(capabilities, InputUpdateCapabilities::Disabled) || (target.enabled && !target.has_enabled_input)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InputUpdateCardInteractionState {
     controls: InputUpdateCardState,
+    capabilities: InputUpdateCapabilities,
     targets: Vec<InputUpdateCardTarget>,
     submitting_for: Option<WebSocketConnectionContext>,
 }
@@ -79,10 +88,16 @@ impl InputUpdateCardInteractionState {
     fn from_model(model: &InputUpdateCardModel) -> Self {
         Self {
             controls: InputUpdateCardState {
-                selected_target_ids: model.targets.iter().map(|target| target.id).collect(),
+                selected_target_ids: model
+                    .targets
+                    .iter()
+                    .filter(|target| target_selectable_for_capabilities(model.capabilities, target))
+                    .map(|target| target.id)
+                    .collect(),
                 policy: InputRefreshPolicy::NORMAL,
                 replace_target_contents: false,
             },
+            capabilities: model.capabilities,
             targets: model.targets.clone(),
             submitting_for: None,
         }
@@ -141,11 +156,17 @@ fn reduce_input_update_card_state(
 ) -> InputUpdateCardInteractionState {
     match action {
         InputUpdateCardAction::ToggleTarget(target_id) if !state.is_submitting() => {
-            state.controls.replace_target_contents = false;
-            if state.controls.selected_target_ids.contains(&target_id) {
-                state.controls.selected_target_ids.retain(|id| *id != target_id);
-            } else {
-                state.controls.selected_target_ids.push(target_id);
+            if state
+                .targets
+                .iter()
+                .any(|target| target.id == target_id && target_selectable_for_capabilities(state.capabilities, target))
+            {
+                state.controls.replace_target_contents = false;
+                if state.controls.selected_target_ids.contains(&target_id) {
+                    state.controls.selected_target_ids.retain(|id| *id != target_id);
+                } else {
+                    state.controls.selected_target_ids.push(target_id);
+                }
             }
         }
         InputUpdateCardAction::SelectAll(target_ids) if !state.is_submitting() => {
@@ -164,14 +185,24 @@ fn reduce_input_update_card_state(
             }
         }
         InputUpdateCardAction::SyncPolicy(capabilities) => {
+            state.capabilities = capabilities;
             state.controls.policy = state.policy_for_capabilities(capabilities);
             state.controls.replace_target_contents = false;
+            if capabilities == InputUpdateCapabilities::Disabled {
+                state.controls.selected_target_ids.retain(|id| {
+                    state
+                        .targets
+                        .iter()
+                        .any(|target| target.id == *id && target_selectable_for_capabilities(capabilities, target))
+                });
+            }
         }
         InputUpdateCardAction::SyncTargets(targets) => {
             state.controls.replace_target_contents = false;
             let selected = &state.controls.selected_target_ids;
             state.controls.selected_target_ids = targets
                 .iter()
+                .filter(|target| target_selectable_for_capabilities(state.capabilities, target))
                 .filter(|target| {
                     let mut old = state.targets.iter().filter(|previous| previous.name == target.name);
                     old.next().is_some_and(|previous| selected.contains(&previous.id))
@@ -261,19 +292,15 @@ const fn start_button_label_key(policy: InputRefreshPolicy) -> &'static str {
 
 const fn requires_confirmation(policy: InputRefreshPolicy) -> bool { policy.bypasses_quality() }
 
-fn confirmation_allows_submission(policy: InputRefreshPolicy, result: Option<DialogResult>) -> bool {
-    !requires_confirmation(policy) || result == Some(DialogResult::Ok)
-}
-
-fn confirmation_submission_decision(
+fn confirmation_submission_decision_for_request(
     request_connection_context: WebSocketConnectionContext,
     current_connection_context: WebSocketConnectionContext,
-    policy: InputRefreshPolicy,
+    needs_confirmation: bool,
     result: Option<DialogResult>,
 ) -> ConfirmationSubmissionDecision {
     if !request_connection_context.is_same_live_connection(current_connection_context) {
         ConfirmationSubmissionDecision::IgnoreStale
-    } else if confirmation_allows_submission(policy, result) {
+    } else if !needs_confirmation || result == Some(DialogResult::Ok) {
         ConfirmationSubmissionDecision::Continue
     } else {
         ConfirmationSubmissionDecision::Cancel
@@ -313,15 +340,25 @@ fn replacement_unavailable_reason(
 }
 
 fn selected_current_target_ids(model: &InputUpdateCardModel, selected_target_ids: &[u16]) -> Vec<u16> {
-    model.targets.iter().map(|target| target.id).filter(|target_id| selected_target_ids.contains(target_id)).collect()
+    model
+        .targets
+        .iter()
+        .filter(|target| target_selectable_for_capabilities(model.capabilities, target))
+        .map(|target| target.id)
+        .filter(|target_id| selected_target_ids.contains(target_id))
+        .collect()
 }
 
 fn can_start_update(state: &InputUpdateCardInteractionState, model: &InputUpdateCardModel, can_submit: bool) -> bool {
-    can_submit
-        && model.capabilities.supports_action(model.capabilities.selected_action(state.controls.policy))
+    if !can_submit || state.is_submitting() {
+        return false;
+    }
+    if model.capabilities == InputUpdateCapabilities::Disabled {
+        return !selected_current_target_ids(model, &state.controls.selected_target_ids).is_empty();
+    }
+    model.capabilities.supports_action(model.capabilities.selected_action(state.controls.policy))
         && (model.capabilities != InputUpdateCapabilities::Rescan
             || state.controls.policy == InputRefreshPolicy::NORMAL)
-        && !state.is_submitting()
         && !selected_current_target_ids(model, &state.controls.selected_target_ids).is_empty()
 }
 
@@ -872,8 +909,8 @@ fn policy_options(
         }
         InputUpdateCapabilities::Disabled => {
             return Rc::new(vec![DropDownOption::new(
-                policy_id(InputRefreshPolicy::NORMAL),
-                Html::from(label(policy_label_key(InputRefreshPolicy::NORMAL))),
+                ACTION_REPLACE_TARGET_CONTENTS,
+                Html::from(label("MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS")),
                 true,
             )]);
         }
@@ -1089,8 +1126,14 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
     let rebuilds_targets = model.capabilities.rebuilds_targets();
     let input_disabled = model.capabilities == InputUpdateCapabilities::Disabled;
     let show_actions = rebuilds_targets || input_disabled;
-    let target_ids = view.target_results.iter().map(|target| target.target_id).collect::<Vec<_>>();
-    let all_selection = target_selection_state(&state.controls.selected_target_ids, &target_ids);
+    let selectable_target_ids: Vec<u16> = model
+        .targets
+        .iter()
+        .filter(|target| target_selectable_for_capabilities(model.capabilities, target))
+        .map(|target| target.id)
+        .collect();
+    let has_replaceable_disabled_targets = input_disabled && !selectable_target_ids.is_empty();
+    let all_selection = target_selection_state(&state.controls.selected_target_ids, &selectable_target_ids);
 
     {
         let state = state.clone();
@@ -1144,8 +1187,8 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
 
     let on_select_all = {
         let state = state.clone();
-        let target_ids = target_ids.clone();
-        Callback::from(move |_| state.dispatch(InputUpdateCardAction::SelectAll(target_ids.clone())))
+        let selectable_target_ids = selectable_target_ids.clone();
+        Callback::from(move |_| state.dispatch(InputUpdateCardAction::SelectAll(selectable_target_ids.clone())))
     };
 
     let on_start = {
@@ -1189,14 +1232,16 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                         *pending = None;
                     }
                 };
-                let confirmation = if requires_confirmation(request_policy) {
+                let confirmation = if input_disabled || requires_confirmation(request_policy) {
                     let Some(dialog) = dialog else {
                         log::error!("Dialog service is unavailable");
                         release_submission();
                         state.dispatch(InputUpdateCardAction::CancelSubmission(connection_context));
                         return;
                     };
-                    let message = if replace_target_contents {
+                    let message = if input_disabled {
+                        "MESSAGES.PLAYLIST_UPDATE.DISABLED_REPLACE_CONFIRM"
+                    } else if replace_target_contents {
                         "MESSAGES.PLAYLIST_UPDATE.FORCE_REPLACE_CONFIRM"
                     } else {
                         "MESSAGES.PLAYLIST_UPDATE.FORCE_CONFIRM"
@@ -1205,10 +1250,10 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                 } else {
                     None
                 };
-                match confirmation_submission_decision(
+                match confirmation_submission_decision_for_request(
                     connection_context,
                     services.websocket.connection_context(),
-                    request_policy,
+                    input_disabled || requires_confirmation(request_policy),
                     confirmation,
                 ) {
                     ConfirmationSubmissionDecision::Continue => {}
@@ -1220,11 +1265,12 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                     ConfirmationSubmissionDecision::IgnoreStale => return,
                 }
 
-                let result = if replace_target_contents {
-                    services
-                        .playlist
-                        .replace_target_contents(&target_ids, model.input_id, request_policy, &update_revision)
-                        .await
+                let result = if input_disabled || replace_target_contents {
+                    let input_refresh = (!input_disabled).then_some(shared::model::InputRefreshOverride {
+                        input_id: model.input_id,
+                        policy: request_policy,
+                    });
+                    services.playlist.replace_target_contents(&target_ids, input_refresh, &update_revision).await
                 } else {
                     services
                         .playlist
@@ -1259,7 +1305,9 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                     });
                 }
 
-                let action = translate.t(if model.capabilities == InputUpdateCapabilities::Rescan {
+                let action = translate.t(if input_disabled {
+                    "MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS"
+                } else if model.capabilities == InputUpdateCapabilities::Rescan {
                     "LABEL.RESCAN"
                 } else if model.capabilities == InputUpdateCapabilities::Rebuild {
                     "LABEL.REBUILD"
@@ -1288,7 +1336,9 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
     let heading_id = format!("input-update-card-{}-title", view.input_id);
     let target_group_heading_id = format!("input-update-card-{}-targets", view.input_id);
     let policy_description_id = format!("input-update-card-{}-policy-description", view.input_id);
-    let start_label = translate.t(if input_disabled {
+    let start_label = translate.t(if input_disabled && has_replaceable_disabled_targets {
+        "MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS"
+    } else if input_disabled {
         "LABEL.DISABLED"
     } else if model.capabilities == InputUpdateCapabilities::Rescan {
         "LABEL.START_RESCAN"
@@ -1303,13 +1353,19 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
     let start_aria_label =
         action_message(translate.t("MESSAGES.PLAYLIST_UPDATE.START_LABEL"), &view.input_name, &start_label);
     let (policy_description, start_hint) = if input_disabled {
-        let enabled_capabilities = InputUpdateCapabilities::for_input_type(model.input_type, true);
-        let description_key = if enabled_capabilities.supports(InputRefreshPolicy::NORMAL) {
-            enabled_capabilities.description_key(InputRefreshPolicy::NORMAL)
+        if has_replaceable_disabled_targets {
+            (translate.t("MESSAGES.PLAYLIST_UPDATE.DISABLED_REPLACE_DESCRIPTION"), None)
+        } else if model.targets.iter().any(|target| target.enabled && target.has_enabled_input) {
+            (
+                translate.t("MESSAGES.PLAYLIST_UPDATE.DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT"),
+                Some(translate.t(model.capabilities.description_key(effective_policy))),
+            )
         } else {
-            "MESSAGES.PLAYLIST_UPDATE.POLICY_UPDATE_DESCRIPTION"
-        };
-        (translate.t(description_key), Some(translate.t(model.capabilities.description_key(effective_policy))))
+            (
+                translate.t(model.capabilities.description_key(effective_policy)),
+                Some(translate.t(model.capabilities.description_key(effective_policy))),
+            )
+        }
     } else {
         (translate.t(model.capabilities.description_key(effective_policy)), None)
     };
@@ -1373,7 +1429,7 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                                         title={translate.t("LABEL.ALL")}
                                         aria_label={Some(translate.t("LABEL.ALL"))}
                                         aria_pressed={Some(all_selection.aria_pressed().to_string())}
-                                        disabled={state.is_submitting() || !rebuilds_targets}
+                                        disabled={state.is_submitting() || (!rebuilds_targets && !has_replaceable_disabled_targets)}
                                         onclick={on_select_all}
                                     />
                                     {for view.target_results.iter().map(|target| {
@@ -1381,6 +1437,11 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                                         let selection = if selected { TargetSelectionState::All } else { TargetSelectionState::Empty };
                                         let state = state.clone();
                                         let target_id = target.target_id;
+                                        let target_selectable = model
+                                            .targets
+                                            .iter()
+                                            .find(|candidate| candidate.id == target_id)
+                                            .is_some_and(|candidate| target_selectable_for_capabilities(model.capabilities, candidate));
                                         html! {
                                             <TextButton
                                                 key={target.target_id}
@@ -1392,7 +1453,7 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                                                 title={target.target_name.clone()}
                                                 aria_label={Some(target.target_name.clone())}
                                                 aria_pressed={Some(selection.aria_pressed().to_string())}
-                                                disabled={state.is_submitting() || !rebuilds_targets}
+                                                disabled={state.is_submitting() || (!rebuilds_targets && !target_selectable)}
                                                 onclick={move |_| state.dispatch(InputUpdateCardAction::ToggleTarget(target_id))}
                                             />
                                         }
@@ -1443,14 +1504,13 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                         <p id={policy_description_id} class={classes!(
                             "tp__playlist-update-view__policy-description",
                             effective_policy.bypasses_quality().then_some("tp__playlist-update-view__policy-description--warning"),
+                            (input_disabled && has_replaceable_disabled_targets)
+                                .then_some("tp__playlist-update-view__policy-description--warning"),
                         )} aria-live="polite">
                             {policy_description}
                         </p>
-                        if supports_replacement || input_disabled {
-                            <div class={classes!(
-                                "tp__playlist-update-view__replace-option",
-                                input_disabled.then_some("tp__playlist-update-view__replace-option--readonly"),
-                            )}>
+                        if supports_replacement {
+                            <div class="tp__playlist-update-view__replace-option">
                                 <label for={replacement_id.clone()} class="tp__playlist-update-view__replace-copy">
                                     <span class="tp__playlist-update-view__replace-label">{replacement_label.clone()}</span>
                                     <span id={replacement_help_id.clone()} class="tp__playlist-update-view__replace-help" aria-live="polite">
@@ -1498,6 +1558,24 @@ mod tests {
     };
     use std::sync::Arc;
 
+    fn confirmation_allows_submission(policy: InputRefreshPolicy, result: Option<DialogResult>) -> bool {
+        !requires_confirmation(policy) || result == Some(DialogResult::Ok)
+    }
+
+    pub(super) fn confirmation_submission_decision(
+        request_connection_context: WebSocketConnectionContext,
+        current_connection_context: WebSocketConnectionContext,
+        policy: InputRefreshPolicy,
+        result: Option<DialogResult>,
+    ) -> ConfirmationSubmissionDecision {
+        confirmation_submission_decision_for_request(
+            request_connection_context,
+            current_connection_context,
+            requires_confirmation(policy),
+            result,
+        )
+    }
+
     fn card(input_id: u16, target_ids: &[u16]) -> InputUpdateCardModel {
         let targets =
             target_ids.iter().map(|target_id| (*target_id, format!("target-{target_id}"))).collect::<Vec<_>>();
@@ -1515,7 +1593,12 @@ mod tests {
             }),
             targets: targets
                 .iter()
-                .map(|(target_id, name)| InputUpdateCardTarget { id: *target_id, name: name.clone(), enabled: true })
+                .map(|(target_id, name)| InputUpdateCardTarget {
+                    id: *target_id,
+                    name: name.clone(),
+                    enabled: true,
+                    has_enabled_input: true,
+                })
                 .collect(),
             last_update_at: None,
         }
@@ -1932,12 +2015,19 @@ mod tests {
                     let request_snapshot = state.controls.clone();
                     assert_eq!(state.policy_for_capabilities(capabilities), InputRefreshPolicy::NORMAL);
                     let synchronized = reduce(state.clone(), InputUpdateCardAction::SyncPolicy(capabilities));
+                    state.capabilities = capabilities;
                     state.controls.policy = InputRefreshPolicy::NORMAL;
                     state.controls.replace_target_contents = false;
+                    if capabilities == InputUpdateCapabilities::Disabled {
+                        state.controls.selected_target_ids.clear();
+                    }
                     assert_eq!(synchronized, state);
                     assert!(!capabilities.supports(synchronized.controls.policy));
-                    let expected_option =
-                        if capabilities == InputUpdateCapabilities::Rescan { "rescan" } else { "normal" };
+                    let expected_option = if capabilities == InputUpdateCapabilities::Rescan {
+                        "rescan"
+                    } else {
+                        ACTION_REPLACE_TARGET_CONTENTS
+                    };
                     let options = policy_options(capabilities, synchronized.controls.policy, str::to_owned);
                     assert_eq!(
                         options.iter().map(|option| (option.id.as_str(), option.selected)).collect::<Vec<_>>(),
@@ -1978,6 +2068,7 @@ mod tests {
         );
         let synchronized = reduce(submitting.clone(), InputUpdateCardAction::SyncPolicy(model.capabilities));
         let mut expected = submitting;
+        expected.capabilities = model.capabilities;
         expected.controls.policy = InputRefreshPolicy::NORMAL;
         assert_eq!(synchronized, expected);
         assert_eq!(synchronized.policy_for_capabilities(model.capabilities), InputRefreshPolicy::NORMAL);
@@ -2260,7 +2351,7 @@ mod tests {
                     enabled,
                     ..shared::model::ConfigInputDto::default()
                 });
-                let expected = if enabled { expected } else { &[POLICY_NORMAL] };
+                let expected = if enabled { expected } else { &[ACTION_REPLACE_TARGET_CONTENTS] };
                 for policy in [InputRefreshPolicy::NORMAL, InputRefreshPolicy::REFRESH, InputRefreshPolicy::FORCE] {
                     let options = policy_options(model.capabilities, policy, str::to_owned);
                     assert_eq!(options.iter().map(|option| option.id.as_str()).collect::<Vec<_>>(), expected);
@@ -2310,6 +2401,43 @@ mod tests {
             model.capabilities = InputUpdateCapabilities::for_input_type(input_type, false);
             assert!(!can_start_update(&state, &model, true));
         }
+    }
+
+    #[test]
+    fn disabled_input_card_selects_only_active_targets_without_enabled_inputs() {
+        let mut model = card(7, &[1, 2, 3]);
+        model.capabilities = InputUpdateCapabilities::Disabled;
+        model.targets[0].has_enabled_input = false;
+        model.targets[1].has_enabled_input = true;
+        model.targets[2].has_enabled_input = false;
+        model.targets[2].enabled = false;
+
+        let state = InputUpdateCardInteractionState::from_model(&model);
+        assert_eq!(state.controls.selected_target_ids, [1]);
+        assert_eq!(selected_current_target_ids(&model, &state.controls.selected_target_ids), [1]);
+        assert!(can_start_update(&state, &model, true));
+        assert!(!can_start_update(&state, &model, false));
+
+        // Targets with an enabled input or disabled targets cannot be toggled into selection.
+        let unchanged_shared = reduce(state.clone(), InputUpdateCardAction::ToggleTarget(2));
+        assert_eq!(unchanged_shared.controls.selected_target_ids, [1]);
+        let unchanged_inactive = reduce(state.clone(), InputUpdateCardAction::ToggleTarget(3));
+        assert_eq!(unchanged_inactive.controls.selected_target_ids, [1]);
+
+        let cleared = reduce(state, InputUpdateCardAction::ToggleTarget(1));
+        assert_eq!(cleared.controls.selected_target_ids, [] as [u16; 0]);
+        assert!(!can_start_update(&cleared, &model, true));
+
+        let mut no_eligible = model.clone();
+        no_eligible.targets[0].has_enabled_input = true;
+        let no_eligible_state = InputUpdateCardInteractionState::from_model(&no_eligible);
+        assert_eq!(no_eligible_state.controls.selected_target_ids, [] as [u16; 0]);
+        assert!(!can_start_update(&no_eligible_state, &no_eligible, true));
+
+        let options = policy_options(model.capabilities, InputRefreshPolicy::NORMAL, str::to_owned);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].id, ACTION_REPLACE_TARGET_CONTENTS);
+        assert_eq!(options[0].label, Html::from("MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS"));
     }
 
     #[test]
@@ -2661,6 +2789,9 @@ mod tests {
             "/MESSAGES/PLAYLIST_UPDATE/NO_TARGETS_ASSIGNED",
             "/MESSAGES/PLAYLIST_UPDATE/REPLACE_SELECT_ACTIVE_TARGETS",
             "/MESSAGES/PLAYLIST_UPDATE/FORCE_REPLACE_CONFIRM",
+            "/MESSAGES/PLAYLIST_UPDATE/DISABLED_REPLACE_CONFIRM",
+            "/MESSAGES/PLAYLIST_UPDATE/DISABLED_REPLACE_DESCRIPTION",
+            "/MESSAGES/PLAYLIST_UPDATE/DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT",
             "/MESSAGES/PLAYLIST_UPDATE/INPUT_ACCEPTED",
             "/MESSAGES/PLAYLIST_UPDATE/INPUT_BUSY",
             "/MESSAGES/PLAYLIST_UPDATE/INPUT_FAILED",

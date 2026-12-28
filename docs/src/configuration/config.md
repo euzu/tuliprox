@@ -793,6 +793,7 @@ schedules:
 | `type`        | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                                                                     |
 | `targets`     | List   | -                | *(Optional, only for PlaylistUpdate and EpgUpdate)* List of target names to restrict the task to. If omitted, all enabled targets are used.                                   |
 | `epg_sources` | List   | -                | *(Optional, only for EpgUpdate)* Names from [`epg_sources`](source.md#named-epg-sources-epg_sources) in `source.yml` to download. If omitted, all EPG sources are downloaded. |
+| `replace_target_contents` | Bool | `false` | *(Optional, `PlaylistUpdate` only)* Replace all outputs of each run target; empties disabled-only targets. |
 
 ### Task Types
 
@@ -800,6 +801,12 @@ schedules:
   It downloads provider data, applies filters/maps, and updates the local databases.
   Each fire queues a job in the [playlist update queue](./jobs.md); a fire while the
   schedule's previous job is still waiting is merged into it.
+  Setting `replace_target_contents: true` (default `false`; rejected for other task types,
+  using the normal input refresh policy) publishes the run's result across every output of each
+  active target, or of the listed `targets`. If every input of a target is disabled, nothing is
+  downloaded and all outputs of that target are cleared. An enabled input that fails (due to a
+  network error, HTTP error, refused account, empty response or quality gate) never empties a
+  target: the replacement fails and existing data stays active.
 * **`EpgUpdate`**: Downloads EPG guides and assigns them to the targets whose inputs use them.
   It reads the stored playlists from disk and never asks a provider for a playlist.
   `epg_sources` restricts the download to the named guides; without it every EPG source is

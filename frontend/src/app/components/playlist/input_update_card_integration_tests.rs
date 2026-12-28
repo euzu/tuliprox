@@ -1,5 +1,5 @@
 //! Integration coverage using the same model, controls and capabilities as the rendered cards.
-use super::*;
+use super::{tests::confirmation_submission_decision, *};
 use crate::model::{
     build_input_update_card_models, playlist_update_bulk_scope, InputUpdateCardRuntime, InputUpdateCardStatus,
 };
@@ -133,8 +133,11 @@ fn playlist_update_view_configured_cards_keep_identity_order_context_and_capabil
     }
     assert_eq!(cards[0].last_update(860).relative, LastUpdateRelative::Minutes(1));
     assert_eq!(cards[8].last_update(860).title_timestamp, Some(600));
+    assert!(!can_start_update(&InputUpdateCardInteractionState::from_model(&cards[12]), &cards[12], true));
+    assert!(can_start_update(&InputUpdateCardInteractionState::from_model(&cards[13]), &cards[13], true));
+    assert_eq!(cards[13].targets[0].id, 22);
+    assert!(!cards[13].targets[0].has_enabled_input);
     for card in &cards[12..] {
-        assert!(!can_start_update(&InputUpdateCardInteractionState::from_model(card), card, true));
         assert_eq!(card.last_update(860).relative, LastUpdateRelative::Never);
     }
     let scope = playlist_update_bulk_scope(&sources, &cards);

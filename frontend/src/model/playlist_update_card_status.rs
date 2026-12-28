@@ -818,6 +818,7 @@ mod tests {
                     id: *target_id,
                     name: format!("target-{target_id}"),
                     enabled: true,
+                    has_enabled_input: true,
                 })
                 .collect(),
             last_update_at: None,

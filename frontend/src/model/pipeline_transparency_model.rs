@@ -957,7 +957,12 @@ mod tests {
             capabilities: InputUpdateCapabilities::for_input(input),
             targets: targets
                 .iter()
-                .map(|(id, name)| InputUpdateCardTarget { id: *id, name: (*name).to_string(), enabled: true })
+                .map(|(id, name)| InputUpdateCardTarget {
+                    id: *id,
+                    name: (*name).to_string(),
+                    enabled: true,
+                    has_enabled_input: true,
+                })
                 .collect(),
             last_update_at,
         }

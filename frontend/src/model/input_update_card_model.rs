@@ -17,6 +17,7 @@ pub struct InputUpdateCardTarget {
     pub id: u16,
     pub name: String,
     pub enabled: bool,
+    pub has_enabled_input: bool,
 }
 
 /// Frontend read model for one configured input, including inputs without a manual action.
@@ -134,6 +135,16 @@ pub fn build_input_update_card_models(
     update_status: &PlaylistUpdateStatusDto,
 ) -> Vec<InputUpdateCardModel> {
     let rows = map_sources_to_playlist_rows(sources);
+    let enabled_input_names: HashSet<&str> =
+        sources.inputs.iter().filter(|input| input.enabled).map(|input| input.name.as_ref()).collect();
+    let mut targets_with_enabled_input = HashSet::<u16>::new();
+    for source in &sources.sources {
+        if source.inputs.iter().any(|name| enabled_input_names.contains(name.as_ref())) {
+            for target in &source.targets {
+                targets_with_enabled_input.insert(target.id);
+            }
+        }
+    }
     let mut targets_by_input_id = HashMap::<u16, Vec<InputUpdateCardTarget>>::new();
     let mut target_ids_by_input_id = HashMap::<u16, HashSet<u16>>::new();
 
@@ -150,6 +161,7 @@ pub fn build_input_update_card_models(
                         id: target.id,
                         name: target.name.clone(),
                         enabled: target.enabled,
+                        has_enabled_input: targets_with_enabled_input.contains(&target.id),
                     });
                 }
             }
@@ -229,7 +241,10 @@ mod tests {
         let cards = build_input_update_card_models(&sources, &PlaylistUpdateStatusDto::default());
         assert_eq!(cards[0].input_id, 2);
         assert!(cards[0].capabilities.supports(InputRefreshPolicy::FORCE));
-        assert_eq!(cards[0].targets, [super::InputUpdateCardTarget { id: 3, name: "selected".into(), enabled: true }]);
+        assert_eq!(
+            cards[0].targets,
+            [super::InputUpdateCardTarget { id: 3, name: "selected".into(), enabled: true, has_enabled_input: true }]
+        );
         assert_eq!(file.inputs[0].id, 9);
         assert_eq!(file.sources[0].targets[0].name, "other");
     }
@@ -491,5 +506,26 @@ mod tests {
         assert_eq!(second.last_update(1_059).relative, LastUpdateRelative::Minutes(1));
         assert_eq!(first.last_update(1_060).relative, LastUpdateRelative::Minutes(1));
         assert_eq!(second.last_update(1_060).relative, LastUpdateRelative::Minutes(2));
+    }
+
+    #[test]
+    fn input_update_card_model_marks_whether_each_target_still_has_an_enabled_input() {
+        let mut disabled = input(1, "off", InputType::Xtream);
+        disabled.enabled = false;
+        let enabled = input(2, "on", InputType::M3u);
+        let sources = SourcesConfigDto {
+            inputs: vec![disabled, enabled],
+            sources: vec![
+                ConfigSourceDto { inputs: vec!["off".intern()], targets: vec![target(10, "all-off")] },
+                ConfigSourceDto { inputs: vec!["off".intern(), "on".intern()], targets: vec![target(20, "shared-on")] },
+            ],
+            ..SourcesConfigDto::default()
+        };
+        let cards = build_input_update_card_models(&sources, &PlaylistUpdateStatusDto::default());
+        assert_eq!(cards[0].capabilities, InputUpdateCapabilities::Disabled);
+        assert_eq!(cards[0].targets[0].id, 10);
+        assert!(!cards[0].targets[0].has_enabled_input);
+        assert_eq!(cards[0].targets[1].id, 20);
+        assert!(cards[0].targets[1].has_enabled_input);
     }
 }

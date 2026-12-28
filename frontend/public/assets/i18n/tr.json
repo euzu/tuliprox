@@ -908,7 +908,8 @@
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Zamanlanmış görevin ait olduğu yüklü eklenti.",
       "PLUGIN_TASK": "Seçilen eklentinin manifestinde tanımlanan ve zamanlamaya göre çalıştırılan görev.",
-      "EPG_SOURCES": "Zamanlamayla indirilecek adlandırılmış EPG kaynakları (`epg_sources`, source.yml içinde). Seçim yapılmazsa kendi URL'sine sahip kaynaklar dahil tüm EPG kaynakları indirilir. Seçim yapılırsa yalnızca adlandırılmış kaynaklar indirilir; ayrıca hiç saklanmamış bir rehber, adlandırılmış olsun ya da olmasın, indirilir, çünkü hedef onu aksi halde kaybederdi."
+      "EPG_SOURCES": "Zamanlamayla indirilecek adlandırılmış EPG kaynakları (`epg_sources`, source.yml içinde). Seçim yapılmazsa kendi URL'sine sahip kaynaklar dahil tüm EPG kaynakları indirilir. Seçim yapılırsa yalnızca adlandırılmış kaynaklar indirilir; ayrıca hiç saklanmamış bir rehber, adlandırılmış olsun ya da olmasın, indirilir, çünkü hedef onu aksi halde kaybederdi.",
+      "REPLACE_TARGET_CONTENTS": "Yalnızca PlaylistUpdate için kullanılabilir. Başarılı bir güncellemeden sonra her hedefin tüm çıktılarını değiştirir; bu hedefin tüm girişleri devre dışıysa boş bir sonuç yayımlamak da buna dahildir. Etkin olup başarısız olan bir giriş hiçbir zaman bir hedefi boşaltmaz."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -4003,6 +4004,9 @@
       "FAIL": "Playlist update failed!",
       "FORCE_CONFIRM": "The input will be reloaded regardless of its cache. The configured update quality is bypassed for this run. A technically successful empty provider result can clear the selected clusters. Existing data remains active after network, parsing, persistence, or publication errors.",
       "FORCE_REPLACE_CONFIRM": "Girdi, önbelleği kullanılmadan yeniden yüklenecek. Bu çalıştırmada yapılandırılmış güncelleme kalitesi denetimi atlanacak. Güncelleme başarılı olursa seçili hedeflerin tüm çıktıları değiştirilecek. Başarılı bir boş sonuç, bu hedefleri tamamen boşaltabilir. Güncelleme veya yayımlama başarısız olursa mevcut veriler erişilebilir kalır.",
+      "DISABLED_REPLACE_CONFIRM": "Seçili hedefler için tüm girişler devre dışı. Hedef içeriklerini değiştirmek bu hedeflerin tüm çıktılarını temizler ve bir giriş yeniden etkinleşene kadar her hedef boş kalır.",
+      "DISABLED_REPLACE_DESCRIPTION": "Tüm girişleri devre dışı olan seçili hedeflerin tüm çıktılarını temizle. Hiçbir şey indirilmez.",
+      "DISABLED_REPLACE_TARGETS_HAVE_ENABLED_INPUT": "Seçilebilir hiçbir hedefin tüm girişleri devre dışı değil. Etkin bir girişe sahip hedefler yalnızca etkin bir girişten değiştirilebilir.",
       "IDENTICAL_POPULATION": "Identical population",
       "INPUT_ACCEPTED": "Started {action} for {input}.",
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",

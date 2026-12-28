@@ -307,6 +307,11 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
             };
             if is_input_enabled(input, &ctx.user_targets) {
                 enabled_inputs.push((index, input));
+            } else if !input.enabled {
+                disabled_inputs.push(input.name.clone());
+            } else if ctx.replace_target_contents {
+                // Only inputs disabled in config count as absent when replacing target contents.
+                replacement_blockers.push(format!("enabled input '{}' is not selected", input.name));
             } else {
                 disabled_inputs.push(input.name.clone());
             }
@@ -382,7 +387,9 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
                 join_arc_strs(&disabled_inputs, ", ")
             );
         }
-        if ctx.replace_target_contents && (!replacement_blockers.is_empty() || source_playlists.is_empty()) {
+        if ctx.replace_target_contents
+            && (!replacement_blockers.is_empty() || (source_downloaded && source_playlists.is_empty()))
+        {
             if replacement_blockers.is_empty() {
                 replacement_blockers.push("no usable inputs".to_string());
             }
@@ -398,14 +405,14 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
                 );
                 target_stats.push(TargetStats::failure(&target.name));
             }
-        } else if source_downloaded {
+        } else if source_downloaded || ctx.replace_target_contents {
             if !blockers.is_empty() {
                 for target in source.targets.iter().filter(|target| is_target_enabled(target, &ctx.user_targets)) {
                     for input_name in &blockers {
                         broadcast_step("Playlist download", &target_waiting_message(&target.name, input_name));
                     }
                 }
-            } else if source_playlists.is_empty() {
+            } else if source_downloaded && source_playlists.is_empty() {
                 debug!("Source at index {source_idx} is empty");
                 errors.push(TuliproxError::RepositoryPlaylist(format!(
                     "Source at index {source_idx} is empty: {}",

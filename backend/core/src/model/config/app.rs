@@ -1012,6 +1012,7 @@ mod tests {
             epg_sources,
             plugin: None,
             task: None,
+            replace_target_contents: false,
         };
         let schedules = vec![schedule(Some(vec!["sport".to_string(), "news".to_string()])), schedule(None)];
         let named_source = |name: &str| crate::model::EpgSource {
