@@ -208,7 +208,7 @@ impl ReverseProxyConfigDto {
 }
 
 /// Canonical CIDR form of one trusted-proxy entry: a CIDR stays a CIDR, a plain address becomes a host route.
-fn canonical_trusted_proxy(entry: &str) -> Option<String> {
+pub fn canonical_trusted_proxy(entry: &str) -> Option<String> {
     if entry.contains('/') {
         let network = crate::model::canonical_cidr(entry)?;
         // Addresses are compared as IPv4 when they are IPv4-mapped, so such a network has to be one too.

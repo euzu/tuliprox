@@ -375,11 +375,12 @@ fn identity_key_for(raw: &[Value], resolved: &[Value], wanted: &[Value]) -> Opti
 /// Restores the references of a list into `target`. Entries pair up by their
 /// identity first, then one to one by equal value, then by a common network
 /// when it is the only candidate on both sides, so a new rule next to a
-/// changed one takes nothing. An entry that is left over pairs up only when
-/// it is the single one on both sides of a list that kept its length,
-/// everything else could be a new entry. A pair with equal values takes the
-/// raw spelling; a changed pair only recurses, so a changed scalar never
-/// takes a reference and an unchanged field of a changed entry keeps its own.
+/// changed one takes nothing. Entries left over pair up in their order when
+/// both sides hold the same number, so a changed entry still recurses and
+/// each leaf decides; a different count can hold an added or removed entry.
+/// A pair with equal values takes the raw spelling; a changed pair only
+/// recurses, so a changed scalar never takes a reference and an unchanged
+/// field of a changed entry keeps its own.
 fn keep_env_list(
     target: &mut [Value],
     raw: &[Value],
@@ -438,10 +439,13 @@ fn keep_env_list(
             }
         }
     }
-    let is_single = used.iter().filter(|used| !**used).count() == 1;
-    if is_single && resolved.len() == wanted.len() {
-        if let Some(pair) = pairs.iter_mut().find(|pair| pair.is_none()) {
-            *pair = used.iter().position(|used| !used);
+    let open_wanted: Vec<usize> = (0..wanted.len()).filter(|index| pairs[*index].is_none()).collect();
+    let open_resolved: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();
+    if !open_wanted.is_empty() && open_wanted.len() == open_resolved.len() {
+        for (wanted_index, resolved_index) in open_wanted.iter().zip(&open_resolved) {
+            if let Some(pair) = pairs.get_mut(*wanted_index) {
+                *pair = Some(*resolved_index);
+            }
         }
     }
     for (wanted_index, pair) in pairs.iter().enumerate() {

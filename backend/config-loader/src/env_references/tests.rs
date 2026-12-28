@@ -587,3 +587,57 @@ async fn a_default_object_with_a_reference_survives_an_api_proxy_save() {
     assert_eq!(keys, ["length"], "defaults the file did not name were added: {text}");
     std::env::remove_var("TPF4_PASS");
 }
+
+fn two_trakt_sources_yaml(first_key: &str, second_key: &str) -> String {
+    format!(
+        "inputs:\n  - name: alpha\n    type: m3u\n    url: http://alpha.example/a.m3u\n  - name: beta\n    type: m3u\n    url: http://beta.example/b.m3u\nsources:\n  - inputs: [alpha]\n    targets:\n      - name: first\n        filter: Group = \"News\"\n        curation:\n          trakt:\n            api:\n              key: {first_key}\n            lists:\n              - user: alice\n                list_slug: mine\n                content_type: both\n        output:\n          - type: m3u\n  - inputs: [beta]\n    targets:\n      - name: second\n        filter: Group = \"Sports\"\n        curation:\n          trakt:\n            api:\n              key: {second_key}\n            lists:\n              - user: bob\n                list_slug: mine\n                content_type: both\n        output:\n          - type: m3u\n"
+    )
+}
+
+fn resolved_trakt_sources(yaml: &str) -> SourcesConfigDto {
+    let resolved = tuliprox_core::utils::resolve_env_var(yaml);
+    shared::utils::yaml_from_reader(resolved.as_bytes()).expect("resolved sources")
+}
+
+#[tokio::test]
+async fn two_edited_sources_keep_both_trakt_references() {
+    std::env::set_var("PAIR_TRAKT_KEY", "trakt-pair-secret");
+    let yaml = two_trakt_sources_yaml("${env:PAIR_TRAKT_KEY}", "${env:PAIR_TRAKT_KEY}");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "source.yml", &yaml).await;
+    let mut wanted = resolved_trakt_sources(&yaml);
+    wanted.sources[0].targets[0].filter.processing = Some("Group = \"Movies\"".to_string());
+    wanted.sources[1].targets[0].filter.processing = Some("Group = \"Docs\"".to_string());
+    crate::save_sources_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted, None)
+        .await
+        .expect("save");
+    let text = tokio::fs::read_to_string(&file).await.expect("saved file");
+    assert_eq!(text.matches("${env:PAIR_TRAKT_KEY}").count(), 2, "both references kept: {text}");
+    assert!(!text.contains("trakt-pair-secret"), "resolved secret written: {text}");
+    std::env::remove_var("PAIR_TRAKT_KEY");
+}
+
+#[tokio::test]
+async fn swapped_sources_do_not_take_each_others_trakt_reference() {
+    std::env::set_var("SWAP_TRAKT_A", "trakt-a-secret");
+    std::env::set_var("SWAP_TRAKT_B", "trakt-b-secret");
+    let yaml = two_trakt_sources_yaml("${env:SWAP_TRAKT_A}", "${env:SWAP_TRAKT_B}");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "source.yml", &yaml).await;
+    let mut wanted = resolved_trakt_sources(&yaml);
+    wanted.sources.swap(0, 1);
+    wanted.sources[0].targets[0].filter.processing = Some("Group = \"Docs\"".to_string());
+    crate::save_sources_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted, None)
+        .await
+        .expect("save");
+    let text = tokio::fs::read_to_string(&file).await.expect("saved file");
+    let saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
+    let first_key = saved["sources"][0]["targets"][0]["curation"]["trakt"]["api"]["api_key"].as_str();
+    let second_key = saved["sources"][1]["targets"][0]["curation"]["trakt"]["api"]["api_key"].as_str();
+    assert_ne!(first_key, Some("${env:SWAP_TRAKT_A}"), "first entry took the other reference: {text}");
+    assert_ne!(second_key, Some("${env:SWAP_TRAKT_B}"), "second entry took the other reference: {text}");
+    assert_eq!(first_key, Some("trakt-b-secret"), "first entry key changed: {text}");
+    assert_eq!(second_key, Some("trakt-a-secret"), "second entry key changed: {text}");
+    std::env::remove_var("SWAP_TRAKT_A");
+    std::env::remove_var("SWAP_TRAKT_B");
+}

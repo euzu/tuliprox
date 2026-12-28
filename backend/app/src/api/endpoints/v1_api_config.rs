@@ -30,7 +30,7 @@ use shared::{
         permission::{Permission, PermissionSet},
         resolve_scan_directory_names_lenient, ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto,
         ConfigType, EventMessage, InputFetchMethod, LibraryDirectoryInfoDto, PlansConfigDto, PlaylistUpdateScopeDto,
-        SourcesConfigDto, XtreamLoginRequest,
+        ReverseProxyConfigDto, SourcesConfigDto, XtreamLoginRequest,
     },
     utils::{
         parse_provider_scheme_url_parts, HEADER_CONFIG_API_PROXY_REVISION, HEADER_CONFIG_MAIN_REVISION,
@@ -786,10 +786,16 @@ fn restore_checked_field_refs(prepared: &mut ConfigDto, written: &ConfigDto) {
                 }
             } else {
                 for entry in entries.iter_mut() {
-                    if let Some(written_entry) = written_entries
+                    let Some(want) = shared::model::canonical_trusted_proxy(entry.trim()) else { continue };
+                    let found = written_entries
                         .iter()
-                        .find(|candidate| tuliprox_core::utils::resolve_env_var(candidate).trim() == entry.trim())
-                    {
+                        .filter(|candidate| candidate.contains("${env:"))
+                        .chain(written_entries.iter())
+                        .find(|candidate| {
+                            shared::model::canonical_trusted_proxy(&tuliprox_core::utils::resolve_env_var(candidate))
+                                .is_some_and(|canonical| canonical == want)
+                        });
+                    if let Some(written_entry) = found {
                         entry.clone_from(written_entry);
                     }
                 }
@@ -812,49 +818,45 @@ fn restore_checked_field_refs(prepared: &mut ConfigDto, written: &ConfigDto) {
     }
 }
 
-/// The host of a resolved proxy url, for error texts that name only
-/// scheme, host and port.
-fn proxy_url_host(resolved: &str) -> Option<String> {
-    url::Url::parse(resolved.trim()).ok().and_then(|url| url.host_str().map(str::to_string))
-}
-
-/// The checked fields that hold a reference, with the resolved text.
-/// The error answer names the field only when its resolved text ended
-/// up in the prepare error, so no resolved secret reaches the answer.
-/// A proxy url error holds only scheme, host and port, so for the two
-/// url fields the host of the parsed resolved url counts as a match.
-fn checked_ref_field(cfg: &ConfigDto, error_text: &str) -> Option<&'static str> {
-    let mut fields: Vec<(&'static str, String, bool)> = Vec::new();
-    if let Some(reverse_proxy) = cfg.reverse_proxy.as_ref() {
-        fields.push(("reverse_proxy.rewrite_secret", reverse_proxy.rewrite_secret.clone(), false));
-        if let Some(trusted) = reverse_proxy.trusted_proxies.as_ref() {
-            for entry in trusted {
-                fields.push(("reverse_proxy.trusted_proxies", entry.clone(), false));
+/// The first checked part with a reference that fails when prepared alone.
+fn checked_ref_field(cfg: &ConfigDto) -> Option<&'static str> {
+    let mut parts: Vec<(&'static str, ConfigDto)> = Vec::new();
+    let mut push_reverse = |name: &'static str, checked: ReverseProxyConfigDto| {
+        parts.push((name, ConfigDto { reverse_proxy: Some(checked), ..Default::default() }));
+    };
+    if let Some(reverse) = cfg.reverse_proxy.as_ref() {
+        if reverse.rewrite_secret.contains("${env:") {
+            let checked = ReverseProxyConfigDto {
+                resource_rewrite_disabled: reverse.resource_rewrite_disabled,
+                rewrite_secret: tuliprox_core::utils::resolve_env_var(&reverse.rewrite_secret),
+                ..Default::default()
+            };
+            push_reverse("reverse_proxy.rewrite_secret", checked);
+        }
+        if let Some(trusted) = reverse.trusted_proxies.as_ref() {
+            for entry in trusted.iter().filter(|entry| entry.contains("${env:")) {
+                let checked = ReverseProxyConfigDto {
+                    rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+                    trusted_proxies: Some(vec![tuliprox_core::utils::resolve_env_var(entry)]),
+                    ..Default::default()
+                };
+                push_reverse("reverse_proxy.trusted_proxies", checked);
             }
         }
     }
-    if let Some(proxy) = cfg.proxy.as_ref() {
-        fields.push(("proxy.url", proxy.url.clone(), true));
+    if let Some(proxy) = cfg.proxy.as_ref().filter(|proxy| proxy.url.contains("${env:")) {
+        let mut proxy = proxy.clone();
+        proxy.url = tuliprox_core::utils::resolve_env_var(&proxy.url);
+        parts.push(("proxy.url", ConfigDto { proxy: Some(proxy), ..Default::default() }));
     }
     if let Some(proxies) = cfg.proxies.as_ref() {
-        for proxy in proxies {
-            if let Some(url) = proxy.url.as_ref() {
-                fields.push(("proxies.url", url.clone(), true));
-            }
+        for named in proxies.iter().filter(|proxy| proxy.url.as_deref().is_some_and(|url| url.contains("${env:"))) {
+            let mut named = named.clone();
+            named.url = named.url.as_deref().map(tuliprox_core::utils::resolve_env_var);
+            parts.push(("proxies.url", ConfigDto { proxies: Some(vec![named]), ..Default::default() }));
         }
     }
-    fields
-        .iter()
-        .find(|(_, text, is_url)| {
-            text.contains("${env:") && {
-                let resolved = tuliprox_core::utils::resolve_env_var(text);
-                let resolved = resolved.trim();
-                !resolved.is_empty()
-                    && (error_text.contains(resolved)
-                        || (*is_url && proxy_url_host(resolved).is_some_and(|host| error_text.contains(&host))))
-            }
-        })
-        .map(|(name, _, _)| *name)
+    parts.iter_mut().find_map(|(name, part)| part.prepare(false).is_err().then_some(*name))
 }
 
 fn is_env_reference(text: &str) -> bool {
@@ -1221,7 +1223,7 @@ async fn save_config_main(
     resolve_checked_field_refs(&mut validation_cfg);
     if let Err(err) = validation_cfg.prepare(false) {
         let error_text = err.to_string();
-        let answer = checked_ref_field(&cfg, &error_text)
+        let answer = checked_ref_field(&cfg)
             .map_or(error_text, |field| format!("The value behind the reference in {field} is not valid"));
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": answer}))).into_response();
     }
@@ -5979,6 +5981,64 @@ mod tests {
         assert!(!body.contains("internal-proxy.corp"), "resolved host in answer: {body}");
         assert!(!body.contains("secret"), "resolved secret in answer: {body}");
         std::env::remove_var("TPHQ21_PROXY");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_for_an_opaque_proxy_reference_holds_no_scheme() {
+        std::env::set_var("OPAQUE_PROXY_URL", "sensitivecredential:opaque");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["proxy"] = serde_json::json!({"url": "${env:OPAQUE_PROXY_URL}"});
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("proxy.url"), "field name missing: {body}");
+        assert!(!body.contains("sensitivecredential"), "resolved scheme in answer: {body}");
+        assert!(!body.contains("opaque"), "resolved text in answer: {body}");
+        std::env::remove_var("OPAQUE_PROXY_URL");
+    }
+
+    #[tokio::test]
+    async fn save_config_error_without_reference_next_to_a_valid_reference_keeps_its_text() {
+        std::env::set_var("VALID_TRUSTED_PROXY", "10.0.0.0/8");
+        let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\nreverse_proxy:\n  rewrite_secret: 00112233445566778899aabbccddeeff\n  geoip:\n    enabled: false\n";
+        let (_temp, config_file, app) = checked_fields_app(yaml).await;
+        let (status, body) = post_config_main(&app, &config_file, &|config| {
+            config["reverse_proxy"]["rewrite_secret"] = serde_json::json!("abc");
+            config["reverse_proxy"]["trusted_proxies"] = serde_json::json!(["${env:VALID_TRUSTED_PROXY}"]);
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Hex string must be exactly 32 characters"), "own error text missing: {body}");
+        assert!(!body.contains("The value behind the reference"), "valid reference named: {body}");
+        std::env::remove_var("VALID_TRUSTED_PROXY");
+    }
+
+    #[test]
+    fn restore_checked_field_refs_prefers_a_reference_over_the_same_literal() {
+        use shared::model::ReverseProxyConfigDto;
+        std::env::set_var("CANON_TRUSTED_PROXY", "10.0.0.2");
+        let mut prepared = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                trusted_proxies: Some(vec!["10.0.0.2/32".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let written = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                trusted_proxies: Some(vec!["${env:CANON_TRUSTED_PROXY}".to_string(), "10.0.0.2".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::restore_checked_field_refs(&mut prepared, &written);
+        assert_eq!(
+            prepared.reverse_proxy.expect("reverse proxy").trusted_proxies,
+            Some(vec!["${env:CANON_TRUSTED_PROXY}".to_string()])
+        );
+        std::env::remove_var("CANON_TRUSTED_PROXY");
     }
 
     #[tokio::test]
