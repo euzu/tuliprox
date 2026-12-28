@@ -182,7 +182,7 @@ pub(super) async fn evaluate_active_terminal_leases_for_reevaluation(
             proxy_session_id,
             lease,
             now_ms,
-            HlsTerminalDecisionPurpose::OrdinaryCutover,
+            HlsTerminalDecisionPurpose::OwnerReevaluation,
         )
         .await;
         match detailed.resolution {

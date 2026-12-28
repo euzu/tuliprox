@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: an HLS stream no longer ends right after a failover when the new group member needs a moment for its first
+  segments. Tuliprox now waits for them, at most 15 seconds.
 - **Web UI saves keep `${env:VAR}` references in `config.yml` and `source.yml`.** Saving used to write the resolved
   values back, so a secret that the file held as a reference landed in plain text. An unchanged value now keeps its
   reference as written; a changed value is written as entered. A reference typed into a field is quoted when its

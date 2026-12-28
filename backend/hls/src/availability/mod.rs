@@ -431,6 +431,8 @@ pub(super) struct HlsDetailedTerminalResolution {
 pub(super) enum HlsTerminalDecisionPurpose {
     OrdinaryCutover,
     AutonomousOwnerFailureFallback,
+    /// The reevaluation owner already enforced the handoff deferral bound.
+    OwnerReevaluation,
 }
 
 impl HlsDetailedTerminalResolution {

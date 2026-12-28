@@ -393,18 +393,26 @@ pub(crate) async fn evaluate_post_refresh_terminal_attempt(
         return HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: false };
     }
     cycle.awaiting_evidence = false;
-    let (handoff_pending, policy_runtime) = {
+    let (handoff_pending, first_window_filling, policy_runtime) = {
         let guard = session.read().await;
         let handoff_pending =
             guard.origin_account_runtime.as_ref().is_some_and(|runtime| runtime.member_handoff_pending());
+        let first_window_filling = guard.handoff_first_window_filling(now_ms);
         let policy_runtime = guard
             .origin_account_runtime
             .as_ref()
             .filter(|runtime| runtime.member_health_policy(&guard).is_some())
             .cloned();
-        (handoff_pending, policy_runtime)
+        (handoff_pending, first_window_filling, policy_runtime)
     };
     if handoff_pending {
+        let defer_until_ms = *cycle
+            .handoff_defer_until_ms
+            .get_or_insert_with(|| now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS));
+        if now_ms < defer_until_ms {
+            return defer_post_refresh_terminal_for_handoff(owner_key, cycle, defer_until_ms, now_ms);
+        }
+    } else if first_window_filling {
         let defer_until_ms = *cycle
             .handoff_defer_until_ms
             .get_or_insert_with(|| now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS));
@@ -634,7 +642,9 @@ pub(super) async fn continues_member_handoff(
     if prior_owner_key.session_incarnation != owner_key.session_incarnation {
         return false;
     }
-    session.read().await.origin_account_runtime.as_ref().is_some_and(|runtime| runtime.member_handoff_pending())
+    let guard = session.read().await;
+    guard.origin_account_runtime.as_ref().is_some_and(|runtime| runtime.member_handoff_pending())
+        || guard.handoff_first_window_filling(tuliprox_core::utils::current_time_millis())
 }
 
 async fn run_hls_availability_reevaluation(

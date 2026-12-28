@@ -375,7 +375,12 @@ pub(crate) async fn commit_terminal_tail_if_lease_reserve_requires_cutover_detai
         });
     };
     let state = snapshot_lease_cutover_state(session, lease, manifest, now_ms).await;
-    if state.capacity_recovery_blocks_ready_timeline && matches!(purpose, HlsTerminalDecisionPurpose::OrdinaryCutover) {
+    if state.capacity_recovery_blocks_ready_timeline
+        && matches!(
+            purpose,
+            HlsTerminalDecisionPurpose::OrdinaryCutover | HlsTerminalDecisionPurpose::OwnerReevaluation
+        )
+    {
         return HlsDetailedTerminalResolution::resolved(HlsTerminalResolution::LiveAllowed);
     }
     let evaluation = evaluate_lease_terminal_cutover(ctx, lease, manifest, &state, now_ms);
@@ -400,6 +405,15 @@ pub(crate) async fn commit_terminal_tail_if_lease_reserve_requires_cutover_detai
         }
     }
     let may_publish = evaluation.origin_path_degraded && evaluation.reserve.is_exhausted();
+    if may_publish
+        && !matches!(purpose, HlsTerminalDecisionPurpose::OwnerReevaluation)
+        && session.read().await.handoff_first_window_filling(now_ms)
+    {
+        return HlsDetailedTerminalResolution::with_deadline(
+            HlsTerminalResolution::LiveAllowed,
+            evaluation.safe_deadline,
+        );
+    }
     let decision_context = HlsLeaseTerminalDecisionContext {
         ctx,
         session,

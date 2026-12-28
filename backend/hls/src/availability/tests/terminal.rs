@@ -594,6 +594,264 @@ async fn post_refresh_terminal_committed_at_defer_bound_despite_pending_handoff(
     );
 }
 
+/// Installs the state right after a member switch completed: the new binding is
+/// installed, the origin work generation moved, and the first window of the new
+/// member has not rendered yet. Segment states are left to the caller.
+async fn install_switched_new_member(fixture: &PostRefreshTerminalFixture) {
+    let runtime = crate::member_health::test_support::RecordingMemberRuntime::new(Some(
+        crate::member_health::test_support::RecordingMemberRuntime::default_policy(),
+    ));
+    runtime.set_member_handoff_pending(false);
+    let mut session = fixture.session.write().await;
+    let mut binding = crate::HlsOriginAccountBinding::new(
+        Arc::from("input-b"),
+        Arc::from("account-b"),
+        &fixture.proxy_session_id,
+        fixture.now_ms,
+    );
+    binding.generation = 7;
+    session.replace_origin_account_binding(Some(binding));
+    session.activity.origin_work_generation = session.activity.origin_work_generation.saturating_add(1);
+    session.origin_account_manifest_pending = Some(7);
+    session.mark_pending_origin_epoch_handoff_discontinuity(0);
+    session.origin_account_runtime = Some(runtime);
+}
+
+fn new_member_fetch_ref(seq: u64) -> crate::OriginSegmentFetchRef {
+    crate::OriginSegmentFetchRef {
+        resolved_origin_url: format!("http://origin.example/new/{seq}.ts"),
+        byte_range: None,
+        valid_until_ms: None,
+    }
+}
+
+async fn attempt_post_refresh_terminal(
+    fixture: &PostRefreshTerminalFixture,
+    cycle: &mut HlsAvailabilityReevaluationCycle,
+    now_ms: u64,
+) -> HlsTerminalReevaluationDecision {
+    let owner_key = fixture
+        .ctx
+        .hls_proxy
+        .availability_reevaluation_owner_key(&fixture.session, &fixture.proxy_session_id)
+        .await
+        .expect("owner key");
+    let ownership = crate::availability_reevaluation::HlsAvailabilityReevaluationOwnership::for_test(
+        fixture.ctx.hls_proxy.availability_reevaluations(),
+        fixture.proxy_session_id.clone(),
+    );
+    evaluate_post_refresh_terminal_attempt(
+        &fixture.ctx,
+        &fixture.session,
+        &owner_key,
+        &ownership,
+        HlsAvailabilityReevaluationMode::PostRefresh(
+            crate::refresh::HlsPostRefreshAvailabilityReason::RetryableManifestFailure,
+        ),
+        cycle,
+        now_ms,
+    )
+    .await
+}
+
+async fn fixture_lease_mode(fixture: &PostRefreshTerminalFixture, now_ms: u64) -> HlsLeasePlaybackMode {
+    fixture
+        .ctx
+        .hls_proxy
+        .access_lease_response_snapshot(&fixture.lease_id, &fixture.proxy_session_id, now_ms)
+        .await
+        .expect("fixture lease remains stored")
+        .playback_mode
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_refresh_terminal_deferred_until_new_member_first_window_renders() {
+    let fixture = post_refresh_terminal_fixture("post-refresh-defer-new-window", true).await;
+    install_switched_new_member(&fixture).await;
+    {
+        let mut session = fixture.session.write().await;
+        for seq in [0_u64, 1, 2] {
+            let segment = session.segments.get_mut(&seq).expect("fixture segment");
+            segment.origin_fetch_ref = Some(new_member_fetch_ref(seq));
+            segment.status = SegmentCacheStatus::Fetching {
+                priority: SegmentFetchPriority::RenderWindow,
+                started_at_ms: fixture.now_ms,
+                gateway_timeout: false,
+            };
+        }
+        session.active_segment_fetches = 3;
+    }
+    let bound_ms = fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS;
+    let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
+    cycle.handoff_defer_until_ms = Some(bound_ms);
+
+    // The next attempt runs while the first window of the new member is still
+    // fetching: the terminal must not commit and the bound must not move.
+    let attempt_ms = fixture.now_ms + 2_000;
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, attempt_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(cycle.handoff_defer_until_ms, Some(bound_ms));
+    assert_eq!(fixture_lease_mode(&fixture, attempt_ms).await, HlsLeasePlaybackMode::Live);
+
+    // The new member window renders: ready media plus one fetch still on the way
+    // for a successor segment, with the recovered origin path of the new manifest.
+    let rendered_ms = fixture.now_ms + 3_000;
+    {
+        let mut session = fixture.session.write().await;
+        for seq in [0_u64, 1, 2] {
+            let segment = session.segments.get_mut(&seq).expect("fixture segment");
+            segment.status = SegmentCacheStatus::Ready { content_length: 1, ready_at_ms: rendered_ms };
+        }
+        let mut template = session.segments[&2].clone();
+        for seq in [3_u64, 4] {
+            template.proxy_seq = seq;
+            template.cache_key = SegmentCacheKey::new(fixture.proxy_session_id.clone(), seq, "ts");
+            template.origin_key.host_local_sequence = seq;
+            template.origin_key.host_local_index = u32::try_from(seq).unwrap_or(u32::MAX);
+            template.media_start_ms = 12_000 * seq;
+            template.status = SegmentCacheStatus::Ready { content_length: 1, ready_at_ms: rendered_ms };
+            session.segments.insert(seq, template.clone());
+        }
+        template.proxy_seq = 5;
+        template.cache_key = SegmentCacheKey::new(fixture.proxy_session_id.clone(), 5, "ts");
+        template.origin_key.host_local_sequence = 5;
+        template.origin_key.host_local_index = 5;
+        template.media_start_ms = 60_000;
+        template.origin_fetch_ref = Some(new_member_fetch_ref(5));
+        template.status = SegmentCacheStatus::Fetching {
+            priority: SegmentFetchPriority::RenderWindow,
+            started_at_ms: rendered_ms,
+            gateway_timeout: false,
+        };
+        session.segments.insert(5, template);
+        session.active_segment_fetches = 1;
+        session.origin_control.path_condition = HlsOriginPathCondition::ProgressExpected;
+        session.origin_account_manifest_pending = None;
+        let rendered = session.render_and_store_manifest(rendered_ms).expect("new member window renders");
+        assert_eq!(rendered.segment_proxy_seqs, [0, 1, 2]);
+    }
+
+    // The renderable window ends the deferral: the normal evaluation runs and
+    // keeps the lease live instead of committing the terminal tail.
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, rendered_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(fixture_lease_mode(&fixture, rendered_ms).await, HlsLeasePlaybackMode::Live);
+    let deadline = cycle.live_reserve_deadline.expect("normal evaluation reserve deadline");
+    assert_ne!(deadline.latest_safe_terminal_commit_at_ms, bound_ms);
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_refresh_terminal_committed_at_bound_while_new_member_delivers_nothing() {
+    let fixture = post_refresh_terminal_fixture("post-refresh-new-member-silent", true).await;
+    install_switched_new_member(&fixture).await;
+    {
+        // Segment 0 stays ready as the terminal base; the window successors
+        // of the new member never arrive.
+        let mut session = fixture.session.write().await;
+        for seq in [1_u64, 2] {
+            let segment = session.segments.get_mut(&seq).expect("fixture segment");
+            segment.origin_fetch_ref = Some(new_member_fetch_ref(seq));
+            segment.status = SegmentCacheStatus::Fetching {
+                priority: SegmentFetchPriority::RenderWindow,
+                started_at_ms: fixture.now_ms,
+                gateway_timeout: false,
+            };
+        }
+        session.active_segment_fetches = 2;
+    }
+    let bound_ms = fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS;
+    let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
+    cycle.handoff_defer_until_ms = Some(bound_ms);
+
+    let before_bound_ms = bound_ms - 1;
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, before_bound_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(cycle.handoff_defer_until_ms, Some(bound_ms));
+    assert_eq!(fixture_lease_mode(&fixture, before_bound_ms).await, HlsLeasePlaybackMode::Live);
+
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, bound_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Stop);
+    assert!(matches!(fixture_lease_mode(&fixture, bound_ms).await, HlsLeasePlaybackMode::TerminalTail(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_refresh_terminal_committed_promptly_when_new_member_work_is_gone() {
+    let fixture = post_refresh_terminal_fixture("post-refresh-new-member-gone", true).await;
+    install_switched_new_member(&fixture).await;
+    {
+        let mut session = fixture.session.write().await;
+        for seq in [1_u64, 2] {
+            let segment = session.segments.get_mut(&seq).expect("fixture segment");
+            segment.origin_fetch_ref = Some(new_member_fetch_ref(seq));
+            segment.status = SegmentCacheStatus::FailedPermanent {
+                failed_at_ms: fixture.now_ms,
+                status: Some(reqwest::StatusCode::NOT_FOUND),
+            };
+        }
+        // Leftover fetches of the old member keep the plain counter non-zero;
+        // their cleared fetch references must not count as work on the way.
+        let mut template = session.segments[&0].clone();
+        for seq in [90_u64, 91] {
+            template.proxy_seq = seq;
+            template.cache_key = SegmentCacheKey::new(fixture.proxy_session_id.clone(), seq, "ts");
+            template.origin_key.host_local_sequence = seq;
+            template.origin_key.host_local_index = u32::try_from(seq).unwrap_or(u32::MAX);
+            template.origin_fetch_ref = None;
+            template.status = SegmentCacheStatus::Fetching {
+                priority: SegmentFetchPriority::Prefetch,
+                started_at_ms: fixture.now_ms,
+                gateway_timeout: false,
+            };
+            session.segments.insert(seq, template.clone());
+        }
+        session.active_segment_fetches = 2;
+    }
+    let bound_ms = fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS;
+    let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
+    cycle.handoff_defer_until_ms = Some(bound_ms);
+
+    let attempt_ms = fixture.now_ms + 2_000;
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, attempt_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Stop);
+    assert!(matches!(fixture_lease_mode(&fixture, attempt_ms).await, HlsLeasePlaybackMode::TerminalTail(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_terminal_decision_deferred_while_new_member_filling() {
+    let fixture = post_refresh_terminal_fixture("client-decision-new-member", true).await;
+    install_switched_new_member(&fixture).await;
+    {
+        let mut session = fixture.session.write().await;
+        for seq in [0_u64, 1, 2] {
+            let segment = session.segments.get_mut(&seq).expect("fixture segment");
+            segment.origin_fetch_ref = Some(new_member_fetch_ref(seq));
+            segment.status = SegmentCacheStatus::Fetching {
+                priority: SegmentFetchPriority::RenderWindow,
+                started_at_ms: fixture.now_ms,
+                gateway_timeout: false,
+            };
+        }
+        session.active_segment_fetches = 3;
+    }
+    let attempt_ms = fixture.now_ms + 2_000;
+    let lease = fixture
+        .ctx
+        .hls_proxy
+        .access_lease_response_snapshot(&fixture.lease_id, &fixture.proxy_session_id, attempt_ms)
+        .await
+        .expect("live fixture lease");
+    let resolution = commit_terminal_tail_if_lease_reserve_requires_cutover(
+        &fixture.ctx,
+        &fixture.session,
+        &fixture.proxy_session_id,
+        &lease,
+        attempt_ms,
+    )
+    .await;
+    assert_eq!(resolution, HlsTerminalResolution::LiveAllowed);
+    assert_eq!(fixture_lease_mode(&fixture, attempt_ms).await, HlsLeasePlaybackMode::Live);
+}
+
 #[tokio::test]
 async fn post_refresh_terminal_commits_without_runtime() {
     let fixture = post_refresh_terminal_fixture("post-refresh-defer-no-runtime", true).await;

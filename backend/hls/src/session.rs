@@ -661,6 +661,72 @@ impl HlsSession {
             && !self.is_gc_marked_for_removal()
     }
 
+    /// Whether the bound member switched and its first window is still being
+    /// filled by work of the current origin generation. A handoff clears the
+    /// fetch references of non-ready objects and demotes queued work, so
+    /// fetching or queued entries that carry a reference belong to the current
+    /// generation. The manifest marker is tied to the binding generation.
+    pub(crate) fn handoff_first_window_filling(&self, now_ms: u64) -> bool {
+        let Some(binding) = self.origin_account_binding.as_ref() else { return false };
+        if !binding.is_active() || !self.handoff_first_window_open(binding.generation) {
+            return false;
+        }
+        !self.handoff_window_renderable(now_ms, binding.generation) && self.handoff_work_on_way()
+    }
+
+    fn handoff_first_window_open(&self, binding_generation: u64) -> bool {
+        self.origin_account_manifest_pending == Some(binding_generation)
+            || self.pending_origin_epoch_handoff
+            || self.fresh_manifest_commit_required == Some(crate::HlsFreshManifestRequiredReason::ProvisioningHandoff)
+            || self
+                .live_window_origin_work_generation
+                .is_some_and(|generation| generation != self.activity.origin_work_generation)
+    }
+
+    fn handoff_window_renderable(&self, now_ms: u64, binding_generation: u64) -> bool {
+        if let Some(startup) = self.startup.as_ref() {
+            let head_ready = startup.revisions.values().any(|guard| {
+                let revision = guard.revision();
+                revision.origin_binding_is_current(self) && revision.is_startup_head_ready(startup.config.mode)
+            });
+            if head_ready {
+                return true;
+            }
+        }
+        // A usable window proves media of the current binding only after its
+        // manifest was accepted and no stale live window is published.
+        self.origin_account_manifest_pending != Some(binding_generation)
+            && self
+                .live_window_origin_work_generation
+                .is_none_or(|generation| generation == self.activity.origin_work_generation)
+            && self.has_usable_start_window(now_ms)
+    }
+
+    fn handoff_work_on_way(&self) -> bool {
+        if self.origin_refresh.in_flight {
+            return true;
+        }
+        let segment_fetching = self.active_segment_fetches > 0
+            && self.segments.values().any(|entry| {
+                matches!(entry.status, SegmentCacheStatus::Fetching { .. }) && entry.origin_fetch_ref.is_some()
+            });
+        let startup_fetching = self.startup.as_ref().is_some_and(|startup| {
+            startup.revisions.values().any(|guard| {
+                let revision = guard.revision();
+                revision.origin_binding_is_current(self)
+                    && matches!(revision.state(), super::SegmentRevisionState::Pending)
+            })
+        });
+        let map_fetching = self.active_map_fetches > 0
+            && self
+                .maps
+                .values()
+                .any(|map| matches!(map.status, MapCacheStatus::Fetching { .. }) && map.origin_fetch_ref.is_some());
+        let queued = self.segments.values().any(|entry| matches!(entry.status, SegmentCacheStatus::Queued { .. }))
+            || self.maps.values().any(|map| matches!(map.status, MapCacheStatus::Queued { .. }));
+        segment_fetching || startup_fetching || map_fetching || queued
+    }
+
     /// Begins a new logical start only after the caller has admitted its account.
     /// Ordinary binding replacement and manifest polling retain the old anchor.
     pub fn restart_admitted_origin_account(&mut self, binding: HlsOriginAccountBinding) {
