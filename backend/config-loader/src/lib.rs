@@ -1283,6 +1283,14 @@ pub async fn write_config_text_file_without_backup(
     replace_with_temp_file(&path, &tmp_path, content).await
 }
 
+pub(crate) async fn file_is_writable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path).await else { return false };
+    if metadata.permissions().readonly() {
+        return false;
+    }
+    fs::OpenOptions::new().write(true).open(path).await.is_ok()
+}
+
 /// Atomically writes raw text content to a config file with backup.
 ///
 /// Returns `Ok(true)` when the file was written, `Ok(false)` when the content was

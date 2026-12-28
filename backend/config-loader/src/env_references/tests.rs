@@ -731,3 +731,62 @@ async fn a_plans_save_keeps_the_references_of_unchanged_values() {
         std::env::remove_var(name);
     }
 }
+
+#[tokio::test]
+async fn unchanged_literal_in_source_wins_over_other_source_reference() {
+    std::env::set_var("LIT_VS_REF_TRAKT", "shared-trakt-secret");
+    let yaml = two_trakt_sources_yaml("shared-trakt-secret", "${env:LIT_VS_REF_TRAKT}");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "source.yml", &yaml).await;
+    let mut wanted = resolved_trakt_sources(&yaml);
+    wanted.sources[0].targets[0].filter.processing = Some("Group = \"Movies\"".to_string());
+    crate::save_sources_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted, None)
+        .await
+        .expect("save");
+    let text = tokio::fs::read_to_string(&file).await.expect("saved file");
+    let saved: Value = shared::utils::yaml_from_reader(text.as_bytes()).expect("parse saved");
+    assert_eq!(
+        saved["sources"][0]["targets"][0]["curation"]["trakt"]["api"]["api_key"], "shared-trakt-secret",
+        "other source reference overwrote unchanged literal: {text}"
+    );
+    assert_eq!(
+        saved["sources"][1]["targets"][0]["curation"]["trakt"]["api"]["api_key"], "${env:LIT_VS_REF_TRAKT}",
+        "other source lost its reference: {text}"
+    );
+    std::env::remove_var("LIT_VS_REF_TRAKT");
+}
+
+#[tokio::test]
+async fn block_scalar_on_first_key_of_list_item_indents_under_the_key() {
+    std::env::set_var("TP_FIRST_KEY_BLOCK", "gold");
+    let yaml = "plans:\n  - name: |-\n      ${env:TP_FIRST_KEY_BLOCK}\n    max_connections: 2\n";
+    let text = save_edited_plans(yaml, |plans| {
+        plans.plans[0].max_connections = 5;
+    })
+    .await;
+    let resolved_text = tuliprox_core::utils::resolve_env_var(&text);
+    let parsed: Value = shared::utils::yaml_from_reader(resolved_text.as_bytes()).expect("parse saved yaml");
+    assert_eq!(parsed["plans"][0]["name"], Value::String("gold".to_string()), "{text}");
+    assert_eq!(parsed["plans"][0]["max_connections"], Value::Number(5.into()), "{text}");
+    std::env::remove_var("TP_FIRST_KEY_BLOCK");
+}
+
+#[tokio::test]
+async fn unrelated_block_scalar_elsewhere_does_not_change_reference_quotes() {
+    std::env::set_var("TP_UNRELATED_BLOCK_TOKEN", "123456");
+    let yaml = "api:\n  host: 127.0.0.1\n  port: 8901\ndefault_user_agent: |-\n  Mozilla/5.0\nplugins:\n  plugins:\n    - id: demo-plugin\n      settings:\n        token: \"${env:TP_UNRELATED_BLOCK_TOKEN}\"\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_file(&dir, "config.yml", yaml).await;
+    let resolved_text = tuliprox_core::utils::resolve_env_var(yaml);
+    let mut wanted: ConfigDto = shared::utils::yaml_from_reader(resolved_text.as_bytes()).expect("wanted dto");
+    wanted.prepare(false).expect("prepare");
+    crate::save_main_config(&file.to_string_lossy(), &dir.path().join("backup").to_string_lossy(), &wanted)
+        .await
+        .expect("save");
+    let text = tokio::fs::read_to_string(&file).await.expect("saved file");
+    assert!(
+        text.contains("token: \"${env:TP_UNRELATED_BLOCK_TOKEN}\""),
+        "unrelated block scalar changed token quotes: {text}"
+    );
+    std::env::remove_var("TP_UNRELATED_BLOCK_TOKEN");
+}
