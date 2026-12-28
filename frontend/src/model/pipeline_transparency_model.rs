@@ -469,7 +469,7 @@ mod tests {
                 connection_context: connection,
                 run_id: "new-m3u".into(),
                 input_ids: vec![27],
-                refresh_policy: InputRefreshPolicy::NORMAL,
+                refresh_policy: Some(InputRefreshPolicy::NORMAL),
             }),
         );
         assert_eq!(project(&queued).overall_state, InputUpdateCardStatus::Queued);
@@ -735,7 +735,7 @@ mod tests {
                     connection_context: connection,
                     run_id: "current".into(),
                     input_ids: vec![7],
-                    refresh_policy: InputRefreshPolicy::REFRESH,
+                    refresh_policy: Some(InputRefreshPolicy::REFRESH),
                 }),
             );
             for expected in
@@ -831,7 +831,7 @@ mod tests {
                 connection_context: connection,
                 run_id: run.into(),
                 input_ids: vec![17],
-                refresh_policy: InputRefreshPolicy::NORMAL,
+                refresh_policy: Some(InputRefreshPolicy::NORMAL),
             })
         };
         let progress =
@@ -1011,7 +1011,7 @@ mod tests {
                 connection_context: connection,
                 run_id: "run-stable".into(),
                 input_ids: vec![7],
-                refresh_policy: InputRefreshPolicy::FORCE,
+                refresh_policy: Some(InputRefreshPolicy::FORCE),
             }))
             .reduce(PlaylistUpdateCardStatusAction::Progress {
                 connection_context: connection,
@@ -1371,7 +1371,7 @@ mod tests {
                 connection_context: connection,
                 run_id: "new-run".into(),
                 input_ids: vec![7],
-                refresh_policy: InputRefreshPolicy::NORMAL,
+                refresh_policy: Some(InputRefreshPolicy::NORMAL),
             }),
         );
 
@@ -1742,7 +1742,7 @@ mod tests {
                 connection_context: connection,
                 run_id: "partial-run".into(),
                 input_ids: vec![7],
-                refresh_policy: InputRefreshPolicy::NORMAL,
+                refresh_policy: Some(InputRefreshPolicy::NORMAL),
             }))
             .reduce(PlaylistUpdateCardStatusAction::Progress {
                 connection_context: connection,
@@ -1787,7 +1787,7 @@ mod tests {
             connection_context: connection,
             run_id: "force-run".into(),
             input_ids: vec![7],
-            refresh_policy: InputRefreshPolicy::FORCE,
+            refresh_policy: Some(InputRefreshPolicy::FORCE),
         }));
         let queued_views =
             build_input_update_run_views(&sources, &cards, &statuses, &PlaylistUpdateStatusDto::default());

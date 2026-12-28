@@ -127,8 +127,10 @@ enum InputUpdateCardAction {
     SelectAll(Vec<u16>),
     SelectPolicy(InputRefreshPolicy),
     SetReplacement(bool),
-    SyncPolicy(InputUpdateCapabilities),
-    SyncTargets(Vec<InputUpdateCardTarget>),
+    SyncModel {
+        capabilities: InputUpdateCapabilities,
+        targets: Vec<InputUpdateCardTarget>,
+    },
     BeginSubmission(WebSocketConnectionContext),
     CancelSubmission(WebSocketConnectionContext),
     ConnectionChanged,
@@ -147,6 +149,21 @@ fn target_selection_state(selected_target_ids: &[u16], target_ids: &[u16]) -> Ta
         0 => TargetSelectionState::Empty,
         count if count == target_ids.len() => TargetSelectionState::All,
         _ => TargetSelectionState::Mixed,
+    }
+}
+
+fn sync_model_action(
+    state: &InputUpdateCardInteractionState,
+    capabilities: InputUpdateCapabilities,
+    targets: &[InputUpdateCardTarget],
+) -> Option<InputUpdateCardAction> {
+    if state.capabilities != capabilities
+        || state.targets != targets
+        || state.controls.policy != state.policy_for_capabilities(capabilities)
+    {
+        Some(InputUpdateCardAction::SyncModel { capabilities, targets: targets.to_vec() })
+    } else {
+        None
     }
 }
 
@@ -184,34 +201,31 @@ fn reduce_input_update_card_state(
                 state.controls.policy = policy;
             }
         }
-        InputUpdateCardAction::SyncPolicy(capabilities) => {
+        InputUpdateCardAction::SyncModel { capabilities, targets } => {
             state.capabilities = capabilities;
             state.controls.policy = state.policy_for_capabilities(capabilities);
             state.controls.replace_target_contents = false;
-            if capabilities == InputUpdateCapabilities::Disabled {
+            if state.targets == targets {
                 state.controls.selected_target_ids.retain(|id| {
-                    state
-                        .targets
+                    targets
                         .iter()
                         .any(|target| target.id == *id && target_selectable_for_capabilities(capabilities, target))
                 });
+            } else {
+                let selected = &state.controls.selected_target_ids;
+                state.controls.selected_target_ids = targets
+                    .iter()
+                    .filter(|target| target_selectable_for_capabilities(capabilities, target))
+                    .filter(|target| {
+                        let mut old = state.targets.iter().filter(|previous| previous.name == target.name);
+                        old.next().is_some_and(|previous| selected.contains(&previous.id))
+                            && old.next().is_none()
+                            && targets.iter().filter(|other| other.name == target.name).count() == 1
+                    })
+                    .map(|target| target.id)
+                    .collect();
+                state.targets = targets;
             }
-        }
-        InputUpdateCardAction::SyncTargets(targets) => {
-            state.controls.replace_target_contents = false;
-            let selected = &state.controls.selected_target_ids;
-            state.controls.selected_target_ids = targets
-                .iter()
-                .filter(|target| target_selectable_for_capabilities(state.capabilities, target))
-                .filter(|target| {
-                    let mut old = state.targets.iter().filter(|previous| previous.name == target.name);
-                    old.next().is_some_and(|previous| selected.contains(&previous.id))
-                        && old.next().is_none()
-                        && targets.iter().filter(|other| other.name == target.name).count() == 1
-                })
-                .map(|target| target.id)
-                .collect();
-            state.targets = targets;
         }
         InputUpdateCardAction::BeginSubmission(connection_context) if !state.is_submitting() => {
             state.submitting_for = Some(connection_context);
@@ -1018,7 +1032,10 @@ fn input_content(
             <details class="tp__playlist-update-view__update-details">
                 <summary>{translate("MESSAGES.PLAYLIST_UPDATE.UPDATE_DETAILS")}</summary>
                 <div class="tp__playlist-update-view__update-details-body" tabindex="0" aria-label={translate("MESSAGES.PLAYLIST_UPDATE.UPDATE_DETAILS")}>
-                    if let Some(policy) = view.refresh_policy.filter(|_| capabilities != InputUpdateCapabilities::Rescan) {
+                    if let Some(policy) = view
+                        .refresh_policy
+                        .filter(|_| !matches!(capabilities, InputUpdateCapabilities::Rescan | InputUpdateCapabilities::Disabled))
+                    {
                         <dl class="tp__playlist-update-view__run-context">
                             {detail_row(
                                 translate("MESSAGES.PLAYLIST_UPDATE.MODE"),
@@ -1112,17 +1129,8 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
     let view = Rc::clone(&props.view);
     let state = use_reducer(|| InputUpdateCardInteractionState::from_model(&model));
     let pending_submission = use_mut_ref(|| None::<WebSocketConnectionContext>);
-    let targets_current = state.targets == model.targets;
+    let targets_current = state.targets == model.targets && state.capabilities == model.capabilities;
     let can_submit = props.can_submit && props.update_revision.is_some() && targets_current;
-    {
-        let state = state.clone();
-        use_effect_with(model.targets.clone(), move |targets| {
-            if state.targets != *targets {
-                state.dispatch(InputUpdateCardAction::SyncTargets(targets.clone()));
-            }
-            || ()
-        });
-    }
     let rebuilds_targets = model.capabilities.rebuilds_targets();
     let input_disabled = model.capabilities == InputUpdateCapabilities::Disabled;
     let show_actions = rebuilds_targets || input_disabled;
@@ -1146,10 +1154,10 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
     {
         let state = state.clone();
         use_effect_with(
-            (model.capabilities, state.controls.policy, state.is_submitting()),
-            move |(capabilities, _, _)| {
-                if state.controls.policy != state.policy_for_capabilities(*capabilities) {
-                    state.dispatch(InputUpdateCardAction::SyncPolicy(*capabilities));
+            (model.capabilities, model.targets.clone(), state.controls.policy, state.is_submitting()),
+            move |(capabilities, targets, _, _)| {
+                if let Some(action) = sync_model_action(&state, *capabilities, targets) {
+                    state.dispatch(action);
                 }
                 || ()
             },
@@ -1301,7 +1309,7 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                         connection_context,
                         run_id: run_id.clone(),
                         input_ids: vec![model.input_id],
-                        refresh_policy: request_policy,
+                        refresh_policy: model.capabilities.supports(request_policy).then_some(request_policy),
                     });
                 }
 
@@ -1609,6 +1617,14 @@ mod tests {
         action: InputUpdateCardAction,
     ) -> InputUpdateCardInteractionState {
         reduce_input_update_card_state(state, action)
+    }
+
+    fn sync_policy(
+        state: InputUpdateCardInteractionState,
+        capabilities: InputUpdateCapabilities,
+    ) -> InputUpdateCardInteractionState {
+        let targets = state.targets.clone();
+        reduce(state, InputUpdateCardAction::SyncModel { capabilities, targets })
     }
 
     const fn connection(socket_epoch: u64) -> WebSocketConnectionContext {
@@ -1965,14 +1981,11 @@ mod tests {
             );
             assert!(!can_start_update(&state, &model, true));
 
-            let synchronized = reduce(state, InputUpdateCardAction::SyncPolicy(model.capabilities));
+            let synchronized = sync_policy(state, model.capabilities);
             assert_eq!(synchronized.controls.policy, InputRefreshPolicy::NORMAL);
             assert_eq!(synchronized.controls.selected_target_ids, [2]);
             assert!(can_start_update(&synchronized, &model, true));
-            assert_eq!(
-                reduce(synchronized.clone(), InputUpdateCardAction::SyncPolicy(model.capabilities)),
-                synchronized
-            );
+            assert_eq!(sync_policy(synchronized.clone(), model.capabilities), synchronized);
         }
     }
 
@@ -1989,14 +2002,14 @@ mod tests {
             state.controls.policy = policy;
             let capabilities = reconfigured_card(input_type).capabilities;
             assert_eq!(state.policy_for_capabilities(capabilities), policy);
-            assert_eq!(reduce(state.clone(), InputUpdateCardAction::SyncPolicy(capabilities)), state);
+            assert_eq!(sync_policy(state.clone(), capabilities), state);
             let submitting = reduce(state.clone(), InputUpdateCardAction::BeginSubmission(connection(1)));
             assert_eq!(submitting.policy_for_capabilities(capabilities), policy);
-            assert_eq!(reduce(submitting.clone(), InputUpdateCardAction::SyncPolicy(capabilities)), submitting);
+            assert_eq!(sync_policy(submitting.clone(), capabilities), submitting);
         }
         // The fallback comes from the ordered capability list, not a hardcoded NORMAL/typematrix.
         let capabilities = InputUpdateCapabilities::Manual { policies: &[InputRefreshPolicy::REFRESH] };
-        let synchronized = reduce(state, InputUpdateCardAction::SyncPolicy(capabilities));
+        let synchronized = sync_policy(state, capabilities);
         assert_eq!(synchronized.controls.policy, InputRefreshPolicy::REFRESH);
         assert_eq!(synchronized.controls.selected_target_ids, [2]);
     }
@@ -2014,7 +2027,7 @@ mod tests {
                     state.submitting_for = submitting_for;
                     let request_snapshot = state.controls.clone();
                     assert_eq!(state.policy_for_capabilities(capabilities), InputRefreshPolicy::NORMAL);
-                    let synchronized = reduce(state.clone(), InputUpdateCardAction::SyncPolicy(capabilities));
+                    let synchronized = sync_policy(state.clone(), capabilities);
                     state.capabilities = capabilities;
                     state.controls.policy = InputRefreshPolicy::NORMAL;
                     state.controls.replace_target_contents = false;
@@ -2066,7 +2079,7 @@ mod tests {
             model.capabilities.description_key(visible_policy),
             "MESSAGES.PLAYLIST_UPDATE.CACHE_UPDATE_DESCRIPTION"
         );
-        let synchronized = reduce(submitting.clone(), InputUpdateCardAction::SyncPolicy(model.capabilities));
+        let synchronized = sync_policy(submitting.clone(), model.capabilities);
         let mut expected = submitting;
         expected.capabilities = model.capabilities;
         expected.controls.policy = InputRefreshPolicy::NORMAL;
@@ -2087,7 +2100,7 @@ mod tests {
             );
             assert!(!finished.is_submitting());
             assert_eq!(finished.policy_for_capabilities(model.capabilities), InputRefreshPolicy::NORMAL);
-            let finished = reduce(finished, InputUpdateCardAction::SyncPolicy(model.capabilities));
+            let finished = sync_policy(finished, model.capabilities);
             assert_eq!(finished.controls.policy, InputRefreshPolicy::NORMAL);
             assert_eq!(finished.controls.selected_target_ids, request_snapshot.selected_target_ids);
             assert_eq!(request_snapshot.policy, InputRefreshPolicy::FORCE);
@@ -2106,7 +2119,7 @@ mod tests {
             let reconnected = reduce(previous, InputUpdateCardAction::ConnectionChanged);
             let request_snapshot = reconnected.controls.clone();
             let submitting = reduce(reconnected, InputUpdateCardAction::BeginSubmission(connection(2)));
-            let synchronized = reduce(submitting, InputUpdateCardAction::SyncPolicy(capabilities));
+            let synchronized = sync_policy(submitting, capabilities);
             let expected_policy = if policy == InputRefreshPolicy::FORCE { InputRefreshPolicy::NORMAL } else { policy };
             assert_eq!(synchronized.controls.policy, expected_policy);
             assert_eq!(synchronized.submitting_for, Some(connection(2)));
@@ -2147,7 +2160,7 @@ mod tests {
                 let idle = reduce(synchronized.clone(), action);
                 assert!(!idle.is_submitting());
                 assert_eq!(idle.controls, synchronized.controls);
-                assert_eq!(reduce(idle.clone(), InputUpdateCardAction::SyncPolicy(capabilities)), idle);
+                assert_eq!(sync_policy(idle.clone(), capabilities), idle);
             }
         }
     }
@@ -2155,8 +2168,9 @@ mod tests {
     #[test]
     fn input_update_card_capability_sync_is_wired_to_model_policy_and_submission_changes() {
         let source = include_str!("input_update_card.rs").split("#[cfg(test)]").next().expect("card component");
-        assert!(source.contains("(model.capabilities, state.controls.policy, state.is_submitting())"));
-        assert!(source.contains("state.dispatch(InputUpdateCardAction::SyncPolicy(*capabilities))"));
+        assert!(source
+            .contains("(model.capabilities, model.targets.clone(), state.controls.policy, state.is_submitting())"));
+        assert!(source.contains("sync_model_action(&state, *capabilities, targets)"));
         assert!(source.contains("let effective_policy = state.policy_for_capabilities(model.capabilities)"));
         for binding in [
             "policy_options(model.capabilities, effective_policy,",
@@ -2438,6 +2452,46 @@ mod tests {
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].id, ACTION_REPLACE_TARGET_CONTENTS);
         assert_eq!(options[0].label, Html::from("MESSAGES.PLAYLIST_UPDATE.REPLACE_TARGET_CONTENTS"));
+    }
+
+    #[test]
+    fn provider_disabled_reload_keeps_capabilities_and_targets_in_sync_in_both_directions() {
+        let sync_from_model = |state: InputUpdateCardInteractionState, model: &InputUpdateCardModel| {
+            if let Some(action) = sync_model_action(&state, model.capabilities, &model.targets) {
+                reduce(state, action)
+            } else {
+                state
+            }
+        };
+
+        // Provider -> Disabled: policy stays NORMAL on both, target selection must drop targets with enabled inputs.
+        let mut provider = card(7, &[1, 2]);
+        provider.targets[0].has_enabled_input = true;
+        provider.targets[1].has_enabled_input = false;
+        let provider_state = InputUpdateCardInteractionState::from_model(&provider);
+        assert_eq!(provider_state.controls.selected_target_ids, [1, 2]);
+
+        let mut disabled = provider.clone();
+        disabled.capabilities = InputUpdateCapabilities::Disabled;
+        let synced_disabled = sync_from_model(provider_state, &disabled);
+        assert_eq!(synced_disabled.capabilities, InputUpdateCapabilities::Disabled);
+        assert_eq!(synced_disabled.controls.selected_target_ids, [2]);
+        assert_eq!(reduce(synced_disabled.clone(), InputUpdateCardAction::ToggleTarget(1)), synced_disabled);
+
+        // Disabled -> Provider: target 1 transitions to has_enabled_input=true and must stay selected.
+        let mut only_disabled = card(7, &[1]);
+        only_disabled.capabilities = InputUpdateCapabilities::Disabled;
+        only_disabled.targets[0].has_enabled_input = false;
+        let disabled_state = InputUpdateCardInteractionState::from_model(&only_disabled);
+        assert_eq!(disabled_state.controls.selected_target_ids, [1]);
+
+        let mut reenabled = only_disabled;
+        reenabled.capabilities = provider.capabilities;
+        reenabled.targets[0].has_enabled_input = true;
+        let synced_provider = sync_from_model(disabled_state, &reenabled);
+        assert_eq!(synced_provider.capabilities, reenabled.capabilities);
+        assert_eq!(synced_provider.controls.selected_target_ids, [1]);
+        assert!(can_start_update(&synced_provider, &reenabled, true));
     }
 
     #[test]
@@ -2749,7 +2803,7 @@ mod tests {
         let after = card_with_targets(7, &[(1, "other".into()), (2, "keep".into())]);
         let state = reduce(
             InputUpdateCardInteractionState::from_model(&before),
-            InputUpdateCardAction::SyncTargets(after.targets),
+            InputUpdateCardAction::SyncModel { capabilities: after.capabilities, targets: after.targets },
         );
         assert_eq!(state.controls.selected_target_ids, [2]);
     }

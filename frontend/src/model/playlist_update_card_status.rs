@@ -197,7 +197,7 @@ pub struct PlaylistUpdateAcceptedScope {
     pub connection_context: WebSocketConnectionContext,
     pub run_id: PlaylistUpdateRunId,
     pub input_ids: Vec<u16>,
-    pub refresh_policy: InputRefreshPolicy,
+    pub refresh_policy: Option<InputRefreshPolicy>,
 }
 
 /// Card runtime state correlated by update-run and stable input identity.
@@ -447,28 +447,28 @@ impl PlaylistUpdateCardStatuses {
             run.accepted = true;
             for input_id in &input_ids {
                 run.accepted_input_ids.insert(*input_id);
-                run.refresh_policy_by_input_id.entry(*input_id).or_insert(refresh_policy);
+                if let Some(policy) = refresh_policy {
+                    run.refresh_policy_by_input_id.entry(*input_id).or_insert(policy);
+                }
             }
-            let input_policies = input_ids
-                .iter()
-                .filter_map(|input_id| {
-                    run.refresh_policy_by_input_id.get(input_id).copied().map(|policy| (*input_id, policy))
-                })
-                .collect::<Vec<_>>();
+            let input_policies =
+                input_ids.iter().map(|input_id| (*input_id, run.refresh_policy(*input_id))).collect::<Vec<_>>();
             (run.execution_order, run.terminal, run.input_states.clone(), input_policies)
         };
         for (input_id, refresh_policy) in input_policies {
-            if let Some(current) = self
-                .terminal_by_input_id
-                .get_mut(&input_id)
-                .filter(|current| current.run_id == run_id && current.refresh_policy.is_none())
-            {
-                current.refresh_policy = Some(refresh_policy);
+            if let Some(refresh_policy) = refresh_policy {
+                if let Some(current) = self
+                    .terminal_by_input_id
+                    .get_mut(&input_id)
+                    .filter(|current| current.run_id == run_id && current.refresh_policy.is_none())
+                {
+                    current.refresh_policy = Some(refresh_policy);
+                }
             }
             if let (Some(execution_order), Some(terminal)) = (execution_order, terminal) {
                 let state = explicit_states.get(&input_id).copied().unwrap_or(terminal);
                 self.activate_details_run(input_id, &run_id, execution_order);
-                self.record_terminal(input_id, &run_id, execution_order, state, Some(refresh_policy));
+                self.record_terminal(input_id, &run_id, execution_order, state, refresh_policy);
             }
         }
     }
@@ -847,7 +847,7 @@ mod tests {
             connection_context,
             run_id: run_id(run),
             input_ids: input_ids.to_vec(),
-            refresh_policy,
+            refresh_policy: Some(refresh_policy),
         })
     }
 
