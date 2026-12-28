@@ -232,7 +232,7 @@ pub(crate) mod tests {
                 2,
                 "old lease was acquired before handoff"
             );
-            session.handoff_origin_account(replacement);
+            session.handoff_origin_account(replacement, 0);
             session.origin_account_io_lease = Some(Arc::clone(&replacement_lease));
         }
 

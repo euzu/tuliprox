@@ -205,7 +205,7 @@ async fn unfinished_query_rotation(retained: bool) {
             2,
             request.now_ms,
         );
-        state.handoff_origin_account(binding);
+        state.handoff_origin_account(binding, request.now_ms);
         assert!(state.segments[&51].origin_fetch_ref.is_none());
         assert!(state.segments[&51].retained_resource_identity.is_some());
         assert_eq!(state.segments[&51].status, SegmentCacheStatus::Discovered);

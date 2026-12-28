@@ -118,13 +118,10 @@ async fn assert_reentry_window_publication(first: u64, rebase: u64, proxy_start:
             let mut state = session.write().await;
             assert_eq!(state.account_binding_protection(now), tuliprox_hls::api::HlsAccountBindingProtection::Expired);
             let owner = tuliprox_hls::api::build_hls_origin_session_owner(&proxy);
-            state.restart_admitted_origin_account(HlsOriginAccountBinding::rebound(
-                Arc::from("input"),
-                Arc::from("account"),
-                owner,
-                2,
+            state.restart_admitted_origin_account(
+                HlsOriginAccountBinding::rebound(Arc::from("input"), Arc::from("account"), owner, 2, now),
                 now,
-            ));
+            );
             let host = state.origin_epoch_effective_host_id.unwrap();
             state.apply_origin_rebase_manifest(&manifest(rebase, short), host, false).unwrap();
             ready(&mut state);

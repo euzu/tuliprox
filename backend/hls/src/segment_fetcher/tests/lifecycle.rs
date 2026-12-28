@@ -140,7 +140,7 @@ impl HlsOriginAccountRuntime for InvalidatingPrepare {
                         &s.proxy_session_id,
                         current_time_millis(),
                     );
-                    s.handoff_origin_account(binding);
+                    s.handoff_origin_account(binding, current_time_millis());
                 } else {
                     s.invalidate_queued_origin_work();
                 }
@@ -336,7 +336,7 @@ async fn account_handoff_during_segment_prepare_blocks_old_origin_request() {
     assert!(futures::poll!(fetch.as_mut()).is_pending());
     {
         let mut session = handoff.await;
-        session.handoff_origin_account(replacement);
+        session.handoff_origin_account(replacement, 0);
         session.origin_account_io_lease = Some(Arc::clone(&replacement_lease));
     }
 

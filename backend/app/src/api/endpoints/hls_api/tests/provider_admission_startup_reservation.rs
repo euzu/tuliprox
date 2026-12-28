@@ -927,7 +927,7 @@ async fn terminal_start_cleanup_is_immediate_and_cannot_release_a_successor_bind
             let mut binding =
                 HlsOriginAccountBinding::rebound(input.name.clone(), input.name.clone(), owner.clone(), 1, now);
             binding.provider_binding_tag = Some(tag);
-            session.write().await.handoff_origin_account(binding);
+            session.write().await.handoff_origin_account(binding, now);
             Some(tag)
         } else {
             None

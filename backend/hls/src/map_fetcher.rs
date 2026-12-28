@@ -622,7 +622,7 @@ mod tests {
         assert!(futures::poll!(fetch.as_mut()).is_pending());
         {
             let mut session = handoff.await;
-            session.handoff_origin_account(replacement);
+            session.handoff_origin_account(replacement, 0);
             session.origin_account_io_lease = Some(Arc::clone(&replacement_lease));
         }
 

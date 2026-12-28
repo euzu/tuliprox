@@ -71,6 +71,10 @@ struct HlsLeaseCutoverStateSnapshot {
     previous_member_reserve: Option<HlsMemberReserveSample>,
     /// The session can hand its bound member over, so a reserve trigger has a consumer.
     member_failover_watch: bool,
+    /// Handoff marker deadline while the new member first window fills, read in the same
+    /// lock scope as this snapshot.
+    handoff_deadline_ms: Option<u64>,
+    handoff_marker_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -229,13 +233,21 @@ fn evaluate_lease_terminal_cutover(
 /// `Some` when that controlling lease also requires the switch under the hybrid gate. Read-only: it
 /// commits no terminal decision and records no reserve evidence, so the reevaluation worker can ask
 /// before it decides the terminal outcome of the session.
-pub(super) async fn member_failover_controlling_lease(
+pub(super) struct HlsMemberReserveEvidence {
+    pub(super) lease_id: HlsAccessLeaseId,
+    pub(super) reserve_ms: u64,
+    pub(super) target_ms: u64,
+    pub(super) required: bool,
+}
+
+/// The eligible lease with the smallest guaranteed reserve, with its failover target.
+pub(super) async fn member_failover_reserve_evidence(
     ctx: &HlsCtx,
     session: &HlsSessionHandle,
     proxy_session_id: &ProxySessionId,
     now_ms: u64,
-) -> Option<HlsAccessLeaseId> {
-    let mut controlling: Option<(u64, HlsAccessLeaseId, bool)> = None;
+) -> Option<HlsMemberReserveEvidence> {
+    let mut controlling: Option<HlsMemberReserveEvidence> = None;
     for lease in ctx.hls_proxy.terminal_playback_snapshots_for_session(proxy_session_id, now_ms).await {
         if lease.playback_mode != crate::terminal_tail::HlsLeasePlaybackMode::Live {
             continue;
@@ -247,14 +259,32 @@ pub(super) async fn member_failover_controlling_lease(
             continue;
         }
         let reserve_ms = evaluation.reserve.guaranteed_reserve_ms;
-        let replaces = controlling.as_ref().is_none_or(|(current_reserve_ms, current_lease_id, _)| {
-            (reserve_ms, lease.lease_id.0.as_str()) < (*current_reserve_ms, current_lease_id.0.as_str())
+        let target_ms = minimum_hls_startup_window_ms(manifest.target_duration_ms, manifest.playlist_duration_ms);
+        let replaces = controlling.as_ref().is_none_or(|current: &HlsMemberReserveEvidence| {
+            (reserve_ms, lease.lease_id.0.as_str()) < (current.reserve_ms, current.lease_id.0.as_str())
         });
         if replaces {
-            controlling = Some((reserve_ms, lease.lease_id.clone(), evaluation.member_failover_required));
+            controlling = Some(HlsMemberReserveEvidence {
+                lease_id: lease.lease_id.clone(),
+                reserve_ms,
+                target_ms,
+                required: evaluation.member_failover_required,
+            });
         }
     }
-    controlling.and_then(|(_, lease_id, required)| required.then_some(lease_id))
+    controlling
+}
+
+#[cfg(test)]
+pub(super) async fn member_failover_controlling_lease(
+    ctx: &HlsCtx,
+    session: &HlsSessionHandle,
+    proxy_session_id: &ProxySessionId,
+    now_ms: u64,
+) -> Option<HlsAccessLeaseId> {
+    member_failover_reserve_evidence(ctx, session, proxy_session_id, now_ms)
+        .await
+        .and_then(|evidence| evidence.required.then_some(evidence.lease_id))
 }
 
 fn resolve_terminal_cutover_before_commit_window(
@@ -375,12 +405,7 @@ pub(crate) async fn commit_terminal_tail_if_lease_reserve_requires_cutover_detai
         });
     };
     let state = snapshot_lease_cutover_state(session, lease, manifest, now_ms).await;
-    if state.capacity_recovery_blocks_ready_timeline
-        && matches!(
-            purpose,
-            HlsTerminalDecisionPurpose::OrdinaryCutover | HlsTerminalDecisionPurpose::OwnerReevaluation
-        )
-    {
+    if state.capacity_recovery_blocks_ready_timeline && matches!(purpose, HlsTerminalDecisionPurpose::OrdinaryCutover) {
         return HlsDetailedTerminalResolution::resolved(HlsTerminalResolution::LiveAllowed);
     }
     let evaluation = evaluate_lease_terminal_cutover(ctx, lease, manifest, &state, now_ms);
@@ -392,27 +417,41 @@ pub(crate) async fn commit_terminal_tail_if_lease_reserve_requires_cutover_detai
         evaluation.origin_path_degraded && evaluation.reserve.is_exhausted());
     {
         let mut session = session.write().await;
+        let marker_current = session.handoff_first_window_marker().map(|marker| marker.binding_generation)
+            == state.handoff_marker_generation;
         if session.origin_control.progress_generation == state.progress_generation
             && session.activity.media_readiness_generation == state.media_readiness_generation
             && session.origin_control.last_media_progress_at_ms == state.last_media_progress_at_ms
+            && marker_current
         {
             session.origin_control.progress_phase = evaluation.progress_decision.next_phase;
         } else {
-            return HlsDetailedTerminalResolution::with_deadline(
-                HlsTerminalResolution::Reevaluate,
-                evaluation.safe_deadline,
-            );
+            // A handoff published after the snapshot invalidates this decision. The retained
+            // terminal commit revalidates its preparation generations on every attempt, so a
+            // commit decided before the handoff cannot be applied after it.
+            let deadline = match session.handoff_first_window_marker() {
+                Some(marker) if session.handoff_first_window_filling(now_ms) => Some(HlsLiveReserveDeadline {
+                    next_reevaluation_at_ms: marker.deadline_ms,
+                    latest_safe_terminal_commit_at_ms: marker.deadline_ms,
+                }),
+                _ => evaluation.safe_deadline,
+            };
+            return HlsDetailedTerminalResolution::with_deadline(HlsTerminalResolution::Reevaluate, deadline);
         }
     }
     let may_publish = evaluation.origin_path_degraded && evaluation.reserve.is_exhausted();
-    if may_publish
-        && !matches!(purpose, HlsTerminalDecisionPurpose::OwnerReevaluation)
-        && session.read().await.handoff_first_window_filling(now_ms)
-    {
-        return HlsDetailedTerminalResolution::with_deadline(
-            HlsTerminalResolution::LiveAllowed,
-            evaluation.safe_deadline,
-        );
+    if may_publish {
+        if let Some(deadline_ms) = state.handoff_deadline_ms {
+            let deadline = HlsLiveReserveDeadline {
+                next_reevaluation_at_ms: deadline_ms,
+                latest_safe_terminal_commit_at_ms: deadline_ms,
+            };
+            return if matches!(purpose, HlsTerminalDecisionPurpose::AutonomousOwnerFailureFallback) {
+                HlsDetailedTerminalResolution::with_deadline(HlsTerminalResolution::Reevaluate, Some(deadline))
+            } else {
+                HlsDetailedTerminalResolution::with_deadline(HlsTerminalResolution::LiveAllowed, Some(deadline))
+            };
+        }
     }
     let decision_context = HlsLeaseTerminalDecisionContext {
         ctx,
@@ -446,6 +485,11 @@ async fn snapshot_lease_cutover_state(
     let previous_member_reserve = session.member_health.member_reserve_previous(lease);
     let member_failover_watch =
         session.origin_account_runtime.as_ref().is_some_and(|runtime| runtime.member_health_policy(&session).is_some());
+    let handoff_marker = session.handoff_first_window_marker();
+    let handoff_deadline_ms = match &handoff_marker {
+        Some(marker) if session.handoff_first_window_filling(now_ms) => Some(marker.deadline_ms),
+        _ => None,
+    };
     HlsLeaseCutoverStateSnapshot {
         ready_timeline,
         capacity_recovery_blocks_ready_timeline,
@@ -464,6 +508,8 @@ async fn snapshot_lease_cutover_state(
         observed_latency: session.origin_control.recovery_samples.latency_snapshot(),
         previous_member_reserve,
         member_failover_watch,
+        handoff_deadline_ms,
+        handoff_marker_generation: handoff_marker.map(|marker| marker.binding_generation),
     }
 }
 

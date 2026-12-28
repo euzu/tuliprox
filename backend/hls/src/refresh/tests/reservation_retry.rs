@@ -194,13 +194,16 @@ async fn binding_switch_during_local_backoff_preserves_successor_and_shared_atte
     {
         let mut state = session.write().await;
         let binding = state.origin_account_binding.clone().unwrap();
-        state.handoff_origin_account(HlsOriginAccountBinding::rebound(
-            binding.input_name,
-            binding.account_name,
-            binding.session_owner,
-            binding.generation + 1,
+        state.handoff_origin_account(
+            HlsOriginAccountBinding::rebound(
+                binding.input_name,
+                binding.account_name,
+                binding.session_owner,
+                binding.generation + 1,
+                101,
+            ),
             101,
-        ));
+        );
         state.origin_refresh.mark_started(101);
         state.origin_refresh.refresh_identity = Some(Arc::clone(&successor_identity));
         state.origin_refresh.attempt = Some(Arc::clone(&attempt));

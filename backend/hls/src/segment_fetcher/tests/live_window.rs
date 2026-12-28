@@ -71,13 +71,16 @@ async fn rebase_continuation_renders_the_first_refreshed_window_in_all_startup_m
         let epoch = state.origin_epoch;
         let previous = state.last_rendered_manifest.clone();
         let owner = crate::origin::build_hls_origin_session_owner(&state.proxy_session_id);
-        state.restart_admitted_origin_account(crate::HlsOriginAccountBinding::rebound(
-            std::sync::Arc::from("input"),
-            std::sync::Arc::from("account"),
-            owner,
-            1,
+        state.restart_admitted_origin_account(
+            crate::HlsOriginAccountBinding::rebound(
+                std::sync::Arc::from("input"),
+                std::sync::Arc::from("account"),
+                owner,
+                1,
+                30_000,
+            ),
             30_000,
-        ));
+        );
 
         state
             .apply_origin_rebase_manifest(

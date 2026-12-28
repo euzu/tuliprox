@@ -49,6 +49,8 @@ use tuliprox_core::model::{AppConfig, HlsManifestRecoveryBurstConfig, ReversePro
 
 pub(crate) mod anchor_probe;
 mod commit;
+#[cfg(test)]
+pub(crate) use commit::commit_fetched_manifest_for_test;
 pub(crate) mod failure;
 pub(crate) mod origin_probe;
 mod provider;

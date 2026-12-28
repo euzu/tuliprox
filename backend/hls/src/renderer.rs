@@ -229,6 +229,18 @@ impl HlsSession {
             self.published_live_origin_baseline = published_origin_evidence;
         }
         self.record_normal_manifest_commit_identity(commit_identity);
+        if let Some(marker) = self.handoff_first_window_marker() {
+            let new_member_ready = rendered.segment_proxy_seqs.iter().any(|seq| {
+                *seq >= marker.first_new_proxy_seq
+                    && self
+                        .segments
+                        .get(seq)
+                        .is_some_and(|entry| matches!(entry.status, SegmentCacheStatus::Ready { .. }))
+            });
+            if new_member_ready {
+                self.handoff_first_window = None;
+            }
+        }
         self.last_rendered_manifest = Some(rendered);
         RenderedManifestStoreOutcome::Stored
     }
@@ -1492,7 +1504,7 @@ mod tests {
             1,
             10,
         );
-        session.handoff_origin_member(new_source, binding);
+        session.handoff_origin_member(new_source, binding, 10);
 
         let new_manifest = normal_manifest(
             "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n\
@@ -1561,7 +1573,7 @@ mod tests {
             1,
             10,
         );
-        session.handoff_origin_member(new_source, binding);
+        session.handoff_origin_member(new_source, binding, 10);
 
         let new_manifest = normal_manifest(
             "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n\
