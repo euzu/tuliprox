@@ -631,6 +631,9 @@ impl HlsProxyManager {
                 }
             }
         }
+        if session.handoff_first_window_filling(now_ms) {
+            return Some(HlsTerminalCommitOutcome::SupersededGeneration);
+        }
         if session.origin_control.progress_generation == preparation.origin_progress_generation
             && session.activity.media_readiness_generation == preparation.media_readiness_generation
             && session.origin_control.origin_epoch == preparation.origin_epoch

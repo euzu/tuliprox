@@ -504,7 +504,9 @@ fn commit_transient_fetched_manifest(
     }
     update_origin_provider_session_headers(session, fetched);
     mark_manifest_acceptance_success(session, fetched, &quality, fetch_finished_at_ms);
-    session.clear_handoff_first_window();
+    if let Some(marker) = session.handoff_first_window.as_mut() {
+        marker.delivered = true;
+    }
     Ok((HlsManifestCommitProgressEvidence::Transient(refresh_timing), false, false))
 }
 

@@ -6,7 +6,7 @@
 //! backoff and the attempt/deadline caps that bound the loop live here too.
 
 use super::{
-    hls_manifest_acceptance_directive_for_reevaluation, terminal_cutover::member_failover_reserve_evidence,
+    hls_manifest_acceptance_directive_for_reevaluation, terminal_cutover::member_failover_controlling_lease,
     HlsManifestAcceptanceDirective, HlsTerminalFailedClosedReason, HLS_AVAILABILITY_REEVALUATION_DEADLINE_MS,
     HLS_AVAILABILITY_REEVALUATION_MAX_ATTEMPTS, HLS_AVAILABILITY_REEVALUATION_MAX_BACKOFF_MS,
     HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS,
@@ -235,9 +235,6 @@ pub(crate) struct HlsAvailabilityReevaluationCycle {
     pub(crate) failed_closed_retry: Option<HlsTerminalFailedClosedReason>,
     pub(crate) awaiting_evidence: bool,
     pub(crate) handoff_defer_until_ms: Option<u64>,
-    /// Binding generation of the handoff the deferral belongs to. A deferral keyed to a
-    /// finished handoff does not block a switch request for a later failure.
-    pub(crate) handoff_defer_binding_generation: Option<u64>,
 }
 
 impl HlsAvailabilityReevaluationCycle {
@@ -250,7 +247,6 @@ impl HlsAvailabilityReevaluationCycle {
             failed_closed_retry: None,
             awaiting_evidence: false,
             handoff_defer_until_ms: None,
-            handoff_defer_binding_generation: None,
         }
     }
 
@@ -271,7 +267,6 @@ impl HlsAvailabilityReevaluationCycle {
     pub(crate) fn restart(&self, now_ms: u64) -> Self {
         let mut cycle = Self::new(now_ms);
         cycle.handoff_defer_until_ms = self.handoff_defer_until_ms;
-        cycle.handoff_defer_binding_generation = self.handoff_defer_binding_generation;
         if self.handoff_defer_until_ms.is_some() {
             cycle.attempts_completed = self.attempts_completed;
         }
@@ -293,6 +288,11 @@ impl HlsAvailabilityReevaluationCycle {
                             .min(deadline.next_reevaluation_at_ms),
                         reason,
                     }
+                }
+                Some(deadline) if deadline.next_reevaluation_at_ms > now_ms => {
+                    // A wake instant still lies ahead, at the deadline at the latest.
+                    // Parking here would wait without a timer past that instant.
+                    HlsPostRefreshOwnerResolution::RetryAfter { at_ms: deadline.next_reevaluation_at_ms, reason }
                 }
                 Some(_) => HlsPostRefreshOwnerResolution::WaitForEvidence { reason },
                 None => HlsPostRefreshOwnerResolution::RetryAfter {
@@ -385,58 +385,6 @@ fn defer_post_refresh_terminal_for_handoff(
     HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true }
 }
 
-/// Ends the cycle deferral of a finished handoff once an evaluation observes the reserve
-/// restored above the failover target, so a later independent failure may ask for a switch
-/// again. The first rendered segment alone can leave the reserve at the target; asking
-/// again then would switch away from a filling member. An expired marker keeps the
-/// deferral either way, so that evaluation commits the terminal instead. Returns whether
-/// a controlling lease currently requires a switch.
-async fn finish_handoff_episode_if_recovered(
-    ctx: &HlsCtx,
-    session: &HlsSessionHandle,
-    owner_key: &HlsAvailabilityReevaluationOwnerKey,
-    cycle: &mut HlsAvailabilityReevaluationCycle,
-    policy_present: bool,
-    marker_state: (Option<&crate::session::HlsHandoffFirstWindow>, bool),
-    now_ms: u64,
-) -> bool {
-    let (marker, recovered) = marker_state;
-    let defer_finished = cycle
-        .handoff_defer_binding_generation
-        .is_some_and(|generation| recovered || marker.is_none_or(|marker| marker.binding_generation != generation));
-    let evidence = if policy_present && (defer_finished || cycle.handoff_defer_until_ms.is_none()) {
-        member_failover_reserve_evidence(ctx, session, &owner_key.proxy_session_id, now_ms).await
-    } else {
-        None
-    };
-    if defer_finished && evidence.as_ref().is_some_and(|evidence| evidence.reserve_ms > evidence.target_ms) {
-        cycle.handoff_defer_until_ms = None;
-        cycle.handoff_defer_binding_generation = None;
-    }
-    evidence.as_ref().is_some_and(|evidence| evidence.required)
-}
-
-/// Ends a finished handoff deferral and, while the reserve still covers it, asks the
-/// runtime for the member switch. Decided before the terminal decision so an exhausted
-/// reserve cannot commit the terminal tail first. Returns whether a switch was requested.
-fn request_reserve_pressure_switch(
-    session: &HlsSessionHandle,
-    cycle: &mut HlsAvailabilityReevaluationCycle,
-    policy_runtime: Option<&Arc<dyn crate::origin_account_runtime::HlsOriginAccountRuntime>>,
-    marker: Option<&crate::session::HlsHandoffFirstWindow>,
-    controlling_required: bool,
-    now_ms: u64,
-) -> bool {
-    if cycle.handoff_defer_until_ms.is_some() || !controlling_required {
-        return false;
-    }
-    let Some(runtime) = policy_runtime else { return false };
-    runtime.notify_member_unhealthy(session, HlsMemberUnhealthyReason::ReservePressure);
-    cycle.handoff_defer_until_ms = Some(now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS));
-    cycle.handoff_defer_binding_generation = marker.map(|marker| marker.binding_generation);
-    true
-}
-
 /// Reads the handoff decision state in one lock scope.
 async fn read_handoff_state(
     session: &HlsSessionHandle,
@@ -450,12 +398,12 @@ async fn read_handoff_state(
 ) {
     let guard = session.read().await;
     let handoff_pending = guard.origin_account_runtime.as_ref().is_some_and(|runtime| runtime.member_handoff_pending());
-    let marker = guard.handoff_first_window_marker();
+    let marker = guard.handoff_first_window.clone();
     let filling = guard.handoff_first_window_filling(now_ms);
-    let recovered = guard.handoff_first_window_recovered();
+    let member_failed = guard.handoff_first_window_member_failed();
     let policy_runtime =
         guard.origin_account_runtime.as_ref().filter(|runtime| runtime.member_health_policy(&guard).is_some()).cloned();
-    (handoff_pending, marker, filling, recovered, policy_runtime)
+    (handoff_pending, marker, filling, member_failed, policy_runtime)
 }
 
 pub(crate) async fn evaluate_post_refresh_terminal_attempt(
@@ -471,44 +419,41 @@ pub(crate) async fn evaluate_post_refresh_terminal_attempt(
         return HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: false };
     }
     cycle.awaiting_evidence = false;
-    let (handoff_pending, marker, filling, recovered, policy_runtime) = read_handoff_state(session, now_ms).await;
+    let (handoff_pending, marker, filling, member_failed, policy_runtime) = read_handoff_state(session, now_ms).await;
     if handoff_pending {
         let defer_until_ms = *cycle
             .handoff_defer_until_ms
             .get_or_insert_with(|| now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS));
-        if let Some(marker) = marker {
-            cycle.handoff_defer_binding_generation = Some(marker.binding_generation);
-        }
         if now_ms < defer_until_ms {
             return defer_post_refresh_terminal_for_handoff(owner_key, cycle, defer_until_ms, now_ms);
         }
     } else if filling {
-        if let Some(marker) = marker {
+        if let Some(marker) = marker.as_ref() {
             cycle.handoff_defer_until_ms = Some(marker.deadline_ms);
-            cycle.handoff_defer_binding_generation = Some(marker.binding_generation);
             return defer_post_refresh_terminal_for_handoff(owner_key, cycle, marker.deadline_ms, now_ms);
         }
     } else {
-        let controlling_required = finish_handoff_episode_if_recovered(
-            ctx,
-            session,
-            owner_key,
-            cycle,
-            policy_runtime.is_some(),
-            (marker.as_ref(), recovered),
-            now_ms,
-        )
-        .await;
-        if request_reserve_pressure_switch(
-            session,
-            cycle,
-            policy_runtime.as_ref(),
-            marker.as_ref(),
-            controlling_required,
-            now_ms,
-        ) {
-            if let Some(defer_until_ms) = cycle.handoff_defer_until_ms {
-                return defer_post_refresh_terminal_for_handoff(owner_key, cycle, defer_until_ms, now_ms);
+        // A deferral for a request that got no switch ends when the marker shows a switch
+        // published at or after the request. Every deferral bound is its request time
+        // plus the handoff bound, so the request time is the bound minus that span.
+        if let Some(defer_until_ms) = cycle.handoff_defer_until_ms {
+            let requested_at_ms = defer_until_ms.saturating_sub(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
+            if marker.as_ref().is_some_and(|marker| marker.handoff_at_ms >= requested_at_ms) {
+                cycle.handoff_defer_until_ms = None;
+            }
+        }
+        let marker_allows_request = marker.as_ref().is_none_or(|marker| now_ms >= marker.deadline_ms || member_failed);
+        if cycle.handoff_defer_until_ms.is_none() && marker_allows_request {
+            if let Some(runtime) = policy_runtime.as_ref() {
+                // Ask for the member switch while the playback reserve still covers it. Decided
+                // before the terminal decision so an exhausted reserve cannot commit it first.
+                if member_failover_controlling_lease(ctx, session, &owner_key.proxy_session_id, now_ms).await.is_some()
+                {
+                    runtime.notify_member_unhealthy(session, HlsMemberUnhealthyReason::ReservePressure);
+                    let defer_until_ms = now_ms.saturating_add(HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
+                    cycle.handoff_defer_until_ms = Some(defer_until_ms);
+                    return defer_post_refresh_terminal_for_handoff(owner_key, cycle, defer_until_ms, now_ms);
+                }
             }
         }
     }

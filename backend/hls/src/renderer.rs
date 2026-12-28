@@ -229,7 +229,7 @@ impl HlsSession {
             self.published_live_origin_baseline = published_origin_evidence;
         }
         self.record_normal_manifest_commit_identity(commit_identity);
-        if let Some(marker) = self.handoff_first_window_marker() {
+        if let Some(marker) = self.handoff_first_window.as_mut() {
             let new_member_ready = rendered.segment_proxy_seqs.iter().any(|seq| {
                 *seq >= marker.first_new_proxy_seq
                     && self
@@ -238,7 +238,7 @@ impl HlsSession {
                         .is_some_and(|entry| matches!(entry.status, SegmentCacheStatus::Ready { .. }))
             });
             if new_member_ready {
-                self.handoff_first_window = None;
+                marker.delivered = true;
             }
         }
         self.last_rendered_manifest = Some(rendered);

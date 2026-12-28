@@ -1579,7 +1579,7 @@ async fn execute_hls_group_member_handoff(
             expected_work_generation,
             new_source.clone(),
             new_binding.clone(),
-            current_time_millis(),
+            app_state.hls_ctx().hls_proxy.now_ms(),
         ) {
             return Err(HlsOriginRuntimeAcquireError::Fatal(StatusCode::SERVICE_UNAVAILABLE));
         }

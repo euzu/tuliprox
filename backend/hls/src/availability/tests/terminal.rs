@@ -764,13 +764,11 @@ async fn handoff_terminal_deferred_until_bound_while_new_segments_fetching() {
     arm_reserve_pressure_lease(&fixture, fixture.now_ms).await;
     let first_new = handoff_and_commit_new_member(&fixture).await;
     mark_new_segments_fetching(&fixture, first_new).await;
-    let marker = fixture.session.read().await.handoff_first_window_marker().expect("handoff marker");
-    assert_eq!(marker.binding_generation, 7);
-    assert_eq!(marker.input_name.as_ref(), "input-b");
-    assert_eq!(marker.account_name.as_ref(), "account-b");
+    let marker = fixture.session.read().await.handoff_first_window.clone().expect("handoff marker");
     assert_eq!(marker.handoff_at_ms, fixture.now_ms);
     assert_eq!(marker.deadline_ms, fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS);
     assert_eq!(marker.first_new_proxy_seq, first_new);
+    assert!(!marker.delivered);
 
     let bound_ms = fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS;
     let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
@@ -781,10 +779,12 @@ async fn handoff_terminal_deferred_until_bound_while_new_segments_fetching() {
     assert_eq!(cycle.handoff_defer_until_ms, Some(bound_ms));
     assert_eq!(fixture_lease_mode(&fixture, attempt_ms).await, HlsLeasePlaybackMode::Live);
 
+    // At the bound the marker has expired and the lease still requires the
+    // switch: the worker asks for the next member instead of ending the stream.
     let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, bound_ms).await;
-    assert_eq!(decision, HlsTerminalReevaluationDecision::Stop);
-    assert!(matches!(fixture_lease_mode(&fixture, bound_ms).await, HlsLeasePlaybackMode::TerminalTail(_)));
-    assert_eq!(runtime.reasons(), Vec::new());
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(runtime.reasons(), vec![crate::origin_account_runtime::HlsMemberUnhealthyReason::ReservePressure]);
+    assert_eq!(fixture_lease_mode(&fixture, bound_ms).await, HlsLeasePlaybackMode::Live);
 }
 
 #[tokio::test(start_paused = true)]
@@ -830,7 +830,9 @@ async fn handoff_old_ready_media_does_not_end_wait_new_ready_does() {
         let rendered = session.render_and_store_manifest(rendered_ms).expect("new window renders");
         assert!(rendered.segment_proxy_seqs.contains(&first_new));
     }
-    assert_eq!(fixture.session.read().await.handoff_first_window_marker(), None);
+    let marker = fixture.session.read().await.handoff_first_window.clone().expect("handoff marker stays");
+    assert!(marker.delivered);
+    assert!(!fixture.session.read().await.handoff_first_window_filling(rendered_ms));
     assert_eq!(client_terminal_resolution(&fixture, rendered_ms).await, HlsTerminalResolution::LiveAllowed);
     assert_eq!(fixture_lease_mode(&fixture, rendered_ms).await, HlsLeasePlaybackMode::Live);
 }
@@ -919,31 +921,24 @@ async fn second_failure_after_recovered_handoff_requests_switch_again() {
     assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
     assert_eq!(runtime.reasons(), vec![crate::origin_account_runtime::HlsMemberUnhealthyReason::ReservePressure]);
 
-    // The new window renders, then its media is consumed: a later independent
-    // failure in the same cycle asks for a switch again.
+    // The first new segment renders. The marker shows the switch the first request
+    // asked for, so the cycle deferral ends there, but no new request fires while
+    // the marker deadline stands.
     let rendered_ms = fixture.now_ms + 3_000;
     {
         let mut session = fixture.session.write().await;
-        for seq in first_new..first_new + 3 {
-            session.segments.get_mut(&seq).expect("new segment").status =
-                SegmentCacheStatus::Ready { content_length: 1, ready_at_ms: rendered_ms };
-        }
-        session.active_segment_fetches = 0;
+        session.segments.get_mut(&first_new).expect("first new segment").status =
+            SegmentCacheStatus::Ready { content_length: 1, ready_at_ms: rendered_ms };
         session.render_and_store_manifest(rendered_ms).expect("new window renders");
     }
-    assert_eq!(fixture.session.read().await.handoff_first_window_marker(), None);
-    // An evaluation observes the restored reserve: the handoff episode ends there.
-    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, rendered_ms).await;
-    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    let _ = attempt_post_refresh_terminal(&fixture, &mut cycle, rendered_ms).await;
     assert_eq!(cycle.handoff_defer_until_ms, None);
-    {
-        let mut session = fixture.session.write().await;
-        for seq in first_new..first_new + 3 {
-            session.segments.get_mut(&seq).expect("new segment").status = SegmentCacheStatus::Expired;
-        }
-    }
-    arm_reserve_pressure_lease(&fixture, rendered_ms).await;
-    let second_ms = fixture.now_ms + 4_000;
+    assert_eq!(runtime.reasons(), vec![crate::origin_account_runtime::HlsMemberUnhealthyReason::ReservePressure]);
+
+    // The playlist has three segments, so no reserve reading ends the episode. At
+    // the marker deadline a still-low reserve asks for a switch again.
+    let second_ms = fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS;
+    arm_reserve_pressure_lease(&fixture, second_ms).await;
     let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, second_ms).await;
     assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
     assert_eq!(
@@ -976,6 +971,127 @@ async fn nothing_on_the_way_after_handoff_terminal_commits_at_once() {
     let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, attempt_ms).await;
     assert_eq!(decision, HlsTerminalReevaluationDecision::Stop);
     assert!(matches!(fixture_lease_mode(&fixture, attempt_ms).await, HlsLeasePlaybackMode::TerminalTail(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_manifest_failure_of_new_member_requests_switch_at_next_evaluation() {
+    let fixture = post_refresh_terminal_fixture("handoff-first-manifest-fails", true).await;
+    let runtime = install_recording_runtime(&fixture, true).await;
+    arm_reserve_pressure_lease(&fixture, fixture.now_ms).await;
+    {
+        let mut session = fixture.session.write().await;
+        let source = crate::HlsOriginSource::new(
+            2,
+            Arc::from("input-b"),
+            "input-b-stream",
+            crate::origin::HlsOriginSourceKind::DirectMediaPlaylist,
+        );
+        let mut binding = crate::HlsOriginAccountBinding::new(
+            Arc::from("input-b"),
+            Arc::from("account-b"),
+            &fixture.proxy_session_id,
+            fixture.now_ms,
+        );
+        binding.generation = 7;
+        session.handoff_origin_member(source, binding, fixture.now_ms);
+        // The first manifest fetch of the new member fails.
+        session.origin_refresh.mark_failure(fixture.now_ms + 400);
+    }
+    let attempt_ms = fixture.now_ms + 500;
+    assert!(!fixture.session.read().await.handoff_first_window_filling(attempt_ms));
+    let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, attempt_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(runtime.reasons(), vec![crate::origin_account_runtime::HlsMemberUnhealthyReason::ReservePressure]);
+    assert_eq!(cycle.handoff_defer_until_ms, Some(attempt_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS));
+    assert_eq!(fixture_lease_mode(&fixture, attempt_ms).await, HlsLeasePlaybackMode::Live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_segment_failure_of_new_member_requests_switch_at_next_evaluation() {
+    let fixture = post_refresh_terminal_fixture("handoff-first-segment-fails", true).await;
+    let runtime = install_recording_runtime(&fixture, true).await;
+    arm_reserve_pressure_lease(&fixture, fixture.now_ms).await;
+    let first_new = handoff_and_commit_new_member(&fixture).await;
+    mark_new_segments_fetching(&fixture, first_new).await;
+    let failed_ms = fixture.now_ms + 1_000;
+    {
+        let mut session = fixture.session.write().await;
+        session.segments.get_mut(&first_new).expect("first new segment").status =
+            SegmentCacheStatus::FailedRetryable { failed_at_ms: failed_ms, retry_after_ms: failed_ms + 1_000 };
+    }
+    assert!(!fixture.session.read().await.handoff_first_window_filling(failed_ms));
+    let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, failed_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(runtime.reasons(), vec![crate::origin_account_runtime::HlsMemberUnhealthyReason::ReservePressure]);
+    assert_eq!(cycle.handoff_defer_until_ms, Some(failed_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS));
+    assert_eq!(fixture_lease_mode(&fixture, failed_ms).await, HlsLeasePlaybackMode::Live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivered_first_segment_holds_switch_until_marker_deadline() {
+    let fixture = post_refresh_terminal_fixture("handoff-delivered-low-reserve", true).await;
+    let runtime = install_recording_runtime(&fixture, true).await;
+    arm_reserve_pressure_lease(&fixture, fixture.now_ms).await;
+    let first_new = handoff_and_commit_new_member(&fixture).await;
+    mark_new_segments_fetching(&fixture, first_new).await;
+
+    let rendered_ms = fixture.now_ms + 3_000;
+    {
+        let mut session = fixture.session.write().await;
+        session.segments.get_mut(&first_new).expect("first new segment").status =
+            SegmentCacheStatus::Ready { content_length: 1, ready_at_ms: rendered_ms };
+        session.render_and_store_manifest(rendered_ms).expect("new window renders");
+    }
+    assert!(!fixture.session.read().await.handoff_first_window_filling(rendered_ms));
+
+    let mut cycle = HlsAvailabilityReevaluationCycle::new(fixture.now_ms);
+    let _ = attempt_post_refresh_terminal(&fixture, &mut cycle, rendered_ms).await;
+    assert_eq!(runtime.reasons(), Vec::new());
+    assert_eq!(fixture_lease_mode(&fixture, rendered_ms).await, HlsLeasePlaybackMode::Live);
+
+    let bound_ms = fixture.now_ms + HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS;
+    arm_reserve_pressure_lease(&fixture, bound_ms).await;
+    let decision = attempt_post_refresh_terminal(&fixture, &mut cycle, bound_ms).await;
+    assert_eq!(decision, HlsTerminalReevaluationDecision::Continue { terminal_evaluation_pending: true });
+    assert_eq!(runtime.reasons(), vec![crate::origin_account_runtime::HlsMemberUnhealthyReason::ReservePressure]);
+    assert_eq!(fixture_lease_mode(&fixture, bound_ms).await, HlsLeasePlaybackMode::Live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_handoff_within_member_keeps_marker_and_alone_creates_none() {
+    let fixture = post_refresh_terminal_fixture("handoff-account-same-member", true).await;
+    let first_new = handoff_and_commit_new_member(&fixture).await;
+    mark_new_segments_fetching(&fixture, first_new).await;
+    let before = fixture.session.read().await.handoff_first_window.clone().expect("member handoff marker");
+    {
+        let mut session = fixture.session.write().await;
+        let binding = crate::HlsOriginAccountBinding::new(
+            Arc::from("input-b"),
+            Arc::from("account-c"),
+            &fixture.proxy_session_id,
+            fixture.now_ms + 1_000,
+        );
+        session.handoff_origin_account(binding, fixture.now_ms + 1_000);
+    }
+    let after = fixture.session.read().await.handoff_first_window.clone().expect("marker survives account handoff");
+    assert_eq!(after, before);
+    assert!(fixture.session.read().await.handoff_first_window_filling(fixture.now_ms + 2_000));
+
+    let fixture = post_refresh_terminal_fixture("account-handoff-no-marker", true).await;
+    {
+        let mut session = fixture.session.write().await;
+        let binding = crate::HlsOriginAccountBinding::new(
+            Arc::from("input-a"),
+            Arc::from("account-c"),
+            &fixture.proxy_session_id,
+            fixture.now_ms,
+        );
+        session.handoff_origin_account(binding, fixture.now_ms);
+    }
+    assert_eq!(fixture.session.read().await.handoff_first_window, None);
+    assert!(!fixture.session.read().await.handoff_first_window_filling(fixture.now_ms));
 }
 
 #[tokio::test]

@@ -301,18 +301,17 @@ impl HlsSessionOriginControl {
     }
 }
 
-/// Wait bound for the first window of a member handoff. Set only by the handoff write and
-/// cleared when the new member window renders, on a transient commit, or when the binding changes.
+/// First-window wait bound of a member handoff. Written only by a member switch and
+/// kept until the next one; after the deadline it has no effect.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct HlsHandoffFirstWindow {
-    pub binding_generation: u64,
-    pub input_name: Arc<str>,
-    pub account_name: Arc<str>,
-    pub session_owner: String,
     pub handoff_at_ms: u64,
     pub deadline_ms: u64,
     /// First proxy sequence allocated to the new member; lower sequences are retained media.
     pub first_new_proxy_seq: u64,
+    /// The new member delivered a READY segment in a rendered window, or a transient
+    /// commit landed. Delivery alone does not end the wait; the deadline or a failure does.
+    pub delivered: bool,
 }
 
 /// Shared runtime state for one stable HLS origin entry.
@@ -610,7 +609,6 @@ impl HlsSession {
     pub fn mark_for_gc_removal(&mut self) {
         self.gc_marked_for_removal = true;
         self.binding_inactivity.reset();
-        self.handoff_first_window = None;
     }
 
     pub fn clear_gc_removal_mark(&mut self) { self.gc_marked_for_removal = false; }
@@ -655,7 +653,8 @@ impl HlsSession {
                 }
             }
         }
-        if self.origin_source != source {
+        let member_switched = self.origin_source != source;
+        if member_switched {
             // Member inputs and stream references differ; drop the old member's user agent so
             // the next manifest request rebuilds origin headers for the new bound member.
             self.origin_request_headers.clear();
@@ -669,19 +668,18 @@ impl HlsSession {
             self.mark_pending_origin_epoch_handoff_discontinuity(0);
         }
         self.origin_source = source;
-        let binding_generation = binding.generation;
         let first_new_proxy_seq = self.proxy_next_seq.unwrap_or_default();
-        let marker_identity = (binding.input_name.clone(), binding.account_name.clone(), binding.session_owner.clone());
         self.replace_origin_account_binding(Some(binding));
-        self.handoff_first_window = Some(HlsHandoffFirstWindow {
-            binding_generation,
-            input_name: marker_identity.0,
-            account_name: marker_identity.1,
-            session_owner: marker_identity.2,
-            handoff_at_ms: now_ms,
-            deadline_ms: now_ms.saturating_add(crate::availability::HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS),
-            first_new_proxy_seq,
-        });
+        if member_switched {
+            // The marker belongs to the member switch. An account handoff within the
+            // same source leaves a present marker untouched and creates none.
+            self.handoff_first_window = Some(HlsHandoffFirstWindow {
+                handoff_at_ms: now_ms,
+                deadline_ms: now_ms.saturating_add(crate::availability::HLS_MEMBER_HANDOFF_TERMINAL_DEFER_MAX_MS),
+                first_new_proxy_seq,
+                delivered: false,
+            });
+        }
     }
 
     pub(crate) fn origin_handoff_ready_after(&self, generation: u64) -> bool {
@@ -690,87 +688,31 @@ impl HlsSession {
             && !self.is_gc_marked_for_removal()
     }
 
-    /// The handoff marker while it still belongs to the active binding. The binding
-    /// generation alone is not the identity: an ordinary publish of the same account
-    /// raises it, so the marker matches on input, account and session owner.
-    pub(crate) fn handoff_first_window_marker(&self) -> Option<HlsHandoffFirstWindow> {
-        let marker = self.handoff_first_window.clone()?;
-        let binding = self.origin_account_binding.as_ref()?;
-        (binding.is_active()
-            && binding.input_name == marker.input_name
-            && binding.account_name == marker.account_name
-            && binding.session_owner == marker.session_owner)
-            .then_some(marker)
+    /// Whether the new member already failed its first window: a failed manifest
+    /// fetch counts, and so does a failed segment at or above the first new proxy
+    /// sequence. Real failures carry their own messages, so the wait must not hide them.
+    pub(crate) fn handoff_first_window_member_failed(&self) -> bool {
+        let Some(marker) = self.handoff_first_window.as_ref() else { return false };
+        self.origin_refresh.consecutive_failures > 0
+            || self.segments.values().any(|entry| {
+                entry.proxy_seq >= marker.first_new_proxy_seq
+                    && matches!(
+                        entry.status,
+                        SegmentCacheStatus::FailedRetryable { .. } | SegmentCacheStatus::FailedPermanent { .. }
+                    )
+            })
     }
 
-    pub(crate) fn clear_handoff_first_window(&mut self) { self.handoff_first_window = None; }
-
-    /// Whether media of the new member already renders, so a finished handoff no longer
-    /// defers the terminal or blocks a later member switch.
-    pub(crate) fn handoff_first_window_recovered(&self) -> bool {
-        self.handoff_first_window_marker().is_some_and(|marker| self.handoff_new_window_renderable(&marker))
-    }
-
-    /// Whether the first window of the new member is still being filled: the marker is
-    /// present for the current binding, the deadline has not passed, no renderable media
-    /// of the new member exists yet, and work of the new member is on the way. The pending
-    /// manifest marker covers the gaps before the refresh starts and between its retries;
-    /// discovered or queued segments of the committed window cover the gap before the
-    /// first fetch starts. Work that is gone for good is not on the way.
+    /// Whether the first window of the new member is still filling: the marker is
+    /// present, delivery has not happened, the deadline stands, the binding is
+    /// active, the session is not marked for removal and the new member has not failed.
     pub(crate) fn handoff_first_window_filling(&self, now_ms: u64) -> bool {
-        let Some(marker) = self.handoff_first_window_marker() else { return false };
-        now_ms < marker.deadline_ms && !self.handoff_new_window_renderable(&marker) && self.handoff_work_on_way(&marker)
-    }
-
-    fn handoff_new_window_renderable(&self, marker: &HlsHandoffFirstWindow) -> bool {
-        // A publishable optimistic startup head is not ready media: only a READY segment
-        // of the new member that reached a rendered window ends the wait.
-        self.last_rendered_manifest.as_ref().is_some_and(|rendered| {
-            rendered.segment_proxy_seqs.iter().any(|seq| {
-                *seq >= marker.first_new_proxy_seq
-                    && self
-                        .segments
-                        .get(seq)
-                        .is_some_and(|entry| matches!(entry.status, SegmentCacheStatus::Ready { .. }))
-            })
-        })
-    }
-
-    fn handoff_work_on_way(&self, marker: &HlsHandoffFirstWindow) -> bool {
-        if self.origin_refresh.in_flight || self.origin_account_manifest_pending == Some(marker.binding_generation) {
-            return true;
-        }
-        let in_window =
-            |proxy_seq: u64| self.origin_window_proxy_seqs.as_ref().is_some_and(|window| window.contains(&proxy_seq));
-        let segment_on_way = self.segments.values().any(|entry| {
-            if entry.proxy_seq < marker.first_new_proxy_seq {
-                return false;
-            }
-            match entry.status {
-                SegmentCacheStatus::Fetching { .. } => true,
-                SegmentCacheStatus::Queued { .. }
-                | SegmentCacheStatus::Discovered
-                | SegmentCacheStatus::FailedRetryable { .. }
-                | SegmentCacheStatus::CapacityDeferred { .. } => in_window(entry.proxy_seq),
-                _ => false,
-            }
-        });
-        if segment_on_way {
-            return true;
-        }
-        let map_on_way = self.maps.values().any(|map| {
-            matches!(map.status, MapCacheStatus::Queued { .. })
-                || (matches!(map.status, MapCacheStatus::Fetching { .. }) && map.origin_fetch_ref.is_some())
-        });
-        if map_on_way {
-            return true;
-        }
-        self.startup.as_ref().is_some_and(|startup| {
-            startup.revisions.iter().any(|(proxy_seq, guard)| {
-                *proxy_seq >= marker.first_new_proxy_seq
-                    && matches!(guard.revision().state(), super::SegmentRevisionState::Pending)
-            })
-        })
+        let Some(marker) = self.handoff_first_window.as_ref() else { return false };
+        !marker.delivered
+            && now_ms < marker.deadline_ms
+            && self.origin_account_binding.as_ref().is_some_and(HlsOriginAccountBinding::is_active)
+            && !self.is_gc_marked_for_removal()
+            && !self.handoff_first_window_member_failed()
     }
 
     /// Begins a new logical start only after the caller has admitted its account.
@@ -804,13 +746,6 @@ impl HlsSession {
         };
         if binding_changed {
             self.origin_provider_session_headers.clear();
-            let marker_still_bound = matches!((&self.handoff_first_window, &binding), (Some(marker), Some(next))
-                if next.input_name == marker.input_name
-                    && next.account_name == marker.account_name
-                    && next.session_owner == marker.session_owner);
-            if !marker_still_bound {
-                self.handoff_first_window = None;
-            }
         }
         self.origin_account_binding = binding;
     }
