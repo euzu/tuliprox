@@ -919,12 +919,15 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     let mut source = source
         .unwrap_or_else(|| resolve_playback_source(&resolved_target, is_live, &input, &session_url, bound_prefer_idx));
 
-    if let PlaybackSource::Group { group, prefer, .. } = &mut source {
-        if prefer.is_none() {
+    if let PlaybackSource::Group { group, prefer, member_requested, .. } = &mut source {
+        if prefer.is_none() && !*member_requested {
             if let Some((gvid, idx)) = bound_prefer {
                 if gvid == group.group_vid.get() {
                     *prefer = Some(idx);
                 }
+            }
+            if prefer.is_none() && resolved_target.group().is_some_and(|g| g.group_vid == group.group_vid) {
+                *prefer = bound_prefer_idx;
             }
         }
     }

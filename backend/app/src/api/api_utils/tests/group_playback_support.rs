@@ -655,14 +655,16 @@ impl GroupPlaybackEnv {
         self.router.clone().oneshot(req).await.expect("endpoint response")
     }
 
-    pub async fn get_m3u_live(&self, vid: u32) -> Response {
+    pub async fn get_m3u_live_from(&self, vid: u32, port: u16) -> Response {
         let mut req = Request::builder()
             .uri(format!("/m3u-stream/live/viewer/secret/{vid}.ts"))
             .body(Body::empty())
             .expect("request builder");
-        req.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+        req.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], port))));
         self.router.clone().oneshot(req).await.expect("endpoint response")
     }
+
+    pub async fn get_m3u_live(&self, vid: u32) -> Response { self.get_m3u_live_from(vid, 12345).await }
 
     pub fn origin_hits(&self, input: &str) -> usize {
         self.origins.get(input).map_or(0, |o| o.requests.lock().expect("mutex").len())

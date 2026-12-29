@@ -140,6 +140,31 @@ async fn manual_switch_reconnect_on_new_port_stays_on_chosen_member() {
 }
 
 #[tokio::test]
+async fn manual_switch_m3u_reconnect_on_new_port_stays_on_chosen_member() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .origin_mode("solis", FakeOriginMode::TsStream(member_ts(SOLIS_PID, 20)))
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 20)))
+        .build()
+        .await;
+    disable_burst(&env);
+    let first = env.get_m3u_live_from(env.group_vid, 12345).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(env.bound_member_input("viewer").await, "solis");
+
+    manual_switch(&env, first, "korath").await.expect("manual switch");
+    assert_eq!(env.bound_member_input("viewer").await, "korath");
+    assert_eq!(preference(&env).await, Some(env.member_vid("korath")));
+
+    let korath_hits_before = env.origin_hits("korath");
+    let solis_hits_before = env.origin_hits("solis");
+    let second = env.get_m3u_live_from(env.group_vid, 12346).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(env.origin_hits("korath"), korath_hits_before + 1, "M3U reconnect must hit korath");
+    assert_eq!(env.origin_hits("solis"), solis_hits_before, "M3U reconnect must not fall back to solis");
+    drop(second);
+}
+
+#[tokio::test]
 async fn automatic_failover_clears_manual_switch_preference() {
     let env = GroupPlaybackEnv::builder(&["solis", "korath"])
         .with_failover(shared::model::FailoverGroupRuntimeConfig {
@@ -184,7 +209,8 @@ async fn automatic_failover_clears_manual_switch_preference() {
     .await
     .expect("drain");
     assert!(settled, "automatic failover back to solis clears the preference");
-    let _ = switch.await;
+    let switch_result = switch.await.expect("manual switch task completed");
+    assert!(switch_result.is_ok(), "manual switch to korath must succeed before automatic failover: {switch_result:?}");
     drop(body);
     assert_eq!(preference(&env).await, None);
 

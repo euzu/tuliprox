@@ -580,7 +580,7 @@ impl UserConnections {
         }
     }
 
-    pub(super) fn record_manual_switch_preference_at(
+    fn record_manual_switch_preference_unpruned(
         &mut self,
         username: &str,
         client_ip: &str,
@@ -592,7 +592,6 @@ impl UserConnections {
         if username.is_empty() || client_ip.is_empty() {
             return;
         }
-        self.prune_expired_manual_switch_preferences(now);
         let prefs = self.manual_switch_preferences.entry(username.to_string()).or_default();
         prefs.insert(
             (client_ip.to_string(), target_id, group_vid),
@@ -607,13 +606,29 @@ impl UserConnections {
         }
     }
 
+    pub(super) fn record_manual_switch_preference_at(
+        &mut self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+        member_vid: u32,
+        now: Instant,
+    ) {
+        if username.is_empty() || client_ip.is_empty() {
+            return;
+        }
+        self.prune_expired_manual_switch_preferences(now);
+        self.record_manual_switch_preference_unpruned(username, client_ip, target_id, group_vid, member_vid, now);
+    }
+
     pub(super) fn sync_shared_manual_switch_preference(
         &mut self,
         target_id: u16,
         group_vid: u32,
         member_vid: Option<u32>,
     ) {
-        let mut keys: Vec<(String, String)> = Vec::new();
+        let mut keys: HashSet<(String, String)> = HashSet::new();
         for data in self.by_key.values() {
             for stream in &data.streams {
                 if stream.preserved || !stream.channel.reads_shared_group_stream(target_id, group_vid) {
@@ -621,17 +636,20 @@ impl UserConnections {
                 }
                 let client_ip =
                     if stream.client_ip.is_empty() { stream.addr.ip().to_string() } else { stream.client_ip.clone() };
-                let key = (stream.username.clone(), client_ip);
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
+                keys.insert((stream.username.clone(), client_ip));
             }
         }
+        if keys.is_empty() {
+            return;
+        }
         let now = Instant::now();
+        if member_vid.is_some() {
+            self.prune_expired_manual_switch_preferences(now);
+        }
         for (username, client_ip) in &keys {
             match member_vid {
                 Some(vid) => {
-                    self.record_manual_switch_preference_at(username, client_ip, target_id, group_vid, vid, now);
+                    self.record_manual_switch_preference_unpruned(username, client_ip, target_id, group_vid, vid, now);
                 }
                 None => self.clear_manual_switch_preference(username, client_ip, target_id, group_vid),
             }
