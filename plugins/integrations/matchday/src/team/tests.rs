@@ -127,7 +127,9 @@ fn reconcile_returns_the_team_guide_channel_and_its_programmes() {
     let channel = &result.guide_channels[0];
     assert_eq!(channel.id, "DetroitLions.nfl");
     assert_eq!(channel.names, ["NFL | Detroit Lions"]);
-    assert_eq!(channel.icon.as_deref(), Some("nfl/DetroitLions/logo.png?style=1&logo=true&fallback=true"));
+    // With the default empty art_base_url the starter's relative guide logo is
+    // omitted and the provider team logo takes its place.
+    assert_eq!(channel.icon.as_deref(), Some("https://a.espncdn.com/i/teamlogos/nfl/500/det.png"));
     assert!(result.channels.is_empty(), "a guide team publishes no managed channel");
 
     let programme = result
@@ -139,6 +141,7 @@ fn reconcile_returns_the_team_guide_channel_and_its_programmes() {
     assert_eq!(programme.start, KICKOFF);
     assert_eq!(programme.stop, KICKOFF + 3 * 3600 + 1800, "football runs 3.5 hours");
     assert_eq!(programme.sub_title.as_deref(), Some("Detroit Lions at Kansas City Chiefs"));
+    assert_eq!(programme.icon.as_deref(), Some("https://a.espncdn.com/i/teamlogos/nfl/500/det.png"));
     let categories: Vec<&str> = programme.categories.iter().map(|category| category.value.as_str()).collect();
     assert_eq!(categories, ["Sports", "Football", "Sports event"]);
     assert!(programme.is_new);
@@ -169,6 +172,83 @@ fn reconcile_returns_the_team_guide_channel_and_its_programmes() {
         .find(|programme| programme.title.as_deref() == Some("No Detroit Lions Game Today"))
         .expect("the next day is idle");
     assert_eq!(idle.start, NOW + 12 * 3600, "the idle day starts at midnight UTC");
+
+    // Relative starter filler art is omitted with the empty base URL, never Some("").
+    let game_title = "NFL Football";
+    assert!(result
+        .programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref() != Some(game_title))
+        .all(|programme| programme.icon.is_none()));
+}
+
+#[test]
+fn a_configured_art_base_url_resolves_the_team_guide_starter_logos() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_team(&[game("evt-1", KICKOFF)]);
+    let settings = Settings::parse(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "teams":[{"league":"nfl","team":"Detroit Lions"}],
+            "templates":{"art_base_url":"https://art.example"},
+            "lifecycle":{}
+        }"#,
+    )
+    .expect("the test settings parse");
+    let result = reconcile(&settings, &request()).expect("the reconcile succeeds");
+
+    assert_eq!(result.guide_channels.len(), 1);
+    let channel = &result.guide_channels[0];
+    assert_eq!(
+        channel.icon.as_deref(),
+        Some("https://art.example/nfl/DetroitLions/logo.png?style=1&logo=true&fallback=true")
+    );
+    let game = result
+        .programmes
+        .iter()
+        .find(|programme| programme.title.as_deref() == Some("NFL Football"))
+        .expect("the game programme exists");
+    assert!(game.icon.as_deref().is_some_and(|icon| icon.starts_with("https://art.example/")), "{:?}", game.icon);
+    let pregame = result
+        .programmes
+        .iter()
+        .find(|programme| {
+            programme.title.as_deref().is_some_and(|title| title.starts_with("Coming up: NFL Football at "))
+        })
+        .expect("the pregame register exists");
+    assert!(pregame.icon.as_deref().is_some_and(|icon| icon.starts_with("https://art.example/")), "{:?}", pregame.icon);
+}
+
+#[test]
+fn an_empty_art_base_url_without_a_provider_logo_keeps_every_icon_empty() {
+    mock::reset();
+    mock::set_now(NOW);
+    let mut away = lions();
+    away.logo_url = None;
+    let mut seeded = game("evt-1", KICKOFF);
+    seeded.away = away;
+    seeded.home.logo_url = None;
+    // The guide team itself also carries no provider logo.
+    let mut detroit = lions();
+    detroit.logo_url = None;
+    cache::store_teams("nfl", &[chiefs(), detroit], cache::TTL_TEAM_INFO_SECS).expect("the team list is cached");
+    cache::store_team_schedule("nfl", "8", &[seeded], cache::TTL_SCHEDULE_SECS).expect("the schedule is cached");
+    let result = reconcile(&settings("", "{}"), &request()).expect("the reconcile succeeds");
+
+    assert_eq!(result.guide_channels.len(), 1);
+    let channel = &result.guide_channels[0];
+    assert_eq!(channel.icon, None);
+    let game = result
+        .programmes
+        .iter()
+        .find(|programme| programme.title.as_deref() == Some("NFL Football"))
+        .expect("the game programme exists");
+    assert_eq!(game.icon, None);
+    assert!(result.programmes.iter().all(|programme| programme.icon.is_none()));
 }
 
 #[test]

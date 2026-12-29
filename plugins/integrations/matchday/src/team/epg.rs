@@ -25,7 +25,7 @@ use crate::{
         conditions::ConditionSelector,
         context::{GameContext, RenderSettings, TeamChannelContext, TemplateContext},
         model::Template,
-        resolver::TemplateResolver,
+        resolver::{apply_art_base_url, TemplateResolver},
     },
     time,
 };
@@ -95,7 +95,12 @@ pub fn channel_identity(
         .filter(|art| !art.trim().is_empty())
         .map(|art| resolver.resolve_art(art, &context))
         .filter(|art| !art.trim().is_empty())
-        .or_else(|| team.logo_url.clone().filter(|art| !art.trim().is_empty()));
+        .or_else(|| {
+            team.logo_url
+                .as_deref()
+                .map(|art| apply_art_base_url(art, &render.art_base_url))
+                .filter(|art| !art.trim().is_empty())
+        });
     ChannelIdentity { name, logo }
 }
 
@@ -243,11 +248,18 @@ fn event_programme(
         .or_else(|| selection.fields.get("art_url"))
         .cloned()
         .unwrap_or_else(|| template.art().to_string());
-    let icon = if art.trim().is_empty() {
-        identity.logo.clone().or_else(|| event.home.logo_url.clone().filter(|art| !art.trim().is_empty()))
-    } else {
-        Some(resolver.resolve_art(&art, context)).filter(|art| !art.trim().is_empty())
-    };
+    let icon = (!art.trim().is_empty())
+        .then(|| resolver.resolve_art(&art, context))
+        .filter(|art| !art.trim().is_empty())
+        .or_else(|| identity.logo.clone())
+        .or_else(|| {
+            event
+                .home
+                .logo_url
+                .as_deref()
+                .map(|art| apply_art_base_url(art, &resolver.settings().art_base_url))
+                .filter(|art| !art.trim().is_empty())
+        });
     let categories = template
         .xmltv_categories
         .iter()

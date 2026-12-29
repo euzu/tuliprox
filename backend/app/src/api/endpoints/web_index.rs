@@ -23,7 +23,7 @@ use shared::{
     utils::{concat_path_leading_slash, sanitize_sensitive_info, CONSTANTS},
 };
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 use tower::{Service, ServiceExt};
@@ -555,6 +555,34 @@ pub fn index_register_without_path(web_dir_path: &Path) -> axum::Router<Arc<AppS
         )
 }
 
+async fn serve_web_root_file(web_dir: &Path, filename: &str, req: Request<Body>) -> axum::response::Response {
+    if filename.contains('/') || filename.contains('\\') || filename.contains('\0') {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    let mut components = Path::new(filename).components();
+    if !matches!((components.next(), components.next()), (Some(Component::Normal(_)), None)) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(canonical_web_dir) = tokio::fs::canonicalize(web_dir).await else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    let full_path = web_dir.join(filename);
+    let Ok(canonical_file_path) = tokio::fs::canonicalize(&full_path).await else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    if !canonical_file_path.starts_with(&canonical_web_dir) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    if !tokio::fs::metadata(&canonical_file_path).await.is_ok_and(|meta| meta.is_file()) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = mime_guess::from_path(&full_path).first_or_octet_stream();
+    match ServeFile::new_with_mime(canonical_file_path, &mime).oneshot(req).await {
+        Ok(response) => response.into_response(),
+        Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub fn index_register_with_path(web_dir_path: &Path, web_ui_path: &str) -> axum::Router<Arc<AppState>> {
     let web_dir_path_clone = PathBuf::from(web_dir_path);
     let web_ui_router = axum::Router::new()
@@ -562,11 +590,11 @@ pub fn index_register_with_path(web_dir_path: &Path, web_ui_path: &str) -> axum:
         .route("/config.json", axum::routing::get(index_config))
         .route(
             "/{filename}",
-            axum::routing::get(async move |axum::extract::Path(filename): axum::extract::Path<String>| {
-                let full_path = web_dir_path_clone.join(&filename);
-                let svc = ServeFile::new(full_path);
-                svc.oneshot(Request::new(Body::empty())).await
-            }),
+            axum::routing::get(
+                async move |axum::extract::Path(filename): axum::extract::Path<String>, req: Request<Body>| {
+                    serve_web_root_file(&web_dir_path_clone, &filename, req).await
+                },
+            ),
         )
         .fallback({
             let mut serve_dir = tower_http::services::ServeDir::new(web_dir_path);
@@ -629,7 +657,10 @@ pub fn index_register_with_path(web_dir_path: &Path, web_ui_path: &str) -> axum:
 
 #[cfg(test)]
 mod tests {
-    use super::{api_user_can_authenticate, api_user_sign_in, index_register_without_path, player_policy};
+    use super::{
+        api_user_can_authenticate, api_user_sign_in, index_register_with_path, index_register_without_path,
+        player_policy,
+    };
     use crate::{
         api::model::create_test_app_state,
         auth::create_jwt_api_user,
@@ -1148,5 +1179,82 @@ mod tests {
         set_web_player(&app_state, true);
         let accepted = router.oneshot(refresh(&opened_token)).await.unwrap();
         assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn web_root_file_route_rejects_traversal_and_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let web_dir = dir.path().join("web");
+        std::fs::create_dir_all(web_dir.join("subdir")).unwrap();
+        std::fs::write(web_dir.join("ok.txt"), "hello").unwrap();
+        let secret_path = dir.path().join("secret.txt");
+        std::fs::write(&secret_path, "secret-value").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_path, web_dir.join("link.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            let payload_path = web_dir.join("payload");
+            std::fs::write(&payload_path, "console.log(1);").unwrap();
+            std::os::unix::fs::symlink(&payload_path, web_dir.join("app.js")).unwrap();
+        }
+
+        let app_state = create_test_app_state(Config::default());
+        let router = index_register_with_path(&web_dir, "admin").with_state(app_state);
+
+        let ok =
+            router.clone().oneshot(Request::builder().uri("/admin/ok.txt").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok_body = to_bytes(ok.into_body(), 1024).await.unwrap();
+        assert_eq!(ok_body.as_ref(), b"hello");
+
+        let head = router
+            .clone()
+            .oneshot(Request::builder().method(Method::HEAD).uri("/admin/ok.txt").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        let head_body = to_bytes(head.into_body(), 1024).await.unwrap();
+        assert!(head_body.is_empty());
+
+        #[cfg(unix)]
+        {
+            let js = router
+                .clone()
+                .oneshot(Request::builder().uri("/admin/app.js").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(js.status(), StatusCode::OK);
+            let content_type = js
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(content_type.contains("javascript"), "unexpected content-type: {content_type}");
+            let js_body = to_bytes(js.into_body(), 1024).await.unwrap();
+            assert_eq!(js_body.as_ref(), b"console.log(1);");
+        }
+
+        let encoded_abs = secret_path.to_string_lossy().replace('/', "%2f");
+        let mut blocked = vec![
+            "/admin/..%2fsecret.txt".to_string(),
+            "/admin/..%2Fsecret.txt".to_string(),
+            format!("/admin/{encoded_abs}"),
+            "/admin/..%5csecret.txt".to_string(),
+            "/admin/ok.txt%00".to_string(),
+            "/admin/subdir".to_string(),
+            "/admin/sub/..%2f..%2fsecret.txt".to_string(),
+        ];
+        #[cfg(unix)]
+        blocked.push("/admin/link.txt".to_string());
+
+        for uri in blocked {
+            let response =
+                router.clone().oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(!body.windows(b"secret-value".len()).any(|w| w == b"secret-value"), "secret leaked for {uri}");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 }

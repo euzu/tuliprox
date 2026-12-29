@@ -120,21 +120,28 @@ impl TemplateResolver {
     }
 }
 
-/// Prefixes a relative art path with the configured base URL. Absolute URLs
-/// pass through unchanged.
+/// Prefixes a relative art path with the configured base URL. Relative
+/// values return empty when `base_url` is empty, so a relative starter path
+/// never reaches the guide or playlist without a host. Absolute URLs pass
+/// through unchanged (a leading `/` is stripped first).
 #[must_use]
 pub fn apply_art_base_url(value: &str, base_url: &str) -> String {
+    let value = value.trim();
     if value.is_empty() {
         return String::new();
     }
     let stripped = value.trim_start_matches('/');
+    if stripped.is_empty() {
+        return String::new();
+    }
     if is_absolute_url(stripped) {
         return stripped.to_string();
     }
-    if base_url.is_empty() {
-        return value.to_string();
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
     }
-    format!("{}/{}", base_url.trim_end_matches('/'), stripped)
+    format!("{base}/{stripped}")
 }
 
 fn is_absolute_url(value: &str) -> bool {
@@ -493,11 +500,71 @@ mod tests {
         );
         assert_eq!(apply_art_base_url("https://cdn/x.png", "https://art.example"), "https://cdn/x.png");
         assert_eq!(apply_art_base_url("/https://cdn/x.png", "https://art.example"), "https://cdn/x.png");
-        assert_eq!(apply_art_base_url("nba/A/B/cover.png", ""), "nba/A/B/cover.png");
+        assert_eq!(apply_art_base_url("nba/A/B/cover.png", ""), "");
         assert_eq!(apply_art_base_url("", "https://art.example"), "");
         assert_eq!(
             apply_art_base_url(&apply_art_base_url("x.png", "https://art.example/"), "https://art.example"),
             "https://art.example/x.png"
+        );
+    }
+
+    #[test]
+    fn art_base_url_omits_relative_values_for_an_empty_base() {
+        for base in ["", "   ", "///"] {
+            assert_eq!(apply_art_base_url("nba/A/B/cover.png", base), "", "base `{base}`");
+        }
+    }
+
+    #[test]
+    fn art_base_url_passes_absolute_urls_through_with_an_empty_base() {
+        for (value, expected) in [
+            ("http://cdn.example/x.png", "http://cdn.example/x.png"),
+            ("https://cdn.example/x.png", "https://cdn.example/x.png"),
+            ("/https://cdn.example/x.png", "https://cdn.example/x.png"),
+        ] {
+            assert_eq!(apply_art_base_url(value, ""), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn art_base_url_joins_paths_across_slash_variants() {
+        for (value, base, expected) in [
+            ("nba/A/B/cover.png", "https://art.example", "https://art.example/nba/A/B/cover.png"),
+            ("/nba/A/B/cover.png", "https://art.example", "https://art.example/nba/A/B/cover.png"),
+            ("nba/A/B/cover.png", "https://art.example/", "https://art.example/nba/A/B/cover.png"),
+            ("/nba/A/B/cover.png", "https://art.example/", "https://art.example/nba/A/B/cover.png"),
+        ] {
+            assert_eq!(apply_art_base_url(value, base), expected, "{value} + {base}");
+        }
+    }
+
+    #[test]
+    fn art_base_url_returns_empty_for_whitespace_or_slash_only_values() {
+        assert_eq!(apply_art_base_url("   ", "https://art.example"), "");
+        assert_eq!(apply_art_base_url("/", "https://art.example"), "");
+        assert_eq!(apply_art_base_url("///", "https://art.example"), "");
+    }
+
+    #[test]
+    fn resolve_art_applies_the_art_base_url() {
+        use crate::templates::context::{RenderSettings, TemplateContext};
+
+        let context = TemplateContext::default();
+        let render =
+            |art_base_url: &str| RenderSettings { art_base_url: art_base_url.to_string(), ..RenderSettings::default() };
+
+        assert_eq!(TemplateResolver::new(render("")).resolve_art("nba/A/B/cover.png", &context), "");
+        assert_eq!(
+            TemplateResolver::new(render("https://art.example")).resolve_art("nba/A/B/cover.png", &context),
+            "https://art.example/nba/A/B/cover.png"
+        );
+        assert_eq!(
+            TemplateResolver::new(render("")).resolve_art("https://cdn.example/x.png", &context),
+            "https://cdn.example/x.png"
+        );
+        assert_eq!(
+            TemplateResolver::new(render("https://art.example")).resolve_art("https://cdn.example/x.png", &context),
+            "https://cdn.example/x.png"
         );
     }
 

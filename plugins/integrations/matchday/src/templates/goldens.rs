@@ -405,7 +405,9 @@ fn event_starter_case(
     assert_eq!(rendered.subtitle, expected.subtitle, "{name}: event subtitle");
     assert_eq!(rendered.description, expected.description, "{name}: event description");
     assert_eq!(rendered.categories, expected.categories, "{name}: event categories");
-    assert_eq!(rendered.icon, expected.icon, "{name}: event icon");
+    // The golden icon records the starter template's relative path; with the
+    // default empty base URL the resolver omits it.
+    assert_eq!(rendered.icon, "", "{name}: event icon with an empty base URL");
 
     // Filler registers, rendered from the same context.
     let config = EventFillerConfig {
@@ -423,7 +425,31 @@ fn event_starter_case(
     assert_eq!(pregame.title, expected.title, "{name}: pregame title");
     assert_eq!(pregame.subtitle, expected.subtitle, "{name}: pregame subtitle");
     assert_eq!(pregame.description, expected.description, "{name}: pregame description");
-    assert_eq!(pregame.icon, expected.icon, "{name}: pregame icon");
+    assert_eq!(pregame.icon, "", "{name}: pregame icon with an empty base URL");
+
+    // With a base URL the golden relative paths resolve under the prefix,
+    // while a golden with no icon stays empty.
+    let with_base = RenderSettings { art_base_url: "https://art.example".into(), ..render.clone() };
+    let rendered = resolve_fields(template, context.game_context.as_ref(), &context, true, &with_base);
+    let expected_event = event_block(&golden_blocks);
+    let expected_event_icon = if expected_event.icon.is_empty() {
+        String::new()
+    } else {
+        format!("https://art.example/{}", expected_event.icon)
+    };
+    assert_eq!(rendered.icon, expected_event_icon, "{name}: event icon with a base URL");
+    let pregame = filler_fields(
+        &select(crate::filler::FillerType::Pregame, &to_team_config(&config), &context, false),
+        &context,
+        &with_base,
+    );
+    let expected_pregame = pregame_block(&golden_blocks);
+    let expected_pregame_icon = if expected_pregame.icon.is_empty() {
+        String::new()
+    } else {
+        format!("https://art.example/{}", expected_pregame.icon)
+    };
+    assert_eq!(pregame.icon, expected_pregame_icon, "{name}: pregame icon with a base URL");
 }
 
 fn to_team_config(config: &EventFillerConfig) -> FillerConfig {
@@ -504,8 +530,17 @@ fn day_fillers(
     template: &Template,
     fixture: fn() -> (TemplateContext, TeamChannelContext, Vec<Event>, TeamStats),
 ) -> Vec<Programme> {
+    day_fillers_with_base(template, fixture, "")
+}
+
+fn day_fillers_with_base(
+    template: &Template,
+    fixture: fn() -> (TemplateContext, TeamChannelContext, Vec<Event>, TeamStats),
+    art_base_url: &str,
+) -> Vec<Programme> {
     let (context, config, schedule, stats) = fixture();
     let mut options = team_filler_options();
+    options.art_base_url = art_base_url.to_string();
     options.stats_by_team.insert(config.team_id.clone(), stats.clone());
     if let Some(game) = context.game_context.as_ref() {
         if let (Some(opponent), Some(opponent_stats)) = (game.opponent.as_ref(), game.opponent_stats.as_ref()) {
@@ -533,9 +568,15 @@ fn team_filler_uses_six_hour_blocks_and_covers_the_day() {
         pregame[0].description.as_deref(),
         Some("The Boston Celtics (10-2) host the Detroit Pistons (8-4) today at 3:00 PM EDT.")
     );
+    assert_eq!(pregame[0].icon, None);
+
+    // With a base URL the same filler resolves under the prefix.
+    let with_base = day_fillers_with_base(template("Default Team (Starter)"), nba_fixture, "https://art.example");
+    let pregame: Vec<&Programme> = with_base.iter().filter(|p| p.title.starts_with("Coming up")).collect();
+    assert!(!pregame.is_empty());
     assert_eq!(
         pregame[0].icon.as_deref(),
-        Some("nba/DetroitPistons/BostonCeltics/cover.png?style=1&logo=true&fallback=true")
+        Some("https://art.example/nba/DetroitPistons/BostonCeltics/cover.png?style=1&logo=true&fallback=true")
     );
 }
 
