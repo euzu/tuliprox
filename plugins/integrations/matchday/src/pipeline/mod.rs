@@ -430,13 +430,45 @@ impl Renderer {
     }
 
     /// The rendered channel logo, when the template carries one.
+    ///
+    /// When the template's logo resolves to nothing - a relative starter
+    /// path with an empty `art_base_url` - the channel falls back to a
+    /// provider team or league logo instead of emitting a host-less path.
     #[must_use]
     pub fn channel_logo(&self, channel: &PlannedChannel) -> Option<String> {
         let template = self.template_for(channel);
-        let art = template.event_channel_logo_url.as_deref().filter(|art| !art.trim().is_empty())?;
-        let (context, _) = self.context(channel);
-        let logo = self.resolver().resolve_art(art, &context);
-        (!logo.trim().is_empty()).then_some(logo)
+        if let Some(art) = template.event_channel_logo_url.as_deref().filter(|art| !art.trim().is_empty()) {
+            let (context, _) = self.context(channel);
+            let logo = self.resolver().resolve_art(art, &context);
+            if !logo.trim().is_empty() {
+                return Some(logo);
+            }
+        }
+        self.fallback_channel_logo(channel)
+    }
+
+    /// The first provider logo of `channel`, normalized through the art base
+    /// URL: the feed team's, then the home and away teams', then the league's.
+    /// A relative URL with an empty `art_base_url` yields nothing and is
+    /// skipped.
+    fn fallback_channel_logo(&self, channel: &PlannedChannel) -> Option<String> {
+        let base = &self.render.art_base_url;
+        let normalize = |url: &str| {
+            let logo = crate::templates::resolver::apply_art_base_url(url, base);
+            (!logo.trim().is_empty()).then_some(logo)
+        };
+        [
+            Self::feed_team(channel).and_then(|team| team.logo_url.as_deref()),
+            channel.event.home.logo_url.as_deref(),
+            channel.event.away.logo_url.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(normalize)
+        .or_else(|| {
+            let league_logo = crate::templates::league_info::league_logo(&channel.event.league);
+            normalize(&league_logo)
+        })
     }
 
     /// The event programme and the filler around it, keyed by `channel_id`.
@@ -519,8 +551,9 @@ impl Renderer {
             selection.fields.get("description").map(|text| resolver.resolve(text, &context)).unwrap_or_default();
         let art =
             selection.fields.get("program_art_url").map_or_else(|| template.art().to_string(), |text| text.clone());
-        let icon =
-            (!art.trim().is_empty()).then(|| resolver.resolve_art(&art, &context)).filter(|icon| !icon.is_empty());
+        let icon = (!art.trim().is_empty())
+            .then(|| resolver.resolve_art(&art, &context))
+            .filter(|icon| !icon.trim().is_empty());
         let categories = self.categories(template, &resolver, &context);
         // Between two days of play the match is live, but no day is on.
         let is_on = !is_multi_day || (start..stop).contains(&self.now);

@@ -1314,7 +1314,11 @@ pub fn get_teams(settings: &Settings, request: &GetTeams) -> Result<TeamsView, S
                 })
                 .unwrap_or_else(|| crate::team::epg::ChannelIdentity {
                     name: team.display().to_string(),
-                    logo: team.logo_url.clone(),
+                    logo: team
+                        .logo_url
+                        .as_deref()
+                        .map(|logo| crate::templates::resolver::apply_art_base_url(logo, &render.art_base_url))
+                        .filter(|logo| !logo.trim().is_empty()),
                 });
         let schedule = cache::load_team_schedule_present(&entry.config.league, &team.id);
         let games = schedule.as_deref().unwrap_or(&[]);
@@ -2233,9 +2237,9 @@ mod tests {
     fn the_team_pages_walk_every_filtered_team_once() {
         mock::reset();
         mock::set_now(NOW);
-        // The settings cap the team list at 200 entries, so the nfl list stays
-        // under it while the padded channel ids still force several pages.
-        let nfl: Vec<Team> = (0..150).map(|index| team(&format!("n{index:03}"), &format!("Alpha {index}"))).collect();
+        // The settings cap the team list at 200 entries, so the combined list
+        // stays under it while the padded channel ids still force several pages.
+        let nfl: Vec<Team> = (0..175).map(|index| team(&format!("n{index:03}"), &format!("Alpha {index}"))).collect();
         let nba: Vec<Team> = (0..20).map(|index| team(&format!("b{index:03}"), &format!("Bravo {index}"))).collect();
         crate::cache::store_teams("nfl", &nfl, crate::cache::TTL_TEAM_INFO_SECS).expect("the team list is cached");
         crate::cache::store_teams("nba", &nba, crate::cache::TTL_TEAM_INFO_SECS).expect("the team list is cached");
@@ -2246,7 +2250,7 @@ mod tests {
             configs.push(format!(r#"{{"league":"nba","team":"{}"}}"#, entry.id));
         }
         for entry in &nfl {
-            let channel_id = format!("{}{}", entry.id, "x".repeat(200));
+            let channel_id = format!("{}{}", entry.id, "x".repeat(240));
             configs.push(format!(r#"{{"league":"nfl","team":"{}","channel_id":"{channel_id}"}}"#, entry.id));
         }
         let settings = configured(&format!(r#"{{"leagues":["nfl","nba"],"teams":[{}]}}"#, configs.join(",")));

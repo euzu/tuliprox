@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "Zeitzone anzeigen",
   "settings.templates.matchup_order.title": "Paarungsreihenfolge",
   "settings.templates.art_base_url.title": "Basis-URL für Artwork",
-  "settings.templates.art_base_url.description": "Präfix für relative Logo- und Artwork-Pfade.",
+  "settings.templates.art_base_url.description": "Basis-URL für die relativen Logo- und Artwork-Pfade im game-thumbs-Layout der eingebauten Starter-Vorlagen (z. B. https://art.example.com). Leer lassen, um relative Pfade auszulassen und auf Anbieter-Logos zurückzufallen; absolute URLs funktionieren immer.",
   "settings.filler.title": "Füller",
   "settings.filler.description": "Vor- und Nachspiel-Sendungen um ein Event und Leerlaufinhalte für Team-Kanäle.",
   "settings.filler.pregame.title": "Vor-dem-Spiel-Füller",

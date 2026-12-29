@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "إظهار المنطقة الزمنية",
   "settings.templates.matchup_order.title": "ترتيب المواجهة",
   "settings.templates.art_base_url.title": "عنوان الرسوم الأساسي",
-  "settings.templates.art_base_url.description": "بادئة مسارات الشعارات والرسوم النسبية.",
+  "settings.templates.art_base_url.description": "العنوان الأساسي لمسارات الشعارات والرسوم النسبية بتنسيق game-thumbs التي تستخدمها قوالب البداية المدمجة (مثال: https://art.example.com). اتركه فارغا لحذف المسارات النسبية واستخدام شعارات المزود؛ عناوين URL المطلقة تعمل دائما.",
   "settings.filler.title": "الحشو",
   "settings.filler.description": "برامج ما قبل المباراة وبعدها حول حدث، ومحتوى الخمول لقنوات الفرق.",
   "settings.filler.pregame.title": "حشو ما قبل المباراة",

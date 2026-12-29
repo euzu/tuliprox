@@ -253,7 +253,7 @@ with a stable id, `DetroitLions.nfl` by default:
 | `numbering` | see below | `range_start` (101), `range_end` (open), `stability` (compact/gap/strict), `gap_size`, `order`, `sport_order`, `league_order`, `priority_teams`, `pins`, `reset_enabled`, `reset_time_minutes`, `timezone`. |
 | `channel_group` | `{sport} \| {league}` | The group pattern, a string. Tokens: `{sport}`, `{league}`, `{league_id}`, `{league_abbrev}`, `{exception_keyword}`. |
 | `fallback_streams` | `best_only` | `best_only` or `failover`. |
-| `templates` | built-in starters | `items` (custom templates, replacing a built-in of the same name), `assignments`, `fallback` (default `Default Event (Starter)`), render preferences. |
+| `templates` | built-in starters | `items` (custom templates, replacing a built-in of the same name), `assignments`, `fallback` (default `Default Event (Starter)`), render preferences, `art_base_url` (empty by default; omits relative starter paths and falls back to provider logos). |
 | `filler` | all on | `pregame`, `postgame`, `idle` switches and `pregame_minutes`/`postgame_minutes` (0 fills the whole window). |
 | `auto_update` | `true` | Ask the host for a playlist update when a lifecycle window opens or closes. |
 

@@ -385,8 +385,12 @@ impl FillerGenerator {
                 }
             }
 
-            let icon =
-                template.art_url.as_deref().filter(|art| !art.is_empty()).map(|art| resolver.resolve_art(art, context));
+            let icon = template
+                .art_url
+                .as_deref()
+                .filter(|art| !art.trim().is_empty())
+                .map(|art| resolver.resolve_art(art, context))
+                .filter(|icon| !icon.trim().is_empty());
 
             let categories = self
                 .config

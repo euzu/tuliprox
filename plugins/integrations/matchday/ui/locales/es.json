@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "Mostrar zona horaria",
   "settings.templates.matchup_order.title": "Orden del enfrentamiento",
   "settings.templates.art_base_url.title": "URL base de imágenes",
-  "settings.templates.art_base_url.description": "Prefijo de las rutas relativas de logos e imágenes.",
+  "settings.templates.art_base_url.description": "URL base para las rutas relativas de logos e imágenes con formato game-thumbs usadas por las plantillas iniciales integradas (p. ej. https://art.example.com). Déjela vacía para omitir las rutas relativas y usar los logos del proveedor; las URL absolutas siempre funcionan.",
   "settings.filler.title": "Relleno",
   "settings.filler.description": "Programas previos y posteriores a un evento, y contenido de inactividad para canales de equipo.",
   "settings.filler.pregame.title": "Relleno previo al partido",

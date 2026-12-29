@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: rejected path traversal, absolute paths, and symlink escapes on the Web UI root file route when `web_ui.path` is configured (security issue reported by https://uc.surf).
+
 - Added a `stremio` target output: a target with an `xtream` or `m3u` output installs in Stremio as its own addon
   with a per-target manifest, token-in-path authentication, catalog search and paging, the current EPG programme
   as the live description, series episode lists, and `hls` or `ts` live streams via `stream_format` (`ts` sets
@@ -13,6 +15,9 @@
 - Matchday: separate feeds are now also recognised from a team name outside the matchup (for example
   `(Rockets In-Arena)`) and from a custom `feed_team` regex on `sources[]`, after the configured and
   built-in Home/Away badges.
+- Fixed: Matchday with an empty `templates.art_base_url` (the default) no longer emits relative starter
+  logo and artwork paths; event and team channels fall back to provider team and league logos instead.
+  The `art_base_url` setup for a self-hosted `game-thumbs` server is documented.
 
 - Fixed: an HLS stream no longer ends right after a failover when the new group member needs a moment for its first
   segments. Tuliprox now waits for them, at most 15 seconds.
