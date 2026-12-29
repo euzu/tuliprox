@@ -346,6 +346,73 @@ async fn direct_member_request_does_not_clear_manual_switch_preference() {
 }
 
 #[tokio::test]
+async fn concurrent_stale_open_does_not_clear_newer_manual_switch_preference() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .origin_mode(
+            "solis",
+            FakeOriginMode::GatedTsStream {
+                bytes: member_ts(SOLIS_PID, 20),
+                gate: Arc::clone(&gate),
+                entered: Arc::clone(&entered),
+            },
+        )
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 20)))
+        .build()
+        .await;
+    disable_burst(&env);
+
+    // Open socket 1 on solis and let it proceed.
+    let router1 = env.router.clone();
+    let group_vid = env.group_vid;
+    let first_task = tokio::spawn(async move {
+        let mut req = axum::http::Request::builder()
+            .uri(format!("/live/viewer/secret/{group_vid}.ts"))
+            .body(axum::body::Body::empty())
+            .expect("request builder");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345))));
+        tower::ServiceExt::oneshot(router1, req).await.expect("endpoint response")
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("socket 1 entered solis");
+    gate.notify_one();
+    let first = first_task.await.expect("socket 1 task");
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(env.bound_member_input("viewer").await, "solis");
+
+    // Start socket 2 with prefer=None and pause it inside solis open.
+    let router2 = env.router.clone();
+    let second_task = tokio::spawn(async move {
+        let mut req = axum::http::Request::builder()
+            .uri(format!("/live/viewer/secret/{group_vid}.ts"))
+            .body(axum::body::Body::empty())
+            .expect("request builder");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12346))));
+        tower::ServiceExt::oneshot(router2, req).await.expect("endpoint response")
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("socket 2 entered solis");
+
+    // While socket 2 is paused, manually switch socket 1 to korath.
+    manual_switch(&env, first, "korath").await.expect("manual switch");
+    assert_eq!(preference(&env).await, Some(env.member_vid("korath")));
+
+    // Resume socket 2: its stale solis open must not clear the korath preference.
+    gate.notify_one();
+    let second = second_task.await.expect("socket 2 task");
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(preference(&env).await, Some(env.member_vid("korath")));
+    drop(second);
+
+    let korath_hits_before = env.origin_hits("korath");
+    let solis_hits_before = env.origin_hits("solis");
+    let third = env.get_xtream_live_from(env.group_vid, 12347).await;
+    assert_eq!(third.status(), StatusCode::OK);
+    assert_eq!(env.origin_hits("korath"), korath_hits_before + 1, "reconnect must stay on korath");
+    assert_eq!(env.origin_hits("solis"), solis_hits_before, "reconnect must not fall back to solis");
+    drop(third);
+}
+
+#[tokio::test]
 async fn head_and_repeated_reads_do_not_consume_preference() {
     let env = GroupPlaybackEnv::builder(&["solis", "korath"])
         .origin_mode("solis", FakeOriginMode::TsStream(member_ts(SOLIS_PID, 20)))

@@ -1456,30 +1456,24 @@ async fn bind_group_member(
             )
             .await;
     }
-    // A group open that lands elsewhere ends the stale manual switch preference.
-    if !request.is_head
-        && derived.item_type == PlaylistItemType::Live
-        && matches!(request.source, PlaybackSource::Group { member_requested: false, .. })
-    {
-        let client_ip = effective_client_ip(&request.fingerprint.client_ip, &request.fingerprint.addr);
-        if let Some(preferred_vid) = request
-            .app_state
-            .active_users
-            .manual_switch_preference(&request.user.username, &client_ip, request.target.id, group.group_vid.get())
-            .await
-        {
-            if preferred_vid != member_binding.member_vid {
-                request
-                    .app_state
-                    .active_users
-                    .clear_manual_switch_preference_if_member(
-                        &request.user.username,
-                        &client_ip,
-                        request.target.id,
-                        group.group_vid.get(),
-                        preferred_vid,
-                    )
-                    .await;
+    // A group open that fell back from its preferred member ends that stale manual switch preference.
+    if !request.is_head && derived.item_type == PlaylistItemType::Live {
+        if let PlaybackSource::Group { prefer: Some(preferred_idx), member_requested: false, .. } = request.source {
+            if let Some(preferred_vid) = group.members.get(preferred_idx).map(|m| m.member_vid.get()) {
+                if preferred_vid != member_binding.member_vid {
+                    let client_ip = effective_client_ip(&request.fingerprint.client_ip, &request.fingerprint.addr);
+                    request
+                        .app_state
+                        .active_users
+                        .clear_manual_switch_preference_if_member(
+                            &request.user.username,
+                            &client_ip,
+                            request.target.id,
+                            group.group_vid.get(),
+                            preferred_vid,
+                        )
+                        .await;
+                }
             }
         }
     }

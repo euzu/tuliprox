@@ -131,6 +131,12 @@ pub(crate) enum FakeOriginMode {
     TsThenStall(Vec<u8>),
     /// The bytes repeated every 50 ms until the client disconnects.
     TsStream(Vec<u8>),
+    /// Signals `entered` on request, waits for `gate` before sending headers and streaming `bytes`.
+    GatedTsStream {
+        bytes: Vec<u8>,
+        gate: Arc<tokio::sync::Notify>,
+        entered: Arc<tokio::sync::Notify>,
+    },
     /// Accepts the request and never answers.
     Silent,
     StalkerRetry {
@@ -220,6 +226,27 @@ pub(in crate::api::api_utils::tests) async fn spawn_controlled_fake_origin(
                     while socket.write_all(bytes).await.is_ok() {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
+                }
+                FakeOriginMode::GatedTsStream { bytes, gate, entered } => {
+                    let bytes = bytes.clone();
+                    let gate = Arc::clone(gate);
+                    let entered = Arc::clone(entered);
+                    tokio::spawn(async move {
+                        entered.notify_one();
+                        let mut probe = [0_u8; 1];
+                        let disconnected = tokio::select! {
+                            () = gate.notified() => false,
+                            _ = socket.read(&mut probe) => true,
+                        };
+                        if disconnected {
+                            return;
+                        }
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        while socket.write_all(&bytes).await.is_ok() {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    });
                 }
                 FakeOriginMode::Silent => {
                     let mut probe = [0_u8; 1];
