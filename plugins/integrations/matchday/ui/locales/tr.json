@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "Saat dilimini göster",
   "settings.templates.matchup_order.title": "Eşleşme sırası",
   "settings.templates.art_base_url.title": "Görsel temel URL'si",
-  "settings.templates.art_base_url.description": "Yerleşik başlangıç şablonlarının kullandığı game-thumbs düzenindeki göreli logo ve görsel yolları için temel URL (örn. https://art.example.com). Göreli yolları atlamak ve sağlayıcı logolarına dönmek için boş bırakın; mutlak URL'ler her zaman çalışır.",
+  "settings.templates.art_base_url.description": "Yerleşik başlangıç şablonlarının kullandığı game-thumbs düzenindeki göreli logo ve görsel yolları için temel URL (örn. https://art.example.com). Göreli program ve dolgu görsellerini atlamak için boş bırakın (etkinlik kanalları sağlayıcının takım veya lig logolarına, takım kanalları yalnızca sağlayıcının takım logosuna döner). Mutlak URL'lere önek eklenmez.",
   "settings.filler.title": "Dolgu",
   "settings.filler.description": "Bir etkinliğin çevresindeki maç öncesi ve sonrası programlar ile takım kanalları için boşta içerik.",
   "settings.filler.pregame.title": "Maç öncesi dolgu",

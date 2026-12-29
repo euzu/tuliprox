@@ -576,7 +576,8 @@ async fn serve_web_root_file(web_dir: &Path, filename: &str, req: Request<Body>)
     if !tokio::fs::metadata(&canonical_file_path).await.is_ok_and(|meta| meta.is_file()) {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
-    match ServeFile::new(canonical_file_path).oneshot(req).await {
+    let mime = mime_guess::from_path(&full_path).first_or_octet_stream();
+    match ServeFile::new_with_mime(canonical_file_path, &mime).oneshot(req).await {
         Ok(response) => response.into_response(),
         Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
     }
@@ -1190,6 +1191,12 @@ mod tests {
         std::fs::write(&secret_path, "secret-value").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&secret_path, web_dir.join("link.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            let payload_path = web_dir.join("payload");
+            std::fs::write(&payload_path, "console.log(1);").unwrap();
+            std::os::unix::fs::symlink(&payload_path, web_dir.join("app.js")).unwrap();
+        }
 
         let app_state = create_test_app_state(Config::default());
         let router = index_register_with_path(&web_dir, "admin").with_state(app_state);
@@ -1208,6 +1215,25 @@ mod tests {
         assert_eq!(head.status(), StatusCode::OK);
         let head_body = to_bytes(head.into_body(), 1024).await.unwrap();
         assert!(head_body.is_empty());
+
+        #[cfg(unix)]
+        {
+            let js = router
+                .clone()
+                .oneshot(Request::builder().uri("/admin/app.js").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(js.status(), StatusCode::OK);
+            let content_type = js
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(content_type.contains("javascript"), "unexpected content-type: {content_type}");
+            let js_body = to_bytes(js.into_body(), 1024).await.unwrap();
+            assert_eq!(js_body.as_ref(), b"console.log(1);");
+        }
 
         let encoded_abs = secret_path.to_string_lossy().replace('/', "%2f");
         let mut blocked = vec![

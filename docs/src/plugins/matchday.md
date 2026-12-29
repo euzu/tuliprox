@@ -407,7 +407,7 @@ badge follows `unlabeled`.
 | `templates.time_format_24h` | `false` | Render times in 24-hour form. |
 | `templates.show_timezone` | `true` | Show the timezone in rendered times. |
 | `templates.matchup_order` | `auto` | `auto`, `home_first` or `away_first`. |
-| `templates.art_base_url` | `""` | Base URL prefix for the relative logo and artwork paths (`game-thumbs` layout) used by the built-in starter templates; empty omits relative paths and falls back to provider team and league logos where available. |
+| `templates.art_base_url` | `""` | Base URL prefix for the relative logo and artwork paths (`game-thumbs` layout) used by the built-in starter templates; empty omits relative programme and filler artwork while event channels fall back to provider team or league logos and team channels fall back to provider team logos. |
 | `filler.pregame` | `true` | Render pregame filler. |
 | `filler.postgame` | `true` | Render postgame filler. |
 | `filler.idle` | `true` | Render idle filler; team channels use it, event channels do not. |
@@ -419,9 +419,13 @@ badge follows `unlabeled`.
 The built-in starter templates use relative `game-thumbs`-compatible paths
 (`{league_code}/{away_team|pascal}/{home_team|pascal}/logo.png?...`,
 `{league_id}/.../cover.png?...`). The default `templates.art_base_url: ""` avoids
-depending on a third-party service and never emits host-less relative URLs; event
-and team channels fall back to provider team and league logos where available. Set
-it to a self-hosted `game-thumbs` server to resolve the starter paths:
+depending on a third-party service and never emits host-less relative URLs:
+event channels fall back to provider team or league logos (feed team, home team,
+away team, then league), team channels fall back only to their provider team logo
+(and team game programmes fall back to the channel logo, then the home team
+logo), and relative event programme icons and event/team filler artwork are
+omitted. Set `art_base_url` to a self-hosted `game-thumbs` server to resolve the
+starter paths:
 
 ```yaml
 templates:
@@ -429,8 +433,9 @@ templates:
 ```
 
 Relative starter paths then resolve to `<art_base_url>/<path>`, while absolute
-`http://` and `https://` URLs in custom templates always pass through unchanged.
-A `game-thumbs`-compatible server may not cover every Matchday league (for example
+`http://` and `https://` URLs in custom templates are exempt from base-URL
+prefixing (they still undergo normal template variable resolution). A
+`game-thumbs`-compatible server may not cover every Matchday league (for example
 international cricket tours `cricket-test`, `cricket-odi`, `cricket-t20i`); leaving
 `art_base_url` empty or using custom absolute URLs handles those cleanly.
 
