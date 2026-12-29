@@ -376,6 +376,7 @@ async fn save_config_api_proxy_user(
         // A request of a deleted user with the same name may have bound an
         // id after the delete; the new user starts without it.
         app_state.active_users.clear_user_tp_bindings(new_user.username.as_str()).await;
+        app_state.active_users.clear_user_manual_switch_preferences(new_user.username.as_str()).await;
     }
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
@@ -509,6 +510,7 @@ async fn delete_config_api_proxy_user(
             // The deleted username leaves its header bindings behind unless
             // they go here; a recreated user must not inherit them.
             app_state.active_users.clear_user_tp_bindings(&username).await;
+            app_state.active_users.clear_user_manual_switch_preferences(&username).await;
             if let Some(key) = &deleted_music_key {
                 let still_used = new_api_proxy
                     .user

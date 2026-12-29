@@ -1,5 +1,5 @@
 use super::{
-    allows_provider_pool_failover, cleanup_forced_reopen_addrs, connection_priority_for_kind,
+    allows_provider_pool_failover, cleanup_forced_reopen_addrs, connection_priority_for_kind, effective_client_ip,
     get_catchup_session_ttl_secs, get_grace_period_millis, get_hls_session_ttl_secs, get_stream_options,
     get_stream_throttle, hls_resource_failure_status, is_media_server_playback_url, is_media_server_stream_ref_url,
     is_socket_bound_playback_session, is_stream_metrics_enabled, is_throttled_stream, mark_response_as_uncompressed,
@@ -1594,6 +1594,20 @@ pub(crate) async fn kick_stream(
     } else {
         false
     };
+    if kicked || terminated {
+        if let Some(group_vid) = stream.channel.group_virtual_id {
+            let stream_client_ip = effective_client_ip(&stream.client_ip, &stream.addr);
+            app_state
+                .active_users
+                .clear_manual_switch_preference(
+                    &stream.username,
+                    &stream_client_ip,
+                    stream.channel.target_id,
+                    group_vid,
+                )
+                .await;
+        }
+    }
     kicked || terminated
 }
 

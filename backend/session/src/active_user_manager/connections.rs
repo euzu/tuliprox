@@ -29,6 +29,17 @@ use tokio_util::sync::CancellationToken;
 use tuliprox_core::{model::Config, utils::debug_if_enabled};
 use tuliprox_repository::GeoIp;
 
+/// How long a manual switch stays the reconnect preference of a live group stream.
+pub const MANUAL_SWITCH_RECONNECT_TTL: Duration = Duration::from_secs(30);
+
+const MAX_MANUAL_SWITCH_PREFS_PER_USER: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ManualSwitchPreference {
+    pub(super) member_vid: u32,
+    pub(super) expires_at: Instant,
+}
+
 static NEXT_PENDING_BINDING_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Returns the next pending member binding generation. Each
@@ -569,6 +580,123 @@ impl UserConnections {
         }
     }
 
+    pub(super) fn record_manual_switch_preference_at(
+        &mut self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+        member_vid: u32,
+        now: Instant,
+    ) {
+        if username.is_empty() || client_ip.is_empty() {
+            return;
+        }
+        self.prune_expired_manual_switch_preferences(now);
+        let prefs = self.manual_switch_preferences.entry(username.to_string()).or_default();
+        prefs.insert(
+            (client_ip.to_string(), target_id, group_vid),
+            ManualSwitchPreference { member_vid, expires_at: now + MANUAL_SWITCH_RECONNECT_TTL },
+        );
+        while prefs.len() > MAX_MANUAL_SWITCH_PREFS_PER_USER {
+            let Some(earliest) = prefs.iter().min_by_key(|(_, pref)| pref.expires_at).map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            prefs.remove(&earliest);
+        }
+    }
+
+    pub(super) fn sync_shared_manual_switch_preference(
+        &mut self,
+        target_id: u16,
+        group_vid: u32,
+        member_vid: Option<u32>,
+    ) {
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for data in self.by_key.values() {
+            for stream in &data.streams {
+                if stream.preserved || !stream.channel.reads_shared_group_stream(target_id, group_vid) {
+                    continue;
+                }
+                let client_ip =
+                    if stream.client_ip.is_empty() { stream.addr.ip().to_string() } else { stream.client_ip.clone() };
+                let key = (stream.username.clone(), client_ip);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let now = Instant::now();
+        for (username, client_ip) in &keys {
+            match member_vid {
+                Some(vid) => {
+                    self.record_manual_switch_preference_at(username, client_ip, target_id, group_vid, vid, now);
+                }
+                None => self.clear_manual_switch_preference(username, client_ip, target_id, group_vid),
+            }
+        }
+    }
+
+    pub(super) fn manual_switch_preference(
+        &self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+    ) -> Option<u32> {
+        let pref = self.manual_switch_preferences.get(username)?.get(&(client_ip.to_string(), target_id, group_vid))?;
+        (pref.expires_at > Instant::now()).then_some(pref.member_vid)
+    }
+
+    pub(super) fn clear_manual_switch_preference(
+        &mut self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+    ) {
+        let Some(prefs) = self.manual_switch_preferences.get_mut(username) else { return };
+        prefs.remove(&(client_ip.to_string(), target_id, group_vid));
+        if prefs.is_empty() {
+            self.manual_switch_preferences.remove(username);
+        }
+    }
+
+    pub(super) fn clear_manual_switch_preference_if_member(
+        &mut self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+        member_vid: u32,
+    ) {
+        let key = (client_ip.to_string(), target_id, group_vid);
+        let matches = self
+            .manual_switch_preferences
+            .get(username)
+            .and_then(|prefs| prefs.get(&key))
+            .is_some_and(|pref| pref.member_vid == member_vid);
+        if matches {
+            self.clear_manual_switch_preference(username, client_ip, target_id, group_vid);
+        }
+    }
+
+    pub(super) fn clear_user_manual_switch_preferences(&mut self, username: &str) {
+        self.manual_switch_preferences.remove(username);
+    }
+
+    pub(super) fn retain_manual_switch_preference_users(&mut self, usernames: &HashSet<String>) {
+        self.manual_switch_preferences.retain(|username, _| usernames.contains(username));
+    }
+
+    pub(super) fn prune_expired_manual_switch_preferences(&mut self, now: Instant) {
+        self.manual_switch_preferences.retain(|_, prefs| {
+            prefs.retain(|_, pref| pref.expires_at > now);
+            !prefs.is_empty()
+        });
+    }
+
     /// Clears every header binding of one user (user delete, config removal).
     pub(super) fn clear_user_tp_bindings(&mut self, username: &str) { self.tp_bindings.remove(username); }
 
@@ -600,6 +728,7 @@ pub(super) struct UserConnections {
     /// is within the creation grace, and session removal prunes its ids at
     /// once when no other live session carries them.
     pub(super) tp_bindings: HashMap<String, HashMap<String, HashMap<String, u64>>>,
+    pub(super) manual_switch_preferences: HashMap<String, HashMap<(String, u16, u32), ManualSwitchPreference>>,
     pub(super) by_key: HashMap<String, UserConnectionData>,
     pub(super) key_by_addr: HashMap<SocketAddr, SocketRegistration>,
 }

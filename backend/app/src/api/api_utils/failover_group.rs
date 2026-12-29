@@ -48,6 +48,15 @@ pub(crate) enum PlaybackSource<'a> {
     },
 }
 
+/// The client IP a request is keyed by: the forwarded one when present, else the peer IP.
+pub(crate) fn effective_client_ip<'a>(client_ip: &'a str, addr: &SocketAddr) -> Cow<'a, str> {
+    if client_ip.is_empty() {
+        Cow::Owned(addr.ip().to_string())
+    } else {
+        Cow::Borrowed(client_ip)
+    }
+}
+
 pub(crate) fn resolve_playback_source<'a>(
     resolved_target: &ResolvedStreamTarget,
     is_live: bool,

@@ -110,6 +110,7 @@ pub(crate) async fn sync_tp_bindings_with_config(app_state: &Arc<AppState>) {
         usernames.insert("api_user".to_string());
         usernames.insert(tuliprox_core::model::RECORDING_PROXY_USERNAME.to_string());
         app_state.active_users.retain_tp_binding_users(&usernames).await;
+        app_state.active_users.retain_manual_switch_preference_users(&usernames).await;
     }
 }
 

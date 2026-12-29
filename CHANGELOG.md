@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: reconnecting a live MPEG-TS failover group stream right after a manual switch stays on the chosen member for 30 seconds instead of falling back to the default member.
+
 - Matchday: separate feeds are now also recognised from a team name outside the matchup (for example
   `(Rockets In-Arena)`) and from a custom `feed_team` regex on `sources[]`, after the configured and
   built-in Home/Away badges.

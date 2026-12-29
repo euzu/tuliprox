@@ -371,6 +371,7 @@ use self::observability::divergence_key;
 use self::observability::DivergenceKind;
 pub use self::{
     activity::ResolvedIdentity,
+    connections::MANUAL_SWITCH_RECONNECT_TTL,
     eviction::EvictionOutcome,
     observability::SharedStreamProviderProjection,
     session_lifecycle::{next_session_incarnation, PlaceholderCleanupGuard},

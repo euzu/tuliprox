@@ -403,6 +403,70 @@ impl ActiveUserManager {
         self.write_connections().await.retain_tp_binding_users(usernames);
     }
 
+    pub async fn record_manual_switch_preference(
+        &self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+        member_vid: u32,
+    ) {
+        self.write_connections().await.record_manual_switch_preference_at(
+            username,
+            client_ip,
+            target_id,
+            group_vid,
+            member_vid,
+            Instant::now(),
+        );
+    }
+
+    pub async fn sync_shared_manual_switch_preference(&self, target_id: u16, group_vid: u32, member_vid: Option<u32>) {
+        self.write_connections().await.sync_shared_manual_switch_preference(target_id, group_vid, member_vid);
+    }
+
+    /// Read-only lookup; repeated probes and HEAD requests change nothing.
+    pub async fn manual_switch_preference(
+        &self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+    ) -> Option<u32> {
+        self.connections.read().await.manual_switch_preference(username, client_ip, target_id, group_vid)
+    }
+
+    pub async fn clear_manual_switch_preference(
+        &self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+    ) {
+        self.write_connections().await.clear_manual_switch_preference(username, client_ip, target_id, group_vid);
+    }
+
+    pub async fn clear_manual_switch_preference_if_member(
+        &self,
+        username: &str,
+        client_ip: &str,
+        target_id: u16,
+        group_vid: u32,
+        member_vid: u32,
+    ) {
+        self.write_connections()
+            .await
+            .clear_manual_switch_preference_if_member(username, client_ip, target_id, group_vid, member_vid);
+    }
+
+    pub async fn clear_user_manual_switch_preferences(&self, username: &str) {
+        self.write_connections().await.clear_user_manual_switch_preferences(username);
+    }
+
+    pub async fn retain_manual_switch_preference_users(&self, usernames: &HashSet<String>) {
+        self.write_connections().await.retain_manual_switch_preference_users(usernames);
+    }
+
     pub async fn get_and_update_user_session(&self, username: &str, token: &str) -> Option<UserSession> {
         self.update_user_session(username, token).await
     }
