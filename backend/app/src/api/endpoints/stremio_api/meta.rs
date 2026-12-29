@@ -215,7 +215,7 @@ fn series_meta(app_state: &AppState, ctx: &StremioContext, record: &StremioRecor
             }
         }
     }
-    if videos.is_empty() {
+    if videos.is_empty() && ctx.source_view == TargetType::M3u {
         videos.push(json!({
             "id": format_item_id(StremioType::Series, view.virtual_id(), None),
             "title": view.title(),

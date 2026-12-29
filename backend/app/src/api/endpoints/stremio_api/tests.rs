@@ -8,8 +8,9 @@ use crate::{
         SourcesConfig, StremioTargetOutput, TargetOutput, XtreamTargetOutput,
     },
     repository::{
-        get_target_storage_path, m3u_get_epg_file_path_for_target, m3u_get_file_path_for_db, save_user_bouquet,
-        xtream_get_epg_file_path_for_target, xtream_get_file_path, xtream_get_storage_path, BPlusTree,
+        ensure_target_storage_path, get_target_storage_path, m3u_get_epg_file_path_for_target,
+        m3u_get_file_path_for_db, m3u_write_playlist, save_user_bouquet, xtream_get_epg_file_path_for_target,
+        xtream_get_file_path, xtream_get_storage_path, BPlusTree,
     },
 };
 use axum::{
@@ -21,10 +22,11 @@ use serde_json::{json, Value};
 use shared::{
     model::{
         ApiProxyConfigDto, ApiProxyServerInfoDto, ClusterFlags, ConfigInputOptionsDto, EpgChannel, EpgProgramme,
-        M3uPlaylistItem, NetworkAccessDto, PlaylistBouquetDto, PlaylistClusterBouquetDto, PlaylistItemType,
-        ProxyUserCredentialsDto, ProxyUserStatus, SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties,
-        SeriesStreamProperties, StreamProperties, StremioStreamFormat, TargetType, TargetUserDto,
-        VideoStreamDetailProperties, VideoStreamProperties, VirtualId, XtreamCluster, XtreamPlaylistItem,
+        M3uPlaylistItem, NetworkAccessDto, PlaylistBouquetDto, PlaylistClusterBouquetDto, PlaylistGroup, PlaylistItem,
+        PlaylistItemHeader, PlaylistItemType, ProxyUserCredentialsDto, ProxyUserStatus,
+        SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties, SeriesStreamProperties, StreamProperties,
+        StremioStreamFormat, TargetType, TargetUserDto, VideoStreamDetailProperties, VideoStreamProperties, VirtualId,
+        XtreamCluster, XtreamPlaylistItem,
     },
     utils::Internable,
 };
@@ -829,26 +831,118 @@ async fn series_meta_has_sorted_videos() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+async fn persist_m3u_production(env: &TestEnv, target: &ConfigTarget, groups: &[PlaylistGroup]) {
+    let cfg = env.app_state.app_config.config.load_full();
+    let target_path = ensure_target_storage_path(&cfg, target.name.as_str()).await.unwrap();
+    let m3u_output = target.get_m3u_output().expect("m3u output");
+    m3u_write_playlist(&env.app_state.app_config, target, m3u_output, &target_path, groups, true).await.unwrap();
+}
+
+fn m3u_playlist_groups() -> Vec<PlaylistGroup> {
+    let series_info = PlaylistItem {
+        header: PlaylistItemHeader {
+            id: "series-30".intern(),
+            virtual_id: VirtualId::new(30),
+            name: "M3U Show".intern(),
+            title: "M3U Show".intern(),
+            group: "Shows".intern(),
+            item_type: PlaylistItemType::SeriesInfo,
+            xtream_cluster: XtreamCluster::Series,
+            additional_properties: Some(series_properties(true)),
+            input_name: "in1".intern(),
+            ..PlaylistItemHeader::default()
+        },
+    };
+    let series_episode = PlaylistItem {
+        header: PlaylistItemHeader {
+            id: "series-ep-31".intern(),
+            virtual_id: VirtualId::new(31),
+            name: "M3U Show S01E01".intern(),
+            title: "M3U Show S01E01".intern(),
+            group: "Shows".intern(),
+            url: "http://provider/31.mkv".intern(),
+            item_type: PlaylistItemType::Series,
+            xtream_cluster: XtreamCluster::Series,
+            input_name: "in1".intern(),
+            ..PlaylistItemHeader::default()
+        },
+    };
+    let live_channel = PlaylistItem {
+        header: PlaylistItemHeader {
+            id: "live-1".intern(),
+            virtual_id: VirtualId::new(1),
+            name: "News One".intern(),
+            title: "News One".intern(),
+            group: "News".intern(),
+            url: "http://provider/1.ts".intern(),
+            item_type: PlaylistItemType::Live,
+            xtream_cluster: XtreamCluster::Live,
+            input_name: "in1".intern(),
+            ..PlaylistItemHeader::default()
+        },
+    };
+    vec![
+        PlaylistGroup {
+            id: 1,
+            title: "Shows".intern(),
+            channels: vec![series_info, series_episode],
+            xtream_cluster: XtreamCluster::Series,
+        },
+        PlaylistGroup {
+            id: 2,
+            title: "News".intern(),
+            channels: vec![live_channel],
+            xtream_cluster: XtreamCluster::Live,
+        },
+    ]
+}
+
 #[tokio::test]
-async fn m3u_series_meta_uses_single_video_fallback() {
+async fn xtream_series_meta_without_episodes_returns_empty_videos() {
+    let target = basic_target("main", StremioStreamFormat::Hls);
+    let env = setup_env(&[target], basic_user("main"), Vec::new());
+    let mut series = xtream_item(20, 1, "Shows", "Empty Show", PlaylistItemType::SeriesInfo, XtreamCluster::Series);
+    series.additional_properties = Some(StreamProperties::Series(Box::new(SeriesStreamProperties {
+        cover: "https://cdn.example/series.jpg".intern(),
+        details: Some(SeriesStreamDetailProperties::new(None, Vec::new(), Some(Vec::new()))),
+        ..SeriesStreamProperties::default()
+    })));
+    store_xtream(&env, "main", XtreamCluster::Series, vec![series]);
+    let app = router(&env.app_state);
+    let (status, _, body) =
+        call_json(&app, Method::GET, "/stremio/tok1/main/meta/series/tuliprox:series:20.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["meta"]["videos"], json!([]));
+    let (status, _, _) = call_json(&app, Method::GET, "/stremio/tok1/main/stream/series/tuliprox:series:20.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn m3u_production_writer_omits_series_info_and_catalog() {
     let target = make_target(
         "m3ut",
         1,
         vec![m3u_output(false), stremio_output(Some("M3U Addon"), StremioStreamFormat::Hls, Some(TargetType::M3u))],
     );
-    let env = setup_env(&[target], basic_user("m3ut"), Vec::new());
-    let mut item = m3u_item(30, 1, "Shows", "M3U Show", PlaylistItemType::SeriesInfo);
-    item.additional_properties = Some(series_properties(true));
-    store_m3u(&env, "m3ut", vec![item]);
+    let env = setup_env(std::slice::from_ref(&target), basic_user("m3ut"), Vec::new());
+    persist_m3u_production(&env, &target, &m3u_playlist_groups()).await;
+
+    let cfg = env.app_state.app_config.config.load_full();
+    let target_path = get_target_storage_path(&cfg, "m3ut").unwrap();
+    let db_path = m3u_get_file_path_for_db(&target_path);
+    let tree = BPlusTree::<u32, M3uPlaylistItem>::load(&db_path).unwrap();
+    assert!(tree.query(&30).is_none(), "production M3U writer must drop SeriesInfo");
+    assert!(tree.query(&31).is_some(), "production M3U writer must keep Series episodes");
+
     let app = router(&env.app_state);
-    let (status, _, body) =
-        call_json(&app, Method::GET, "/stremio/tok1/m3ut/meta/series/tuliprox:series:30.json").await;
+    let (status, _, manifest) = call_json(&app, Method::GET, "/stremio/tok1/m3ut/manifest.json").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["meta"]["videos"],
-        json!([{ "id": "tuliprox:series:30", "title": "M3U Show", "season": 1, "episode": 1 }])
-    );
-    assert_eq!(body["meta"]["poster"], "https://cdn.example/series.jpg");
+    let catalogs = manifest["catalogs"].as_array().unwrap();
+    assert!(catalogs.iter().all(|catalog| catalog["type"] != "series"), "{catalogs:?}");
+    let (status, _, _) = call_json(&app, Method::GET, "/stremio/tok1/m3ut/meta/series/tuliprox:series:30.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call_json(&app, Method::GET, "/stremio/tok1/m3ut/meta/series/tuliprox:series:31.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -867,17 +961,16 @@ async fn stream_series_container_and_episode_guards() {
         1,
         vec![m3u_output(false), stremio_output(Some("M3U Addon"), StremioStreamFormat::Hls, Some(TargetType::M3u))],
     );
-    let env = setup_env(&[target], basic_user("m3ut"), Vec::new());
-    let mut item = m3u_item(30, 1, "Shows", "M3U Show", PlaylistItemType::SeriesInfo);
-    item.additional_properties = Some(series_properties(true));
-    store_m3u(&env, "m3ut", vec![item]);
+    let env = setup_env(std::slice::from_ref(&target), basic_user("m3ut"), Vec::new());
+    persist_m3u_production(&env, &target, &m3u_playlist_groups()).await;
     let app = router(&env.app_state);
-    let (status, _, _) =
-        call_json(&app, Method::GET, "/stremio/tok1/m3ut/stream/series/tuliprox:series:30:502.json").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    // A single-item series id stays playable on the M3U view.
     let (status, _, _) = call_json(&app, Method::GET, "/stremio/tok1/m3ut/stream/series/tuliprox:series:30.json").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) =
+        call_json(&app, Method::GET, "/stremio/tok1/m3ut/stream/series/tuliprox:series:31:502.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call_json(&app, Method::GET, "/stremio/tok1/m3ut/stream/series/tuliprox:series:31.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 fn stream_env(format: StremioStreamFormat) -> TestEnv {

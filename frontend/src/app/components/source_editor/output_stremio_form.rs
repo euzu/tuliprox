@@ -37,10 +37,11 @@ const HINT_MANIFEST_URL: &str = "OUTPUT_STREMIO_FORM.MANIFEST_URL";
 
 fn format_server_base_url(server: &ApiProxyServerInfoDto) -> Option<String> {
     let protocol = server.protocol.trim();
-    let host = server.host.trim();
+    let host = server.host.trim().trim_end_matches('/');
     if protocol.is_empty() || host.is_empty() {
         return None;
     }
+    let host = if host.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{host}]") } else { host.to_string() };
     let mut base_url = match server.port.as_deref().map(str::trim).filter(|port| !port.is_empty()) {
         Some(port) => format!("{protocol}://{host}:{port}"),
         None => format!("{protocol}://{host}"),
@@ -139,7 +140,7 @@ pub fn StremioTargetOutputView(props: &StremioTargetOutputViewProps) -> Html {
     {
         let output_form_state = output_form_state.clone();
         let config_output = props.output.clone();
-        use_effect_with(config_output, move |cfg| {
+        use_effect_with((config_output, props.block_id), move |(cfg, _)| {
             if let Some(output) = cfg {
                 output_form_state.dispatch(StremioTargetOutputFormAction::SetAll(output.as_ref().clone()));
             } else {
@@ -354,6 +355,13 @@ mod tests {
         assert_eq!(format_server_base_url(&default_server).as_deref(), Some("http://localhost:8901/proxy"));
         assert_eq!(format_server_base_url(&custom_server).as_deref(), Some("https://stream.example.com/tv"));
         assert_eq!(format_server_base_url(&broken_server), None);
+
+        let ipv6_port = sample_server("v6", "http", "2001:db8::1", Some("8901"), None);
+        let ipv6_bare = sample_server("v6b", "https", "::1", None, None);
+        let ipv6_bracketed = sample_server("v6br", "http", "[2001:db8::1]", Some("8901"), None);
+        assert_eq!(format_server_base_url(&ipv6_port).as_deref(), Some("http://[2001:db8::1]:8901"));
+        assert_eq!(format_server_base_url(&ipv6_bare).as_deref(), Some("https://[::1]"));
+        assert_eq!(format_server_base_url(&ipv6_bracketed).as_deref(), Some("http://[2001:db8::1]:8901"));
 
         assert_eq!(resolve_manifest_base_url(std::slice::from_ref(&default_server)), "http://localhost:8901/proxy");
         assert_eq!(resolve_manifest_base_url(std::slice::from_ref(&custom_server)), "https://stream.example.com/tv");

@@ -106,6 +106,8 @@ All endpoints sit below `/stremio/<token>/<target>/`:
   `Cache-Control: private, no-store`. `OPTIONS` CORS preflight is handled directly by the CORS layer.
 - `HEAD` requests return the status and headers with an empty body. They take no streaming
   resources and make no upstream requests.
-- Log output masks the token segment as `/stremio/***/...`, so user tokens stay out of the logs.
+- Log output masks the token segment as `/stremio/***/...` when `log.sanitize_sensitive_info: true`
+  (the default). Keep `log.sanitize_sensitive_info` enabled before sharing logs, because setting it
+  to `false` leaves the original URL and user token visible in debug logs.
 - The addon is stateless: catalogs page directly from the existing playlist stores, with no
   extra RAM caches.

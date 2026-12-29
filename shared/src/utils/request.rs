@@ -333,7 +333,8 @@ fn mask_stremio_token(path: &str) -> String {
         let mut token_end = bytes.len();
         let mut scan = token_start;
         while scan < bytes.len() {
-            if separator_len(bytes, scan).is_some() {
+            let is_boundary = if second_sep == 1 { bytes[scan] == b'/' } else { separator_len(bytes, scan).is_some() };
+            if is_boundary {
                 token_end = scan;
                 break;
             }
@@ -916,6 +917,9 @@ mod tests {
             ("/STREMIO/secret-token/sport/manifest.json", "/STREMIO/***/sport/manifest.json"),
             ("/stremio/tok1/a/stremio/tok2/b", "/stremio/***/a/stremio/***/b"),
             ("/stremio%2Fsecret-token%2Fsport/manifest.json", "/stremio%2F***%2Fsport/manifest.json"),
+            ("/stremio/%2Fsecret/sport/manifest.json", "/stremio/***/sport/manifest.json"),
+            ("/stremio/tok%2Fsecret/sport/manifest.json", "/stremio/***/sport/manifest.json"),
+            ("/stremio/tok%2fpart1%2Fpart2", "/stremio/***"),
             ("/redirect?/stremio/secret-token/x", "/redirect?/stremio/***/x"),
             ("/stremio//sport/manifest.json", "/stremio//sport/manifest.json"),
             ("/other/secret-token/manifest.json", "/other/secret-token/manifest.json"),

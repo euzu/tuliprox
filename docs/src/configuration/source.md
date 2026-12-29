@@ -2812,10 +2812,10 @@ logic are applied first, and each output then formats the result differently.
 
 Every output block contains at least:
 
-| Parameter | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                        |
-|:----------|:-------|:--------:|:--------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `type`    | Enum   |   Yes    |         | Output format type. Supported: `xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`, `stremio`. Determines serialization and serving of the final playlist.                                    |
-| `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations (not accepted for `subsonic` outputs). Derives specialized output subsets from the same target without duplicating it.         |
+| Parameter | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                                                                                       |
+|:----------|:-------|:--------:|:--------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `type`    | Enum   |   Yes    |         | Output format type. Supported: `xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`, `stremio`. Determines serialization and serving of the final playlist.                                                                                                                   |
+| `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations (not accepted for `subsonic` or `stremio` outputs; for `stremio`, configure `filter` on the paired `xtream` or `m3u` output). Derives specialized output subsets from the same target without duplicating it. |
 
 **Specific Output Properties** are defined for each type:
 
