@@ -99,16 +99,29 @@ fn still_carries_event(
 }
 
 /// The previous channels with only the streams that may still carry their event.
+///
+/// A stream that this run matched to the event again, or that the user pinned to
+/// it, keeps its place in the order whatever its name is now.
 fn previous_channels(
     state: &PlanState,
     inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    streams: &[MatchedStream],
+    corrections: &user::Corrections,
 ) -> Vec<PreviousChannel> {
+    let matched: BTreeSet<(&str, &str, &str)> = streams
+        .iter()
+        .map(|stream| (stream.input_name.as_str(), stream.stream_key.as_str(), stream.event_id.as_str()))
+        .collect();
     let mut state = state.clone();
     for channel in &mut state.channels {
+        let events = [channel.event_id.as_str(), base_event_id(&channel.event_id)];
         channel.members.retain(|member| {
-            let keep = still_carries_event(inventories, member);
+            let (input, key) = (member.input.as_str(), member.stream_key.as_str());
+            let keep = still_carries_event(inventories, member)
+                || events.iter().any(|event| matched.contains(&(input, key, *event)))
+                || corrections.get(input, key).is_some_and(|target| events.contains(&target));
             if !keep {
-                debug!("channel `{}` lets go of stream `{}`: its name changed", channel.id, member.stream_key);
+                debug!("channel `{}` lets go of stream `{key}`: its name changed", channel.id);
             }
             keep
         });
@@ -351,9 +364,10 @@ fn linear_streams(
 fn without_corrected(
     state: &PlanState,
     inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    streams: &[MatchedStream],
     corrections: &user::Corrections,
 ) -> Vec<PreviousChannel> {
-    let mut channels = previous_channels(state, inventories);
+    let mut channels = previous_channels(state, inventories, streams, corrections);
     for channel in &mut channels {
         let event_id = channel.event_id.as_str();
         channel.members.retain(|member| {
@@ -510,13 +524,14 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
         streams.extend(linear_streams(settings, name, &inventories, &corrections, &all_events, hook_started)?);
     }
 
+    let previous_plan = previous
+        .as_ref()
+        .map(|state| without_corrected(state, &inventories, &streams, &corrections))
+        .unwrap_or_default();
     let input_state = LifecycleInput {
         streams,
         events: all_events,
-        previous: previous
-            .as_ref()
-            .map(|state| without_corrected(state, &inventories, &corrections))
-            .unwrap_or_default(),
+        previous: previous_plan,
         occupied_numbers: BTreeSet::new(),
         now_unix: now,
         last_reset_unix: previous.as_ref().and_then(|state| state.last_reset_unix),

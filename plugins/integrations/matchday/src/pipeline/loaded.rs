@@ -78,8 +78,8 @@ fn collect_inventory(
     pass: u64,
     scan_budget_secs: i64,
 ) -> (Vec<InventoryStream>, bool, bool) {
-    let mut streams = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut streams: Vec<InventoryStream> = Vec::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut truncated = false;
     let mut stopped = false;
     for (index, channel) in channels.iter().enumerate() {
@@ -105,10 +105,12 @@ fn collect_inventory(
         } else {
             provider_stream_id.clone()
         };
-        if !seen.insert(stream_key.clone()) {
+        // A provider can list one id twice. A copy the source lists wins over one it filters.
+        let known = seen.get(&stream_key).copied();
+        if known.is_some_and(|position| excluded || !streams[position].excluded) {
             continue;
         }
-        streams.push(InventoryStream {
+        let stream = InventoryStream {
             stream_key,
             name: channel.name.trim().to_string(),
             group: channel.group.trim().to_string(),
@@ -118,7 +120,13 @@ fn collect_inventory(
             epg_id: if linear { epg_id.to_string() } else { String::new() },
             last_pass: pass,
             excluded,
-        });
+        };
+        if let Some(position) = known {
+            streams[position] = stream;
+            continue;
+        }
+        seen.insert(stream.stream_key.clone(), streams.len());
+        streams.push(stream);
         if streams.len() >= MAX_INVENTORY_STREAMS {
             truncated = true;
             break;
@@ -139,6 +147,10 @@ fn merge_inventory(input: &str, batch: &[InventoryStream], pass: u64) -> Result<
         .map(|stream| (stream.stream_key.clone(), stream))
         .collect();
     for stream in batch {
+        let listed = |known: &InventoryStream| known.last_pass == pass && !known.excluded;
+        if stream.excluded && merged.get(&stream.stream_key).is_some_and(listed) {
+            continue;
+        }
         let mut record = stream.clone();
         record.last_pass = pass;
         merged.insert(record.stream_key.clone(), record);

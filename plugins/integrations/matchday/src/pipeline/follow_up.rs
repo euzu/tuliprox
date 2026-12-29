@@ -9,11 +9,12 @@
 //! queued.
 
 use crate::{
+    matching::result::MatchMethod,
     plugin::Settings,
     state::{
         fingerprint,
         inventory::InventoryStream,
-        matches::{MatchCategory, MatchReport},
+        matches::{MatchCategory, MatchReport, StreamMatch},
     },
 };
 use sha2::{Digest, Sha256};
@@ -27,19 +28,26 @@ fn key(input: &str) -> String { format!("follow-up:{input}") }
 /// Unmatched rows and confidences do not count.
 #[must_use]
 pub fn match_signature(report: &MatchReport, inventory: &[InventoryStream]) -> String {
-    let urls: HashMap<&str, &str> =
-        inventory.iter().map(|stream| (stream.stream_key.as_str(), stream.url.as_str())).collect();
+    let listed: HashMap<&str, &InventoryStream> =
+        inventory.iter().map(|stream| (stream.stream_key.as_str(), stream)).collect();
+    // The reconciler skips a row made for another name, so it does not count here.
+    let holds = |row: &StreamMatch| {
+        row.match_method.as_deref() == Some(MatchMethod::UserCorrected.as_str())
+            || listed
+                .get(row.stream_key.as_str())
+                .is_none_or(|stream| !stream.excluded && stream.name == row.stream_name)
+    };
     let mut rows: Vec<(&str, &str, Option<crate::lifecycle::identity::FeedSide>, &str, &str)> = report
         .streams
         .iter()
-        .filter(|stream| stream.category == MatchCategory::Matched)
+        .filter(|stream| stream.category == MatchCategory::Matched && holds(stream))
         .map(|stream| {
             (
                 stream.stream_key.as_str(),
                 stream.event_id.as_deref().unwrap_or_default(),
                 stream.feed_side,
                 stream.segment.as_deref().unwrap_or_default(),
-                urls.get(stream.stream_key.as_str()).copied().unwrap_or_default(),
+                listed.get(stream.stream_key.as_str()).map(|stream| stream.url.as_str()).unwrap_or_default(),
             )
         })
         .collect();
@@ -101,7 +109,6 @@ pub fn after_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::matches::StreamMatch;
     use tuliprox_plugin_sdk::mock;
 
     fn report(rows: &[(&str, Option<&str>, MatchCategory)]) -> MatchReport {
@@ -201,5 +208,14 @@ mod tests {
         mock::reset();
         assert_eq!(after_pass(&settings(false), "provider", &first, &inv), Ok(None));
         assert!(mock::job_requests().is_empty());
+    }
+
+    #[test]
+    fn a_row_of_an_old_name_does_not_count() {
+        let rows = report(&[("1", Some("evt-1"), MatchCategory::Matched)]);
+        let same = inventory(&[("1", "https://provider.example/1.ts")]);
+        let mut renamed = same.clone();
+        renamed[0].name = "Another event".to_string();
+        assert_ne!(match_signature(&rows, &same), match_signature(&rows, &renamed), "the change queues an update");
     }
 }

@@ -2257,3 +2257,70 @@ fn a_cut_pass_examines_renamed_streams_first_and_trusts_no_row_of_an_old_name() 
     let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
     assert!(result.channels.is_empty(), "a row of an old name says nothing about the slot now");
 }
+
+#[test]
+fn a_listed_copy_of_a_held_stream_wins_over_a_filtered_one() {
+    let game = format!("{AWAY} at {HOME}");
+    let listed = slot("10", &game);
+    let mut filtered = slot("10", "USC vs. Wisconsin");
+    filtered.group = "Movies".to_string();
+    let one = |a: &Channel, b: &Channel| vec![vec![a.clone(), b.clone()]];
+    let two = |a: &Channel, b: &Channel| vec![vec![a.clone()], vec![b.clone()]];
+    for batches in [one(&listed, &filtered), one(&filtered, &listed), two(&listed, &filtered), two(&filtered, &listed)]
+    {
+        mock::reset();
+        mock::set_now(NOW);
+        seed_event(NOW + 1800);
+        let settings = base_settings("");
+        on_playlist_loaded(&settings, "Provider A", std::slice::from_ref(&listed)).expect("the hook succeeds");
+        reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+
+        let count = u32::try_from(batches.len()).expect("a small count");
+        for (index, channels) in (0..count).zip(&batches) {
+            on_playlist_loaded_batch(&settings, "Provider A", batch(2, index, count), channels)
+                .expect("the hook succeeds");
+        }
+        let stored = inventory::load("Provider A").expect("the inventory reads").expect("the inventory exists");
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].excluded, "the listed copy is the stream");
+        let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+        assert_eq!(result.channels.len(), 1);
+    }
+}
+
+#[test]
+fn a_renamed_stream_of_the_same_event_stays_pinned_first() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("20", &game)]).expect("the hook succeeds");
+    reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    let both = [slot("10", &game), slot("20", &game)];
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &both).expect("the hook succeeds");
+    let pinned = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(pinned.channels[0].value.url, "https://provider.example/20.ts");
+
+    let renamed = [slot("10", &game), slot("20", &format!("LIVE | {game}"))];
+    on_playlist_loaded_batch(&settings, "Provider A", batch(3, 0, 1), &renamed).expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels[0].value.url, "https://provider.example/20.ts", "the stream does not change mid-game");
+}
+
+#[test]
+fn a_corrected_stream_survives_a_new_name_and_the_filter() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings("");
+    crate::state::user::set_correction("Provider A", "20", Some("evt-1")).expect("the correction is stored");
+    on_playlist_loaded(&settings, "Provider A", &[slot("20", "Random Feed")]).expect("the hook succeeds");
+    assert_eq!(reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds").channels.len(), 1);
+
+    let mut renamed = slot("20", "Another Feed");
+    renamed.group = "Movies".to_string();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[renamed]).expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "the user's choice holds whatever the name is");
+}
