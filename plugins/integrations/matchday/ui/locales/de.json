@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "Liga-Muster",
   "settings.sources.items.fighters.title": "Kämpfer-Muster",
   "settings.sources.items.event_name.title": "Muster für Eventnamen",
+  "settings.sources.items.feed_team.title": "Muster für das Feed-Team",
+  "settings.sources.items.feed_team.description": "Regex, der das Feed-Team benennt, mit der benannten Gruppe feed_team oder Gruppe 1.",
   "settings.lifecycle.title": "Lebenszyklus",
   "settings.lifecycle.description": "Wann Event-Kanäle erstellt und gelöscht werden, wie Duplikate und Keywords sich verhalten und wie Streams sortiert werden.",
   "settings.lifecycle.create.title": "Erstellzeitpunkt",

@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "نمط الدوري",
   "settings.sources.items.fighters.title": "نمط المقاتلين",
   "settings.sources.items.event_name.title": "نمط اسم الحدث",
+  "settings.sources.items.feed_team.title": "نمط فريق البث",
+  "settings.sources.items.feed_team.description": "تعبير نمطي يسمّي فريق البث، بمجموعة مسمّاة feed_team أو المجموعة 1.",
   "settings.lifecycle.title": "دورة الحياة",
   "settings.lifecycle.description": "متى تُنشأ قنوات الأحداث وتُحذف، وكيف تتصرف التكرارات والكلمات المفتاحية، وكيف تُرتّب البثوث.",
   "settings.lifecycle.create.title": "وقت الإنشاء",

@@ -151,10 +151,15 @@ verify: ## Run format, clippy, markdown lint, tests, and trunk build (stops on e
 validate: verify ## Alias for verify
 ci: verify ## Alias for verify
 
-.PHONY: trunk-build
-trunk-build: ## Build frontend with Trunk (WASM)
-	@echo "==> Building frontend (trunk)"
+.PHONY: trunk-build trunk-build-release
+trunk-build: trunk ## Build the debug Web UI
+	@echo "==> Building the Web UI (debug)"
 	@cd frontend && NO_COLOR=true $(TRUNK) build
+
+trunk-build-release: mdbook trunk ## Build the optimized Web UI with documentation
+	@echo "==> Building the Web UI (release)"
+	@wasm_tools_bin="$$(./bin/install_wasm_tools.sh)" && \
+		TRUNK="$(TRUNK)" PATH="$$wasm_tools_bin:$(CARGO_BIN_DIR):$$PATH" ./bin/build_fe.sh release
 
 .PHONY: run-fe
 run-fe: ## Run frontend development server with Trunk
@@ -297,10 +302,18 @@ plugins: plugin-inputs plugin-integrations ## Build + stage every bundled plugin
 	done
 	@echo "✅ Bundled plugins staged into target/staged-plugins"
 
-.PHONY: build
-build: ## Build the entire workspace in parallel using detected CPU count
-	@echo "==> Building workspace with $(CARGO_BUILD_JOBS) jobs"
-	@TMPDIR="$${TMPDIR:-/tmp}" $(CARGO_STABLE) build -j$(CARGO_BUILD_JOBS) --workspace
+.PHONY: build build-release
+build: target/debug/tuliprox trunk-build ## Build the debug backend binary and Web UI
+
+build-release: target/release/tuliprox trunk-build-release ## Build the release backend binary and Web UI
+
+# Let Cargo track Rust source and dependency changes even when the binary exists.
+.PHONY: FORCE
+FORCE:
+
+target/debug/tuliprox target/release/tuliprox: target/%/tuliprox: FORCE
+	@echo "==> Building tuliprox ($*) with $(CARGO_BUILD_JOBS) jobs"
+	@TMPDIR="$${TMPDIR:-/tmp}" $(CARGO_STABLE) build $(if $(filter release,$*),--release) -j$(CARGO_BUILD_JOBS) --package tuliprox
 
 .PHONY: serve run-be
 serve: ## Run tuliprox server with settings folder: make serve <settings_folder>
@@ -418,7 +431,4 @@ docs-clean: ## Remove generated documentation output
 	@echo "✅ Documentation output removed"
 
 .PHONY: web-dist
-web-dist: mdbook trunk ## Build static documentation and frontend assets
-	@echo "==> Building web assets"
-	@./bin/build_fe.sh release
-	@echo "✅ Web assets built"
+web-dist: trunk-build-release ## Build static documentation and frontend assets

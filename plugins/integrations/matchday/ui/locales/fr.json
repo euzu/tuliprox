@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "Motif de championnat",
   "settings.sources.items.fighters.title": "Motif de combattants",
   "settings.sources.items.event_name.title": "Motif de nom d'événement",
+  "settings.sources.items.feed_team.title": "Motif d'équipe du flux",
+  "settings.sources.items.feed_team.description": "Regex nommant l'équipe du flux, avec le groupe nommé feed_team ou le groupe 1.",
   "settings.lifecycle.title": "Cycle de vie",
   "settings.lifecycle.description": "Quand les chaînes d'événement sont créées et supprimées, comment se comportent les doublons et les mots-clés, et comment les flux sont ordonnés.",
   "settings.lifecycle.create.title": "Moment de création",

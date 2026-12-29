@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "Patrón de liga",
   "settings.sources.items.fighters.title": "Patrón de luchadores",
   "settings.sources.items.event_name.title": "Patrón de nombre de evento",
+  "settings.sources.items.feed_team.title": "Patrón de equipo de la señal",
+  "settings.sources.items.feed_team.description": "Regex que nombra el equipo de la señal, con el grupo con nombre feed_team o el grupo 1.",
   "settings.lifecycle.title": "Ciclo de vida",
   "settings.lifecycle.description": "Cuándo se crean y eliminan los canales de evento, cómo se comportan los duplicados y las palabras clave, y cómo se ordenan los streams.",
   "settings.lifecycle.create.title": "Momento de creación",
