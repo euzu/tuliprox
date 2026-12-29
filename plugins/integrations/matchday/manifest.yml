@@ -1,6 +1,6 @@
 id: matchday
 name: Matchday
-version: 0.2.1
+version: 0.2.2
 api_version: 1
 # The page follows the UI kit of this version.
 min_tuliprox_version: 3.4.47

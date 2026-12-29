@@ -78,6 +78,8 @@ pub struct EventFillerOptions {
     pub now_unix: i64,
     pub art_base_url: String,
     pub matchup_order: MatchupOrder,
+    pub time_format_24h: bool,
+    pub show_timezone: bool,
 }
 
 impl Default for EventFillerOptions {
@@ -94,6 +96,8 @@ impl Default for EventFillerOptions {
             now_unix: 0,
             art_base_url: String::new(),
             matchup_order: MatchupOrder::Auto,
+            time_format_24h: false,
+            show_timezone: true,
         }
     }
 }
@@ -111,7 +115,8 @@ impl EventFillerOptions {
             now_unix: self.now_unix,
             matchup_order: self.matchup_order,
             art_base_url: self.art_base_url.clone(),
-            ..crate::templates::context::RenderSettings::default()
+            time_format_24h: self.time_format_24h,
+            show_timezone: self.show_timezone,
         }
     }
 }

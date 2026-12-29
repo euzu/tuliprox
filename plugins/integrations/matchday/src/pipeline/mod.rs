@@ -546,6 +546,8 @@ impl Renderer {
             now_unix: self.now,
             art_base_url: self.render.art_base_url.clone(),
             matchup_order: self.render.matchup_order,
+            time_format_24h: self.render.time_format_24h,
+            show_timezone: self.render.show_timezone,
         };
         let home_stats = crate::stats::event_team_stats(&channel.event, &channel.event.home);
         let away_stats = crate::stats::event_team_stats(&channel.event, &channel.event.away);

@@ -348,6 +348,8 @@ pub fn guide(request: &GuideRequest<'_>) -> Vec<EpgProgrammeV11> {
             now_unix: now,
             art_base_url: render.art_base_url.clone(),
             matchup_order: render.matchup_order,
+            time_format_24h: render.time_format_24h,
+            show_timezone: render.show_timezone,
         };
         let schedule: Vec<Event> = schedule.into_iter().cloned().collect();
         let team_config = channel_context(team, config_league);
