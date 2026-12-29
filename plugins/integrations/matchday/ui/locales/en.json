@@ -165,6 +165,8 @@
   "settings.sources.items.league.title": "League pattern",
   "settings.sources.items.fighters.title": "Fighters pattern",
   "settings.sources.items.event_name.title": "Event-name pattern",
+  "settings.sources.items.feed_team.title": "Feed-team pattern",
+  "settings.sources.items.feed_team.description": "Regex naming the feed team, with named group feed_team or group 1.",
   "settings.lifecycle.title": "Lifecycle",
   "settings.lifecycle.description": "When event channels are created and deleted, how duplicates and keywords behave, and how streams are ordered.",
   "settings.lifecycle.create.title": "Create timing",

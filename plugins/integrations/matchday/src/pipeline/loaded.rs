@@ -20,20 +20,19 @@
 //! once per pass, not per call, so the matcher cache ages by passes.
 
 use super::{
-    by_league, cached_pool, feed_terms_fingerprint, settings_fingerprint, window_days, INVENTORY_BUDGET_SECS,
-    MATCH_BUDGET_SECS, MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
+    by_league, cached_events, cached_pool, feed_terms_fingerprint, lifecycle_side, settings_fingerprint, window_days,
+    INVENTORY_BUDGET_SECS, MATCH_BUDGET_SECS, MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
 };
 use crate::{
     cache,
-    lifecycle::{
-        identity::{event_identity_text, FeedSide as LifecycleFeedSide},
-        KeywordSet,
-    },
+    lifecycle::{identity::event_identity_text, KeywordSet},
     matching::{
-        classifier::{ClassifiedStream, FeedSide as ClassifierFeedSide},
+        classifier::ClassifiedStream,
         detection::DetectionKeywords,
+        feed::resolve_event_feed_side,
         matcher::{MatcherConfig, StreamMatcher},
         result::{MatchOutcome, ResultCategory},
+        team_matcher::UserAlias,
     },
     settings::SourceSettings,
     state::{
@@ -183,18 +182,12 @@ fn reason_of(outcome: &MatchOutcome) -> Option<String> {
         .or_else(|| outcome.excluded_reason.map(|reason| reason.as_str().to_string()))
 }
 
-fn feed_side_of(classified: &ClassifiedStream) -> Option<LifecycleFeedSide> {
-    classified.feed_hint.map(|side| match side {
-        ClassifierFeedSide::Home => LifecycleFeedSide::Home,
-        ClassifierFeedSide::Away => LifecycleFeedSide::Away,
-    })
-}
-
 /// What `build_record` reads besides the stream and its outcomes.
 struct RecordContext<'a> {
     keywords: &'a KeywordSet,
     corrections: &'a user::Corrections,
     events: &'a BTreeMap<String, crate::model::Event>,
+    aliases: &'a [UserAlias],
 }
 
 fn build_record(
@@ -205,7 +198,7 @@ fn build_record(
     classified: &ClassifiedStream,
     context: &RecordContext<'_>,
 ) -> StreamMatch {
-    let RecordContext { keywords, corrections, events } = *context;
+    let RecordContext { keywords, corrections, events, aliases } = *context;
     let outcome = best(outcomes);
     let mut record = match outcome {
         Some(outcome) => StreamMatch {
@@ -222,7 +215,7 @@ fn build_record(
                 .or_else(|| outcome.event.as_ref().map(|event| event.league.clone())),
             match_method: outcome.match_method.map(|method| method.as_str().to_string()),
             segment: classified.card_segment.clone(),
-            feed_side: feed_side_of(classified),
+            feed_side: lifecycle_side(outcome.feed_side),
             keyword: outcome.event.as_ref().and_then(|event| {
                 keywords
                     .match_stream(
@@ -260,6 +253,7 @@ fn build_record(
             record.event_id = None;
             record.league = None;
             record.keyword = None;
+            record.feed_side = None;
             record.reason = Some("user_skipped".to_string());
         } else {
             record.category = MatchCategory::Matched;
@@ -267,6 +261,14 @@ fn build_record(
             record.reason = None;
             // League and keyword follow the pinned event, not the matcher's guess.
             let pinned = events.get(target);
+            match pinned {
+                Some(pinned) => {
+                    record.feed_side = lifecycle_side(resolve_event_feed_side(classified, pinned, aliases));
+                }
+                None => {
+                    record.feed_side = lifecycle_side(classified.feed_hint);
+                }
+            }
             record.league = pinned.map(|event| event.league.clone());
             record.keyword = pinned.and_then(|event| {
                 keywords
@@ -356,7 +358,7 @@ fn match_batch(
         warn!("`{input}`: the host clock reading {now} is outside the calendar, nothing is matched");
         return Ok(MatchReport { input: input.to_string(), generated_at: now, streams: Vec::new() });
     };
-    let leagues = if source.leagues.is_empty() { settings.league_codes() } else { source.leagues.clone() };
+    let leagues = super::source_leagues(Some(source), settings);
     let lifecycle = settings.lifecycle();
     let days = window_days(settings, &tz, now);
     let (events, complete_schedule) = cached_pool(settings, &leagues, &tz, now);
@@ -366,6 +368,8 @@ fn match_batch(
     match_cache::invalidate_on_feed_terms_change(&feed_terms_fingerprint(settings))?;
     let stored_cache = match_cache::load(input)?;
     let keywords = DetectionKeywords::builtin();
+    let data_fingerprint = cache::data_fingerprint(&leagues, &days);
+    let loaded_leagues: BTreeSet<String> = leagues.iter().cloned().collect();
     let config = MatcherConfig {
         group_id: state::stable_id(input),
         generation: run.generation,
@@ -374,7 +378,7 @@ fn match_batch(
         sport_durations: lifecycle.timing.sport_durations.clone(),
         feed_home_terms: lifecycle.feed_separation.home_terms.clone(),
         feed_away_terms: lifecycle.feed_separation.away_terms.clone(),
-        data_fingerprint: cache::data_fingerprint(&config_leagues(source, settings), &days),
+        data_fingerprint,
         // A failure produced against a pool with missing days is not evidence
         // about the schedules: it must not be remembered.
         negative_cache_enabled: complete_schedule,
@@ -396,6 +400,7 @@ fn match_batch(
     let start = if total == 0 { 0 } else { load_cursor(input, run.batch_index) % total };
     let mut records = Vec::new();
     let mut examined = 0usize;
+    let mut extra_events: Option<BTreeMap<String, crate::model::Event>> = None;
     for step in 0..total {
         // A 3 s match budget with a whole-second clock still gives at least two
         // seconds of matching, so the inclusive comparison is safe here.
@@ -409,7 +414,29 @@ fn match_batch(
         let stream = &inventory[(start + step) % total];
         let (outcomes, classified) =
             matcher.match_stream_classified(state::stream_id(&stream.stream_key), &stream.name, today);
-        let context = RecordContext { keywords: &keyword_set, corrections: &corrections, events: &events };
+        let pinned_events = match corrections.get(input, &stream.stream_key) {
+            Some(target) if target != user::IGNORE && !events.contains_key(target) => {
+                extra_events.get_or_insert_with(|| {
+                    let extra_leagues: Vec<String> = settings
+                        .all_league_codes()
+                        .into_iter()
+                        .filter(|league| !loaded_leagues.contains(league))
+                        .collect();
+                    if extra_leagues.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        cached_events(settings, &extra_leagues, &tz, now)
+                    }
+                })
+            }
+            _ => &events,
+        };
+        let context = RecordContext {
+            keywords: &keyword_set,
+            corrections: &corrections,
+            events: pinned_events,
+            aliases: &aliases,
+        };
         records.push(build_record(stream, input, run.pass, &outcomes, &classified, &context));
         examined += 1;
     }
@@ -437,15 +464,6 @@ fn match_batch(
         merged.retain(|key, _| pass_keys.contains(key));
     }
     Ok(MatchReport { input: input.to_string(), generated_at: now, streams: merged.into_values().collect() })
-}
-
-/// The leagues a source searches: its own list, else the configured leagues.
-fn config_leagues(source: &SourceSettings, settings: &Settings) -> Vec<String> {
-    if source.leagues.is_empty() {
-        settings.league_codes()
-    } else {
-        source.leagues.clone()
-    }
 }
 
 /// The `playlist.loaded` body with the production limits. The channels are
@@ -669,7 +687,7 @@ mod record_tests {
             1,
             outcomes,
             &classified,
-            &RecordContext { keywords, corrections: &corrections, events },
+            &RecordContext { keywords, corrections: &corrections, events, aliases: &[] },
         )
     }
 

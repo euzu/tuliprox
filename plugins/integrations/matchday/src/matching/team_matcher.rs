@@ -228,7 +228,7 @@ fn matchup_home_first(sport: &str) -> bool {
     matches!(sport.trim().to_lowercase().as_str(), "soccer" | "rugby" | "cricket" | "australian-football")
 }
 
-fn normalize_alias_table() -> &'static HashMap<String, String> {
+pub(crate) fn normalize_alias_table() -> &'static HashMap<String, String> {
     static TABLE: OnceLock<HashMap<String, String>> = OnceLock::new();
     TABLE.get_or_init(|| {
         constants::team_aliases()
@@ -241,7 +241,7 @@ fn normalize_alias_table() -> &'static HashMap<String, String> {
     })
 }
 
-fn team_patterns(team: &crate::model::Team) -> Vec<String> {
+pub(crate) fn team_patterns(team: &crate::model::Team) -> Vec<String> {
     let mut patterns = Vec::new();
     for form in [&team.name, &team.short_name, &team.abbreviation] {
         let normalized = normalize_for_matching(form);
@@ -289,7 +289,7 @@ fn has_shared_name_token(stream_norm: &str, team: &crate::model::Team) -> bool {
 fn strip_parentheticals(name: &str) -> String {
     static PATTERN: OnceLock<Option<fancy_regex::Regex>> = OnceLock::new();
     PATTERN
-        .get_or_init(|| fancy_regex::Regex::new(r"\s*\([^)]*\)").ok())
+        .get_or_init(|| fancy_regex::Regex::new(r"\s*(?:\([^)]*\)|\[[^\]]*\])").ok())
         .as_ref()
         .map_or_else(|| name.trim().to_string(), |pattern| pattern.replace_all(name, "").trim().to_string())
 }
@@ -851,6 +851,12 @@ impl<'a> TeamMatcher<'a> {
             team1_normalized.as_deref(),
             team2_normalized.as_deref(),
         );
+        let clean = prepare_clean_fallback(
+            ctx.team1.as_deref(),
+            ctx.team2.as_deref(),
+            team1_normalized.as_deref(),
+            team2_normalized.as_deref(),
+        );
         let code_tokens = (code_cased_tokens(ctx.team1.as_deref()), code_cased_tokens(ctx.team2.as_deref()));
 
         let normalized = &ctx.classified.normalized;
@@ -918,6 +924,9 @@ impl<'a> TeamMatcher<'a> {
             }
             if matched.is_none() && pipe.2 {
                 matched = self.match_teams_to_event(pipe.0.as_deref(), pipe.1.as_deref(), event, code_tokens.clone());
+            }
+            if matched.is_none() && clean.2 {
+                matched = self.match_teams_to_event(clean.0.as_deref(), clean.1.as_deref(), event, code_tokens.clone());
             }
 
             if let Some((_method, _score)) = &matched {
@@ -1217,7 +1226,7 @@ fn prepare_stripped_fallback(
 ) -> (Option<String>, Option<String>, bool) {
     let strip = |raw: Option<&str>, normalized: Option<&str>| -> Option<String> {
         let raw = raw?;
-        if !raw.contains('(') {
+        if !raw.contains('(') && !raw.contains('[') {
             return normalized.map(str::to_string);
         }
         let stripped = strip_parentheticals(raw);
@@ -1229,6 +1238,53 @@ fn prepare_stripped_fallback(
     };
     let first = strip(raw_team1, norm_team1);
     let second = strip(raw_team2, norm_team2);
+    let changed = first.as_deref() != norm_team1 || second.as_deref() != norm_team2;
+    (first, second, changed)
+}
+
+fn prepare_clean_fallback(
+    raw_team1: Option<&str>,
+    raw_team2: Option<&str>,
+    norm_team1: Option<&str>,
+    norm_team2: Option<&str>,
+) -> (Option<String>, Option<String>, bool) {
+    let feed_nouns = ["feed", "broadcast", "call", "commentary", "stream"];
+    let clean2 = |raw: Option<&str>, normalized: Option<&str>| -> Option<String> {
+        let mut value = normalized.map(str::to_string)?;
+        if let Some(raw) = raw {
+            for separator in [" - ", " \u{2013} ", " \u{2014} "] {
+                if let Some((head, _)) = raw.split_once(separator) {
+                    let head = normalize_for_matching(head.trim());
+                    if !head.is_empty() {
+                        value = head;
+                        break;
+                    }
+                }
+            }
+        }
+        let tokens: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+        if tokens.len() > 1 && feed_nouns.contains(&tokens[tokens.len() - 1].as_str()) {
+            value = tokens[..tokens.len() - 1].join(" ");
+        }
+        Some(value)
+    };
+    let clean1 = |raw: Option<&str>, normalized: Option<&str>| -> Option<String> {
+        if let Some(raw) = raw {
+            for separator in [" - ", " \u{2013} ", " \u{2014} "] {
+                if raw.contains(separator) {
+                    if let Some((_, tail)) = raw.rsplit_once(separator) {
+                        let tail = normalize_for_matching(tail.trim());
+                        if !tail.is_empty() {
+                            return Some(tail);
+                        }
+                    }
+                }
+            }
+        }
+        normalized.map(str::to_string)
+    };
+    let first = clean1(raw_team1, norm_team1);
+    let second = clean2(raw_team2, norm_team2);
     let changed = first.as_deref() != norm_team1 || second.as_deref() != norm_team2;
     (first, second, changed)
 }

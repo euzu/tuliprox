@@ -52,10 +52,12 @@ trap cleanup EXIT
 
 if [ -x "${INSTALL_DIR}/bin/wasm-opt" ]; then
   installed_version="$("${INSTALL_DIR}/bin/wasm-opt" --version 2>/dev/null || true)"
-  if [ "${installed_version}" = "wasm-opt version ${VERSION}" ]; then
-    printf '%s\n' "${INSTALL_DIR}/bin"
-    exit 0
-  fi
+  case "${installed_version}" in
+    "wasm-opt version ${VERSION}"|"wasm-opt version ${VERSION} "*)
+      printf '%s\n' "${INSTALL_DIR}/bin"
+      exit 0
+      ;;
+  esac
 fi
 
 mkdir -p "${INSTALL_DIR}"

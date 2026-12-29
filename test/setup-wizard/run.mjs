@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { check, openBrowser, sleep, until } from '../browser/browser.mjs';
+import { check, openBrowser, removeDir, sleep, stopProcess, until } from '../browser/browser.mjs';
 
 const binary = path.resolve(process.argv[2] ?? 'target/debug/tuliprox');
 const webDir = path.resolve(process.argv[3] ?? 'frontend/dist');
@@ -56,7 +56,12 @@ async function startServer(root) {
   fs.mkdirSync(config, { recursive: true });
   fs.symlinkSync(webDir, path.join(home, 'web'));
   const log = fs.openSync(path.join(root, 'server.log'), 'w');
-  const child = spawn(binary, ['-s', '-H', home, '-p', config], { cwd: home, stdio: ['ignore', log, log] });
+  let child;
+  try {
+    child = spawn(binary, ['-s', '-H', home, '-p', config], { cwd: home, stdio: ['ignore', log, log] });
+  } finally {
+    fs.closeSync(log);
+  }
   let spawnError;
   child.on('error', (error) => {
     spawnError = error;
@@ -70,7 +75,7 @@ async function startServer(root) {
     });
     return { url, config, child };
   } catch (error) {
-    await stop(child);
+    await stopProcess(child);
     throw error;
   }
 }
@@ -159,8 +164,8 @@ async function easyMode(root) {
     await page.shot('easy-6-login');
     check(page.errors.length === 0, `errors on the page: ${page.errors.join(', ')}`);
   } finally {
-    page?.close();
-    await stop(server?.child);
+    await page?.close();
+    await stopProcess(server?.child);
     provider?.close();
   }
 }
@@ -190,26 +195,17 @@ async function expertMode(root) {
     check(seen.length === 19, `19 steps expected, got ${seen.length}: ${seen.join(', ')}`);
     check(page.errors.length === 0, `errors on the page: ${page.errors.join(', ')}`);
   } finally {
-    page?.close();
-    await stop(server?.child);
+    await page?.close();
+    await stopProcess(server?.child);
   }
-}
-
-async function stop(child) {
-  if (!isRunning(child)) return;
-  const ended = new Promise((resolve) => child.once('exit', resolve));
-  child.kill('SIGTERM');
-  const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
-  await ended;
-  clearTimeout(timer);
 }
 
 for (const [name, test] of [['easy mode', easyMode], ['expert mode', expertMode]]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-wizard-'));
   try {
     await test(root);
+    removeDir(root);
     console.log(`ok: ${name}`);
-    fs.rmSync(root, { recursive: true, force: true });
   } catch (error) {
     console.error(`FAILED: ${name}: ${error.message}`);
     const log = path.join(root, 'server.log');

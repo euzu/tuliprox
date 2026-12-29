@@ -573,3 +573,39 @@ fn team_identities_are_optional_on_the_event_path() {
     let programmes = generator.generate(&game, "ch1", EventFillerInput::default());
     assert_eq!(programmes[0].description.as_deref(), Some("Boston Celtics host Detroit Pistons"));
 }
+
+#[test]
+fn event_filler_follows_the_time_display_settings() {
+    let home = team("1", "Boston Celtics", "Celtics", "BOS", "nba", "basketball");
+    let away = team("2", "Detroit Pistons", "Pistons", "DET", "nba", "basketball");
+    let game = event(home, away, "nba", "basketball", NOON + 4 * 3600);
+    let title = |time_format_24h: bool, show_timezone: bool| {
+        let config = EventFillerConfig {
+            pregame_template: FillerTemplate { title: "Starts {game_time}".into(), ..FillerTemplate::default() },
+            ..EventFillerConfig::default()
+        };
+        let options = EventFillerOptions {
+            time_format_24h,
+            show_timezone,
+            ..event_options(game.start_unix, game.start_unix + 3 * 3600)
+        };
+        EventFillerGenerator::new(config, options).generate(&game, "ch1", EventFillerInput::default())[0].title.clone()
+    };
+    assert_eq!(title(false, false), "Starts 3:00 PM");
+    assert_eq!(title(true, false), "Starts 15:00");
+    assert!(title(false, true).starts_with("Starts 3:00 PM E"), "the zone follows the time");
+}
+
+#[test]
+fn team_filler_follows_the_time_display_settings() {
+    let lions = team("8", "Detroit Lions", "Lions", "DET", "nfl", "football");
+    let bears = team("3", "Chicago Bears", "Bears", "CHI", "nfl", "football");
+    let game = event(lions, bears, "nfl", "football", NOON + 4 * 3600);
+    let config = FillerConfig {
+        pregame_template: FillerTemplate { title: "Starts {game_time.next}".into(), ..FillerTemplate::default() },
+        ..config()
+    };
+    let options = FillerOptions { time_format_24h: true, show_timezone: false, ..options(NOON) };
+    let programmes = FillerGenerator::new(options, config).generate(&[game], "lions", &channel(), Some(&team_stats()));
+    assert!(programmes.iter().any(|programme| programme.title == "Starts 15:00"));
+}

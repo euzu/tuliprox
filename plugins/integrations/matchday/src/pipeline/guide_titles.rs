@@ -397,7 +397,7 @@ mod tests {
             ..event("evt-1", start)
         };
         let title = "UFC 315: Muhammad vs. Della Maddalena";
-        assert_eq!(matched_in("ufc", &[card.clone()], vec![row(start, title, None)]), ["evt-1"]);
+        assert_eq!(matched_in("ufc", std::slice::from_ref(&card), vec![row(start, title, None)]), ["evt-1"]);
         assert_eq!(matched_in("ufc", &[card], vec![row(start - 45 * 60, title, None)]), ["evt-1"]);
     }
 

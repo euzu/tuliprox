@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Matchday: separate feeds are now also recognised from a team name outside the matchup (for example
+  `(Rockets In-Arena)`) and from a custom `feed_team` regex on `sources[]`, after the configured and
+  built-in Home/Away badges.
+
 - Fixed: an HLS stream no longer ends right after a failover when the new group member needs a moment for its first
   segments. Tuliprox now waits for them, at most 15 seconds.
 - Fixed: a player that goes away before the provider answers no longer blocks a connection of its user for up to 30 minutes.
@@ -37,6 +41,8 @@
 - **Matchday shows the days of a Test in the guide.** A Test was one programme from the first day to the end of the last.
   Each day of play now has its own programme, and the time between two days is pregame of the next day. The new template
   variable `{match_day}` names the day (`Day 2`).
+- **Matchday guide filler follows the time settings.** The programmes before and after a match ignored
+  `templates.show_timezone` and `templates.time_format_24h` and always showed the time zone and a 12-hour clock.
 - **UI kit for plugin pages, delivered by the server.** Frame pages can load `_sdk/ui.css` and `_sdk/ui.js` next to
   `_sdk/bridge.js` and get the controls of the web UI in the theme of the app: buttons, icon buttons, inputs,
   checkboxes, selects (with optional search), tables, cards, tabs and dialogs as `tp-*` elements, with the web UI

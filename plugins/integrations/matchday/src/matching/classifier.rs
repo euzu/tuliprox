@@ -72,6 +72,13 @@ pub enum FeedSide {
     Away,
 }
 
+/// How the matchup span sits in the classified text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchupSplit {
+    Separator { position: usize, length: usize },
+    CustomSpan { start: usize, end: usize },
+}
+
 impl FeedSide {
     /// The side's stored name.
     #[must_use]
@@ -108,6 +115,12 @@ pub struct ClassifiedStream {
     pub custom_regex_used: bool,
     /// The home/away feed badge that was stripped.
     pub feed_hint: Option<FeedSide>,
+    /// The feed team name captured by the custom `feed_team` pattern.
+    pub feed_team_hint: Option<String>,
+    /// The text after feed-badge stripping, for feed detection.
+    pub(crate) feed_text: String,
+    /// Where the matchup sits in `feed_text` or the original name.
+    pub(crate) matchup_split: Option<MatchupSplit>,
 }
 
 /// The inputs classification needs besides the stream name itself.
@@ -239,6 +252,8 @@ pub struct CustomRegexConfig {
     fighters_enabled: bool,
     event_name_pattern: Option<String>,
     event_name_enabled: bool,
+    feed_team_pattern: Option<String>,
+    feed_team_enabled: bool,
     learned_date_formats: Option<Vec<String>>,
     teams: OnceCell<Option<Regex>>,
     date: OnceCell<Option<Regex>>,
@@ -248,6 +263,7 @@ pub struct CustomRegexConfig {
     league: OnceCell<Option<Regex>>,
     fighters: OnceCell<Option<Regex>>,
     event_name: OnceCell<Option<Regex>>,
+    feed_team: OnceCell<Option<Regex>>,
 }
 
 fn compiled<'a>(cell: &'a OnceCell<Option<Regex>>, pattern: Option<&str>, enabled: bool) -> Option<&'a Regex> {
@@ -330,6 +346,15 @@ impl CustomRegexConfig {
         self
     }
 
+    /// Enables the feed-team pattern.
+    #[must_use]
+    pub fn with_feed_team(mut self, pattern: &str) -> Self {
+        self.feed_team_pattern = Some(pattern.to_string());
+        self.feed_team_enabled = true;
+        self.feed_team = OnceCell::new();
+        self
+    }
+
     /// Whether the teams pattern is on.
     #[must_use]
     pub fn teams_enabled(&self) -> bool { self.teams_enabled }
@@ -361,6 +386,10 @@ impl CustomRegexConfig {
     /// Whether the event-name pattern is on.
     #[must_use]
     pub fn event_name_enabled(&self) -> bool { self.event_name_enabled }
+
+    /// Whether the feed-team pattern is on.
+    #[must_use]
+    pub fn feed_team_enabled(&self) -> bool { self.feed_team_enabled }
 
     /// The compiled teams pattern.
     #[must_use]
@@ -406,6 +435,22 @@ impl CustomRegexConfig {
     #[must_use]
     pub fn event_name_pattern(&self) -> Option<&Regex> {
         compiled(&self.event_name, self.event_name_pattern.as_deref(), self.event_name_enabled)
+    }
+
+    /// The compiled feed-team pattern.
+    #[must_use]
+    pub fn feed_team_pattern(&self) -> Option<&Regex> {
+        compiled(&self.feed_team, self.feed_team_pattern.as_deref(), self.feed_team_enabled)
+    }
+
+    /// The raw feed-team pattern, for cache fingerprints.
+    #[must_use]
+    pub fn feed_team_source(&self) -> Option<&str> {
+        if self.feed_team_enabled {
+            self.feed_team_pattern.as_deref()
+        } else {
+            None
+        }
     }
 
     /// The date format learned for this source, if any.
@@ -506,6 +551,83 @@ pub fn extract_event_name_with_custom_regex(text: &str, config: &CustomRegexConf
         }
     }
     found.get(1).map(|value| value.as_str().trim().to_string()).filter(|value| !value.is_empty())
+}
+
+fn extract_feed_team_from_caps(found: &Captures<'_>) -> Option<String> {
+    if let Some(value) = found.name("feed_team") {
+        let value = value.as_str().trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    found.get(1).map(|value| value.as_str().trim().to_string()).filter(|value| !value.is_empty())
+}
+
+/// Extracts the feed team with the custom feed-team pattern.
+#[must_use]
+pub fn extract_feed_team_with_custom_regex(text: &str, config: &CustomRegexConfig) -> Option<String> {
+    let pattern = config.feed_team_pattern()?;
+    let found = captures(pattern, text)?;
+    extract_feed_team_from_caps(&found)
+}
+
+fn same_or_trimmed_side(before: Option<&str>, after: Option<&str>) -> bool {
+    match (before, after) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(before), Some(after)) => {
+            let before_norm = normalizer::normalize_for_matching(before);
+            let after_norm = normalizer::normalize_for_matching(after);
+            let before_tokens: Vec<&str> = before_norm.split_whitespace().collect();
+            let after_tokens: Vec<&str> = after_norm.split_whitespace().collect();
+            !after_tokens.is_empty() && after_tokens.iter().all(|token| before_tokens.contains(token))
+        }
+    }
+}
+
+fn matchup_preserved(before: &str, after: &str, keywords: &DetectionKeywords) -> bool {
+    if after.trim().is_empty() {
+        return false;
+    }
+    if let Some((sep_b, pos_b)) = find_game_separator(before, keywords) {
+        let Some((sep_a, pos_a)) = find_game_separator(after, keywords) else { return false };
+        let (b1, b2) = extract_teams_from_separator(before, &sep_b, pos_b, keywords);
+        let (a1, a2) = extract_teams_from_separator(after, &sep_a, pos_a, keywords);
+        return same_or_trimmed_side(b1.as_deref(), a1.as_deref())
+            && same_or_trimmed_side(b2.as_deref(), a2.as_deref());
+    }
+    true
+}
+
+fn detect_and_strip_custom_feed_team(
+    text: &str,
+    stream_name: &str,
+    config: &CustomRegexConfig,
+    keywords: &DetectionKeywords,
+) -> (String, Option<String>) {
+    if let Some(pattern) = config.feed_team_pattern() {
+        if let Some(found) = captures(pattern, text) {
+            if let Some(captured) = extract_feed_team_from_caps(&found) {
+                if let Some(whole) = found.get(0) {
+                    let cleaned = format!(
+                        "{}{}",
+                        text.get(..whole.start()).unwrap_or_default(),
+                        text.get(whole.end()..).unwrap_or_default()
+                    );
+                    let cleaned = feed_badge_cleanup(&cleaned);
+                    if matchup_preserved(text, &cleaned, keywords) {
+                        return (cleaned, Some(captured));
+                    }
+                    return (text.to_string(), Some(captured));
+                }
+                return (text.to_string(), Some(captured));
+            }
+        }
+    }
+    if let Some(captured) = extract_feed_team_with_custom_regex(stream_name, config) {
+        return (text.to_string(), Some(captured));
+    }
+    (text.to_string(), None)
 }
 
 fn capture_text(caps: &Captures<'_>, name: &str) -> Option<String> {
@@ -1459,6 +1581,7 @@ struct Context<'a> {
     league_hint: Option<Hint>,
     sport_hint: Option<Hint>,
     feed_hint: Option<FeedSide>,
+    feed_team_hint: Option<String>,
     keywords: &'a DetectionKeywords,
 }
 
@@ -1476,6 +1599,9 @@ impl Context<'_> {
             sport_hint: self.sport_hint.clone(),
             custom_regex_used: false,
             feed_hint: self.feed_hint,
+            feed_team_hint: self.feed_team_hint.clone(),
+            feed_text: self.text.clone(),
+            matchup_split: None,
         }
     }
 }
@@ -1636,6 +1762,18 @@ fn classify_teams_custom_regex(ctx: &Context<'_>) -> Option<ClassifiedStream> {
     result.team2 = team2;
     result.separator_found = Some("custom_regex".to_string());
     result.custom_regex_used = true;
+    if let Some(pattern) = config.teams_pattern() {
+        if let Some(found) = captures(pattern, ctx.stream_name) {
+            let first = if has_group(pattern, "team1") { found.name("team1") } else { found.get(1) };
+            let second = if has_group(pattern, "team2") { found.name("team2") } else { found.get(2) };
+            if let (Some(first), Some(second)) = (first, second) {
+                result.matchup_split = Some(MatchupSplit::CustomSpan {
+                    start: first.start().min(second.start()),
+                    end: first.end().max(second.end()),
+                });
+            }
+        }
+    }
     Some(result)
 }
 
@@ -1657,6 +1795,7 @@ fn classify_team_vs_team(ctx: &Context<'_>) -> Option<ClassifiedStream> {
     let mut result = ctx.result(StreamCategory::TeamVsTeam);
     result.team1 = team1;
     result.team2 = team2;
+    result.matchup_split = Some(MatchupSplit::Separator { position, length: separator.len() });
     result.separator_found = Some(separator);
     Some(result)
 }
@@ -1772,6 +1911,9 @@ pub fn classify_stream(stream_name: &str, options: &ClassifyOptions<'_>) -> Clas
             sport_hint: None,
             custom_regex_used: false,
             feed_hint: None,
+            feed_team_hint: None,
+            feed_text: String::new(),
+            matchup_split: None,
         };
     }
 
@@ -1780,6 +1922,16 @@ pub fn classify_stream(stream_name: &str, options: &ClassifyOptions<'_>) -> Clas
     // still tell the feeds apart when separation itself is off.
     let (text, feed_hint) =
         detect_and_strip_feed_hint(&normalized.normalized, options.feed_home_terms, options.feed_away_terms);
+    let (text, feed_team_hint) = if feed_hint.is_none() {
+        match options.custom_regex {
+            Some(config) if config.feed_team_enabled() => {
+                detect_and_strip_custom_feed_team(&text, stream_name, config, options.keywords)
+            }
+            _ => (text, None),
+        }
+    } else {
+        (text, None)
+    };
     let (league_hint, sport_hint) = resolve_hints(&text, stream_name, options);
 
     let ctx = Context {
@@ -1792,6 +1944,7 @@ pub fn classify_stream(stream_name: &str, options: &ClassifyOptions<'_>) -> Clas
         league_hint,
         sport_hint,
         feed_hint,
+        feed_team_hint,
         keywords: options.keywords,
     };
     for step in STEPS {

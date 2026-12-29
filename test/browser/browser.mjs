@@ -7,6 +7,20 @@ import path from 'node:path';
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export async function stopProcess(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const ended = new Promise((resolve) => child.once('exit', resolve));
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
+  timer.unref?.();
+  await ended;
+  clearTimeout(timer);
+}
+
+export function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
 export function check(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -183,9 +197,9 @@ export async function openBrowser(root, url, options = {}) {
       }
       await page.size(1280, 900);
     },
-    close: () => {
+    close: async () => {
       socket.close();
-      child.kill();
+      await stopProcess(child);
     },
   };
     await send('Runtime.enable');
@@ -196,7 +210,7 @@ export async function openBrowser(root, url, options = {}) {
   } catch (error) {
     rejectWaiting(error.message);
     socket?.close();
-    child.kill();
+    await stopProcess(child);
     throw error;
   }
 }

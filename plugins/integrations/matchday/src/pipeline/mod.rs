@@ -22,6 +22,7 @@ use crate::{
         timing::{match_days, segment_start_unix},
         FeedLabelStyle, PlannedChannel,
     },
+    matching::classifier::FeedSide as ClassifierFeedSide,
     model::{Event, StatusState, Team},
     settings::PluginTemplates,
     templates::{
@@ -56,6 +57,21 @@ pub const INVENTORY_BUDGET_SECS: i64 = 1;
 pub const MAX_CHANNELS: usize = 10_000;
 /// The host caps one binding at 200,000 programmes.
 pub const MAX_PROGRAMMES: usize = 200_000;
+
+/// The leagues a source searches: its own list, else the configured leagues.
+pub(crate) fn source_leagues(source: Option<&crate::settings::SourceSettings>, settings: &Settings) -> Vec<String> {
+    match source {
+        Some(source) if !source.leagues.is_empty() => source.leagues.clone(),
+        _ => settings.league_codes(),
+    }
+}
+
+pub(crate) fn lifecycle_side(side: Option<ClassifierFeedSide>) -> Option<FeedSide> {
+    side.map(|side| match side {
+        ClassifierFeedSide::Home => FeedSide::Home,
+        ClassifierFeedSide::Away => FeedSide::Away,
+    })
+}
 
 /// The local day keys the pipeline reads: `today-1 ..= today+days_ahead`, plus
 /// one day beyond each end.
@@ -133,7 +149,7 @@ pub fn cached_events(settings: &Settings, leagues: &[String], tz: &Tz, now: i64)
 
 /// Feed badge detection version. Bump it when a badge pattern changes, so
 /// verdicts remembered under the old patterns are scored again.
-const FEED_DETECTION_VERSION: u32 = 1;
+const FEED_DETECTION_VERSION: u32 = 2;
 
 /// A fingerprint of the settings that shape matching: the tracked leagues, the
 /// source filters, the day window, the timezone and the feed terms. A change
@@ -168,7 +184,13 @@ pub fn feed_terms_fingerprint(settings: &Settings) -> String {
     let feed = settings.lifecycle();
     let home_terms = serde_json::to_string(&feed.feed_separation.home_terms).unwrap_or_default();
     let away_terms = serde_json::to_string(&feed.feed_separation.away_terms).unwrap_or_default();
-    crate::state::digest(&format!("feed{FEED_DETECTION_VERSION}|{home_terms}|{away_terms}"))
+    let feed_team_sources: Vec<(String, Option<String>)> = settings
+        .sources()
+        .iter()
+        .map(|source| (source.input.clone(), source.custom_regex.feed_team_source().map(str::to_string)))
+        .collect();
+    let feed_team = serde_json::to_string(&feed_team_sources).unwrap_or_default();
+    crate::state::digest(&format!("feed{FEED_DETECTION_VERSION}|{home_terms}|{away_terms}|{feed_team}"))
 }
 
 /// The team identity index of the events in hand: every cached team with the
@@ -572,6 +594,8 @@ impl Renderer {
             now_unix: self.now,
             art_base_url: self.render.art_base_url.clone(),
             matchup_order: self.render.matchup_order,
+            time_format_24h: self.render.time_format_24h,
+            show_timezone: self.render.show_timezone,
         };
         let home_stats = crate::stats::event_team_stats(&channel.event, &channel.event.home);
         let away_stats = crate::stats::event_team_stats(&channel.event, &channel.event.away);
