@@ -9,15 +9,16 @@ use crate::{
     utils::{canonicalize_output_epg_id, with_folded_epg_id, EpgIdOutputCase},
 };
 use arc_swap::ArcSwapOption;
+pub use shared::model::StremioStreamFormat;
 use shared::{
     apply_flags, create_bitset,
     foundation::{Filter, ValueProvider},
     model::{
         CatalogMovieMetadataScope, ConfigTargetDto, ConfigTargetOptions, DeduplicateConfig, EpgOutputOptions,
         FailoverGroupsTargetConfig, HdHomeRunTargetOutputDto, M3uTargetOutputDto, MappingStage, PlaylistItemType,
-        PluginHook, PluginRef, PluginTargetOutputDto, ProcessingOrder, StrmExportStyle, StrmTargetOutputDto,
-        SubsonicTargetOutputDto, TargetOutputDto, TargetType, TraktConfigDto, WatchContext, WatchContextSet,
-        XtreamTargetOutputDto,
+        PluginHook, PluginRef, PluginTargetOutputDto, ProcessingOrder, StremioTargetOutputDto, StrmExportStyle,
+        StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto, TargetType, TraktConfigDto, WatchContext,
+        WatchContextSet, XtreamTargetOutputDto,
     },
 };
 use std::{
@@ -371,6 +372,39 @@ impl From<&SubsonicTargetOutput> for SubsonicTargetOutputDto {
     fn from(_instance: &SubsonicTargetOutput) -> Self { Self {} }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StremioTargetOutput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub logo: Option<String>,
+    pub stream_format: StremioStreamFormat,
+    pub use_output: Option<TargetType>,
+}
+
+macros::from_impl!(StremioTargetOutput);
+impl From<&StremioTargetOutputDto> for StremioTargetOutput {
+    fn from(dto: &StremioTargetOutputDto) -> Self {
+        Self {
+            name: dto.name.clone(),
+            description: dto.description.clone(),
+            logo: dto.logo.clone(),
+            stream_format: dto.stream_format,
+            use_output: dto.use_output,
+        }
+    }
+}
+impl From<&StremioTargetOutput> for StremioTargetOutputDto {
+    fn from(instance: &StremioTargetOutput) -> Self {
+        Self {
+            name: instance.name.clone(),
+            description: instance.description.clone(),
+            logo: instance.logo.clone(),
+            stream_format: instance.stream_format,
+            use_output: instance.use_output,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TargetOutput {
     Xtream(XtreamTargetOutput),
@@ -379,6 +413,7 @@ pub enum TargetOutput {
     HdHomeRun(HdHomeRunTargetOutput),
     Plugin(PluginTargetOutput),
     Subsonic(SubsonicTargetOutput),
+    Stremio(StremioTargetOutput),
 }
 
 impl From<&TargetOutput> for TargetType {
@@ -390,6 +425,7 @@ impl From<&TargetOutput> for TargetType {
             TargetOutput::HdHomeRun(_) => TargetType::HdHomeRun,
             TargetOutput::Plugin(_) => TargetType::Plugin,
             TargetOutput::Subsonic(_) => TargetType::Subsonic,
+            TargetOutput::Stremio(_) => TargetType::Stremio,
         }
     }
 }
@@ -409,7 +445,7 @@ impl TargetOutput {
             TargetOutput::M3u(out) => out.filter.as_ref(),
             TargetOutput::Strm(out) => out.filter.as_ref(),
             TargetOutput::Plugin(out) => out.filter.as_ref(),
-            TargetOutput::HdHomeRun(_) | TargetOutput::Subsonic(_) => None,
+            TargetOutput::HdHomeRun(_) | TargetOutput::Subsonic(_) | TargetOutput::Stremio(_) => None,
         }
     }
 }
@@ -424,6 +460,7 @@ impl From<&TargetOutputDto> for TargetOutput {
             TargetOutputDto::HdHomeRun(o) => TargetOutput::HdHomeRun(HdHomeRunTargetOutput::from(o)),
             TargetOutputDto::Plugin(o) => TargetOutput::Plugin(PluginTargetOutput::from(o)),
             TargetOutputDto::Subsonic(o) => TargetOutput::Subsonic(SubsonicTargetOutput::from(o)),
+            TargetOutputDto::Stremio(o) => TargetOutput::Stremio(StremioTargetOutput::from(o)),
         }
     }
 }
@@ -437,6 +474,7 @@ impl From<&TargetOutput> for TargetOutputDto {
             TargetOutput::HdHomeRun(o) => TargetOutputDto::HdHomeRun(HdHomeRunTargetOutputDto::from(o)),
             TargetOutput::Plugin(o) => TargetOutputDto::Plugin(PluginTargetOutputDto::from(o)),
             TargetOutput::Subsonic(o) => TargetOutputDto::Subsonic(SubsonicTargetOutputDto::from(o)),
+            TargetOutput::Stremio(o) => TargetOutputDto::Stremio(StremioTargetOutputDto::from(o)),
         }
     }
 }
@@ -664,6 +702,31 @@ impl ConfigTarget {
             TargetOutput::HdHomeRun(output) => Some(output),
             _ => None,
         })
+    }
+
+    pub fn get_stremio_output(&self) -> Option<&StremioTargetOutput> {
+        self.output.iter().find_map(|o| match o {
+            TargetOutput::Stremio(output) => Some(output),
+            _ => None,
+        })
+    }
+
+    pub fn stremio_source_view(&self) -> Option<TargetType> {
+        let stremio = self.get_stremio_output()?;
+        if let Some(use_output) = stremio.use_output {
+            return match use_output {
+                TargetType::M3u if self.has_output(TargetType::M3u) => Some(TargetType::M3u),
+                TargetType::Xtream if self.has_output(TargetType::Xtream) => Some(TargetType::Xtream),
+                _ => None,
+            };
+        }
+        if self.has_output(TargetType::Xtream) {
+            Some(TargetType::Xtream)
+        } else if self.has_output(TargetType::M3u) {
+            Some(TargetType::M3u)
+        } else {
+            None
+        }
     }
 
     /// The `type: plugin` outputs, in config order.
@@ -957,6 +1020,60 @@ mod tests {
         assert!(target.has_output(TargetType::Subsonic));
         assert_eq!(target.output[0].filter(), None);
         assert_eq!(TargetOutputDto::from(&target.output[0]), dto.output[0]);
+    }
+
+    #[test]
+    fn stremio_output_round_trips_and_resolves_source_view() {
+        let mut dto: ConfigTargetDto = serde_json::from_value(serde_json::json!({"name": "sport", "output": [
+            {"type": "xtream"}, {"type": "m3u"}, {"type": "stremio", "name": "Sport", "stream_format": "ts"}
+        ]}))
+        .unwrap();
+        dto.prepare(1, None, None).unwrap();
+        let target = ConfigTarget::from(&dto);
+        assert_eq!(target.output[2].target_type(), TargetType::Stremio);
+        assert!(target.has_output(TargetType::Stremio));
+        assert_eq!(target.output[2].filter(), None);
+        let stremio = target.get_stremio_output().expect("stremio output");
+        assert_eq!(stremio.name.as_deref(), Some("Sport"));
+        assert_eq!(stremio.stream_format, StremioStreamFormat::Ts);
+        assert_eq!(TargetOutputDto::from(&target.output[2]), dto.output[2]);
+        assert_eq!(target.stremio_source_view(), Some(TargetType::Xtream));
+
+        // Explicit use_output wins when present, and is None when missing.
+        let mut dto_m3u: ConfigTargetDto = serde_json::from_value(serde_json::json!({"name": "sport", "output": [
+            {"type": "xtream"}, {"type": "m3u"}, {"type": "stremio", "use_output": "m3u"}
+        ]}))
+        .unwrap();
+        dto_m3u.prepare(1, None, None).unwrap();
+        assert_eq!(ConfigTarget::from(&dto_m3u).stremio_source_view(), Some(TargetType::M3u));
+
+        let mut dto_missing: ConfigTargetDto = serde_json::from_value(serde_json::json!({"name": "sport", "output": [
+            {"type": "m3u"}, {"type": "stremio", "use_output": "xtream"}
+        ]}))
+        .unwrap();
+        // prepare rejects this config, so build the domain target directly.
+        let _ = dto_missing.prepare(1, None, None);
+        let direct = ConfigTarget {
+            output: vec![
+                TargetOutput::M3u(M3uTargetOutput::from(&M3uTargetOutputDto::default())),
+                TargetOutput::Stremio(StremioTargetOutput {
+                    use_output: Some(TargetType::Xtream),
+                    ..Default::default()
+                }),
+            ],
+            ..ConfigTarget::from(&ConfigTargetDto::default())
+        };
+        assert_eq!(direct.stremio_source_view(), None);
+
+        let m3u_only = ConfigTarget {
+            output: vec![
+                TargetOutput::M3u(M3uTargetOutput::from(&M3uTargetOutputDto::default())),
+                TargetOutput::Stremio(StremioTargetOutput::default()),
+            ],
+            ..ConfigTarget::from(&ConfigTargetDto::default())
+        };
+        assert_eq!(m3u_only.stremio_source_view(), Some(TargetType::M3u));
+        assert_eq!(ConfigTarget::from(&ConfigTargetDto::default()).stremio_source_view(), None);
     }
 
     #[test]

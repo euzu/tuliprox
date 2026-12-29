@@ -733,6 +733,14 @@
       "FILTER": "Filterausdruck, der auswählt, welche Einträge diese Ausgabe erreichen. Wird angewendet, bevor das Plugin rendert.",
       "PLUGIN_ID": "Gibt die Kennung des installierten Plugins an, das dieses Zielausgabeformat rendert."
     },
+    "OUTPUT_STREMIO_FORM": {
+      "NAME": "Anzeigename des Stremio-Addons im Manifest und im Stremio-Client. Leer lassen, um den Target-Namen zu verwenden.",
+      "DESCRIPTION": "Optionale Beschreibung des Stremio-Addons, die beim Installieren in Stremio angezeigt wird.",
+      "LOGO": "Optionale HTTP(S)-Bild-URL für das Addon-Symbol in Stremio.",
+      "STREAM_FORMAT": "Wiedergabeformat nur für Live-TV-Kanäle (`hls` = `.m3u8`, webfähig; `ts` = `.ts`, markiert den Stream als `notWebReady` für native Player). Filme (VOD) und Serien sind davon nicht betroffen und behalten ihre ursprüngliche Container-Endung (z. B. `.mp4` oder `.mkv`).",
+      "USE_OUTPUT": "Legt fest, welches Ausgabeformat desselben Targets Katalog und Stream-Routen für Stremio bereitstellt (`xtream` oder `m3u`). Im Modus Automatisch wird `xtream` bevorzugt, sonst `m3u`.",
+      "MANIFEST_URL": "Diese URL in Stremio einfügen, um das Addon für dieses Target zu installieren. Ersetze `<USER_TOKEN>` durch das jeweilige Benutzer-Token aus Benutzer (`api-proxy.yml`). Wenn `<TULIPROX_URL>` angezeigt wird (z. B. wenn kein nutzbarer Server oder mehrere Server konfiguriert sind), ersetze es durch die Server-Basis-URL des Benutzers."
+    },
     "OUTPUT_STRM_FORM": {
       "EXPORT_STYLE": "The naming convention used for generating .strm files (e.g. kodi, plex, jellyfin).",
       "FILTER": "Filter expression used to specify which items should be exported as .strm files."
@@ -3768,7 +3776,11 @@
     "METADATA_TAB_QUEUE_RETRIES": "Warteschlange und Wiederholungen",
     "LIBRARY_TAB_GENERAL": "Allgemein",
     "SUBSONIC_TAB_GENERAL": "Allgemein",
-    "SUBSONIC_TAB_SCROBBLING": "Scrobbling"
+    "SUBSONIC_TAB_SCROBBLING": "Scrobbling",
+    "STREMIO": "Stremio",
+    "DESCRIPTION": "Beschreibung",
+    "LIVE_STREAM_FORMAT": "Live-Streamformat",
+    "STREMIO_MANIFEST_URL": "Manifest-URL"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Wähle den Benutzer, als der du schaust. Der Player zeigt, was dieser Benutzer sehen darf. Favoriten und Positionen werden bei diesem Benutzer gespeichert.",
@@ -4448,7 +4460,8 @@
     "OUTPUT_MULTIPLE_SUBSONIC_AUTO_UNLINKED": "Subsonic-Ausgabe von Ziel {target} getrennt: nur eine Subsonic-Ausgabe pro Ziel erlaubt",
     "BRICK_OutputXtream": "Xtream",
     "BRICK_Target": "Target",
-    "BRICK_InputTvChannel": "TV-Kanal"
+    "BRICK_InputTvChannel": "TV-Kanal",
+    "BRICK_OutputStremio": "Stremio"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Playlist Category Selection"

@@ -1,6 +1,7 @@
 use super::{
     ConfigTargetDto, ConfigTargetFilterDto, ConfigTargetOptions, ConfigTargetShareLiveStreams, ConfigWatchDto,
-    EpgOutputOptions, M3uTargetOutputDto, StrmTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
+    EpgOutputOptions, M3uTargetOutputDto, StremioTargetOutputDto, StrmTargetOutputDto, TargetOutputDto, TargetType,
+    XtreamTargetOutputDto,
 };
 
 fn target_with_outputs(output: Vec<TargetOutputDto>) -> ConfigTargetDto {
@@ -272,6 +273,61 @@ fn strm_without_username_requires_m3u_or_xtream_output() {
     let err = target.prepare(1, None, None).expect_err("STRM without stream output should fail");
 
     assert!(err.to_string().contains("Xtream or M3U output"));
+}
+
+fn m3u_output() -> TargetOutputDto { TargetOutputDto::M3u(M3uTargetOutputDto::default()) }
+
+fn stremio_output(use_output: Option<TargetType>) -> TargetOutputDto {
+    TargetOutputDto::Stremio(StremioTargetOutputDto { use_output, ..StremioTargetOutputDto::default() })
+}
+
+#[test]
+fn stremio_valid_combinations_prepare() {
+    for outputs in [
+        vec![xtream_output(), stremio_output(None)],
+        vec![m3u_output(), stremio_output(None)],
+        vec![xtream_output(), m3u_output(), stremio_output(None)],
+        vec![xtream_output(), m3u_output(), stremio_output(Some(TargetType::M3u))],
+        vec![xtream_output(), m3u_output(), stremio_output(Some(TargetType::Xtream))],
+    ] {
+        let mut target = target_with_outputs(outputs);
+        assert!(target.prepare(1, None, None).is_ok());
+    }
+}
+
+#[test]
+fn stremio_standalone_is_rejected() {
+    let mut target = target_with_outputs(vec![stremio_output(None)]);
+    let err = target.prepare(1, None, None).expect_err("standalone stremio should fail");
+    assert!(err.to_string().contains("Stremio output is only permitted"), "{err}");
+}
+
+#[test]
+fn stremio_duplicate_is_rejected() {
+    let mut target = target_with_outputs(vec![xtream_output(), stremio_output(None), stremio_output(None)]);
+    let err = target.prepare(1, None, None).expect_err("duplicate stremio should fail");
+    assert!(err.to_string().contains("Multiple output formats with same type"), "{err}");
+}
+
+#[test]
+fn stremio_use_output_strm_is_rejected() {
+    let mut target = target_with_outputs(vec![xtream_output(), m3u_output(), stremio_output(Some(TargetType::Strm))]);
+    let err = target.prepare(1, None, None).expect_err("use_output=strm should fail");
+    assert!(err.to_string().contains("only accepts `m3u` or `xtream`"), "{err}");
+}
+
+#[test]
+fn stremio_use_output_m3u_without_m3u_is_rejected() {
+    let mut target = target_with_outputs(vec![xtream_output(), stremio_output(Some(TargetType::M3u))]);
+    let err = target.prepare(1, None, None).expect_err("use_output=m3u without m3u should fail");
+    assert!(err.to_string().contains("use_output=m3u"), "{err}");
+}
+
+#[test]
+fn stremio_use_output_xtream_without_xtream_is_rejected() {
+    let mut target = target_with_outputs(vec![m3u_output(), stremio_output(Some(TargetType::Xtream))]);
+    let err = target.prepare(1, None, None).expect_err("use_output=xtream without xtream should fail");
+    assert!(err.to_string().contains("use_output=xtream"), "{err}");
 }
 
 #[test]

@@ -254,6 +254,7 @@ fn output_names_are_pinned() {
         (TargetType::HdHomeRun, "hdhomerun"),
         (TargetType::Plugin, "plugin"),
         (TargetType::Subsonic, "subsonic"),
+        (TargetType::Stremio, "stremio"),
     ];
     assert_eq!(expected.len(), TargetType::iter().count(), "every output variant is pinned");
     for (output, name) in expected {

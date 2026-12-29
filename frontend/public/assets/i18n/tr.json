@@ -733,6 +733,14 @@
       "FILTER": "Hangi öğelerin bu çıktıya ulaşacağını seçen filtre ifadesi. Eklenti işlemeden önce uygulanır.",
       "PLUGIN_ID": "Bu hedef çıktı biçimini oluşturan kurulu eklentinin tanımlayıcısını belirtir."
     },
+    "OUTPUT_STREMIO_FORM": {
+      "NAME": "Manifestte ve Stremio istemcisinde gösterilen Stremio eklenti adı. Hedef adını kullanmak için boş bırakın.",
+      "DESCRIPTION": "Stremio içinde yükleme sırasında gösterilen isteğe bağlı eklenti açıklaması.",
+      "LOGO": "Stremio içinde eklenti simgesi olarak kullanılan isteğe bağlı HTTP(S) görsel URL'si.",
+      "STREAM_FORMAT": "Yalnızca canlı TV kanalları için kullanılan oynatma formatı (`hls` = `.m3u8`, web uyumlu; `ts` = `.ts`, akışı yerel oynatıcılar için `notWebReady` olarak işaretler). Filmler (VOD) ve diziler bundan etkilenmez ve özgün kapsayıcı uzantılarını korur (örneğin `.mp4` veya `.mkv`).",
+      "USE_OUTPUT": "Bu hedefte Stremio kataloğunu ve oynatma rotalarını sağlayan çıktı türünü seçer (`xtream` veya `m3u`). Otomatik modda varsa `xtream`, yoksa `m3u` kullanılır.",
+      "MANIFEST_URL": "Bu hedefe ait eklentiyi kurmak için bu URL'yi Stremio'ya yapıştırın. `<USER_TOKEN>` değerini Kullanıcılar (`api-proxy.yml`) altında tanımlı ilgili kullanıcı jetonuyla değiştirin; `<TULIPROX_URL>` yer tutucusu göründüğünde (örneğin kullanılabilir sunucu yoksa veya birden fazla sunucu yapılandırılmışsa) bunu kullanıcının sunucu temel URL'siyle değiştirin."
+    },
     "OUTPUT_STRM_FORM": {
       "EXPORT_STYLE": "The naming convention used for generating .strm files (e.g. kodi, plex, jellyfin).",
       "FILTER": "Filter expression used to specify which items should be exported as .strm files."
@@ -3768,7 +3776,11 @@
     "METADATA_TAB_QUEUE_RETRIES": "Kuyruk ve yeniden denemeler",
     "LIBRARY_TAB_GENERAL": "Genel",
     "SUBSONIC_TAB_GENERAL": "Genel",
-    "SUBSONIC_TAB_SCROBBLING": "Scrobbling"
+    "SUBSONIC_TAB_SCROBBLING": "Scrobbling",
+    "STREMIO": "Stremio",
+    "DESCRIPTION": "Açıklama",
+    "LIVE_STREAM_FORMAT": "Canlı yayın formatı",
+    "STREMIO_MANIFEST_URL": "Manifest URL'si"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Hangi kullanıcı olarak izleyeceğini seç. Oynatıcı bu kullanıcının görebildiklerini gösterir. Favoriler ve konumlar bu kullanıcı için kaydedilir.",
@@ -4448,7 +4460,8 @@
     "OUTPUT_MULTIPLE_SUBSONIC_AUTO_UNLINKED": "Subsonic çıkışı {target} hedefinden bağlantısı kesildi: hedef başına yalnızca bir subsonic çıkışı kullanılabilir",
     "BRICK_OutputXtream": "Xtream",
     "BRICK_Target": "Target",
-    "BRICK_InputTvChannel": "TV Kanalı"
+    "BRICK_InputTvChannel": "TV Kanalı",
+    "BRICK_OutputStremio": "Stremio"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Playlist Category Selection"

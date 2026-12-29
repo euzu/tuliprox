@@ -35,7 +35,7 @@ play right in the browser. One service, one Web UI, no database to run.
 - **One gateway for every source** - Xtream, M3U, Stalker/Ministra, Plex, Emby, Jellyfin, Silo, local media,
   staged catalogs, and plugin inputs in one place.
 - **One catalog, every output** - publish the same processed playlist as M3U, Xtream Codes API, HDHomeRun,
-  STRM, or Subsonic without maintaining separate setups.
+  STRM, Subsonic, or Stremio without maintaining separate setups.
 - **Streams that keep running** - failover groups switch a running stream to the next source, and shared streams,
   limits, and priorities get the most out of every provider connection.
 - **Your own music, radio, and TV channels** - serve a music library to Subsonic apps, and turn local files into
@@ -120,7 +120,7 @@ The pictures show made-up channels, titles and teams.
 | Web player | Live TV, guide, movies, series, sports, recordings, archive, resume, favourites, phone layout |
 | Web UI | Setup wizard, editors for every setting, dashboard, playlist explorer, live logs |
 | Inputs | Xtream, M3U, Stalker, Plex, Emby, Jellyfin, Silo, local libraries, music, radio, plugins |
-| Outputs | M3U/M3U8, Xtream Codes API, HDHomeRun, STRM, Subsonic/OpenSubsonic |
+| Outputs | M3U/M3U8, Xtream Codes API, HDHomeRun, STRM, Subsonic/OpenSubsonic, Stremio |
 | Music | Local music catalog, Subsonic `/rest`, Web UI player, metadata editing, Deezer and MusicBrainz lookups (optional) |
 | Radio and TV channels | Radio stations and 24/7 TV channels from local files, over HLS and MPEG-TS |
 | Processing | Filtering, mapping DSL, sorting, bulk edits, per-item overrides, EPG matching, curation |

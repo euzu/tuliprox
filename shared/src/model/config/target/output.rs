@@ -224,6 +224,67 @@ impl Prepare for PluginTargetOutputDto {
     }
 }
 
+#[derive(
+    Debug,
+    Default,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    strum_macros::Display,
+    strum_macros::EnumIter,
+    strum_macros::EnumString,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
+pub enum StremioStreamFormat {
+    Hls,
+    #[default]
+    Ts,
+}
+
+impl StremioStreamFormat {
+    pub const fn is_default(&self) -> bool { matches!(self, Self::Ts) }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StremioTargetOutputDto {
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub logo: Option<String>,
+    #[serde(default, skip_serializing_if = "StremioStreamFormat::is_default")]
+    pub stream_format: StremioStreamFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_output: Option<TargetType>,
+}
+
+impl Prepare for StremioTargetOutputDto {
+    type Ctx<'a> = ();
+
+    fn prepare(&mut self, _ctx: Self::Ctx<'_>) -> Result<(), TuliproxError> {
+        fn trimmed(value: Option<String>) -> Option<String> {
+            value.and_then(|text| {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+        }
+        self.name = trimmed(self.name.take());
+        self.description = trimmed(self.description.take());
+        self.logo = trimmed(self.logo.take());
+        Ok(())
+    }
+}
+
 /// The `type: subsonic` output. A marker with no options: the target run
 /// writes no playlist file for it, and the music APIs (Subsonic `/rest`,
 /// the Web UI music API and the radio lists) serve this target's music
@@ -241,6 +302,7 @@ pub enum TargetOutputDto {
     HdHomeRun(HdHomeRunTargetOutputDto),
     Plugin(PluginTargetOutputDto),
     Subsonic(SubsonicTargetOutputDto),
+    Stremio(StremioTargetOutputDto),
 }
 
 /// Why a target's outputs do not fit its inputs. One rule for the config
@@ -280,6 +342,7 @@ pub fn output_media_violation(input_types: &[InputType], outputs: &[TargetOutput
                 TargetOutputDto::M3u(_) => Some(TargetType::M3u),
                 TargetOutputDto::Strm(_) => Some(TargetType::Strm),
                 TargetOutputDto::HdHomeRun(_) => Some(TargetType::HdHomeRun),
+                TargetOutputDto::Stremio(_) => Some(TargetType::Stremio),
                 TargetOutputDto::Plugin(_) | TargetOutputDto::Subsonic(_) => None,
             };
             if let Some(iptv_type) = iptv_type {
@@ -301,6 +364,7 @@ impl Prepare for TargetOutputDto {
             TargetOutputDto::HdHomeRun(_) => Ok(()),
             TargetOutputDto::Plugin(output) => output.prepare(templates),
             TargetOutputDto::Subsonic(_) => Ok(()),
+            TargetOutputDto::Stremio(output) => output.prepare(()),
         }
     }
 }
@@ -349,11 +413,12 @@ mod subsonic_output_tests {
     #[test]
     fn media_violation_matrix() {
         let subsonic = TargetOutputDto::Subsonic(SubsonicTargetOutputDto {});
-        let iptv_outputs: [(TargetOutputDto, TargetType); 4] = [
+        let iptv_outputs: [(TargetOutputDto, TargetType); 5] = [
             (TargetOutputDto::Xtream(XtreamTargetOutputDto::default()), TargetType::Xtream),
             (TargetOutputDto::M3u(M3uTargetOutputDto::default()), TargetType::M3u),
             (TargetOutputDto::Strm(StrmTargetOutputDto::default()), TargetType::Strm),
             (TargetOutputDto::HdHomeRun(HdHomeRunTargetOutputDto::default()), TargetType::HdHomeRun),
+            (TargetOutputDto::Stremio(StremioTargetOutputDto::default()), TargetType::Stremio),
         ];
         let plugin = TargetOutputDto::Plugin(PluginTargetOutputDto {
             plugin: "p1".to_string(),
@@ -449,6 +514,76 @@ mod subsonic_output_tests {
             output_media_violation(&provider_only, &[subsonic.clone(), subsonic]),
             Some(OutputMediaViolation::MultipleSubsonicOutputs),
         );
+    }
+}
+
+#[cfg(test)]
+mod stremio_output_tests {
+    use super::*;
+
+    #[test]
+    fn stremio_shape_round_trips_in_json_and_yaml() {
+        let dto: TargetOutputDto = serde_json::from_value(serde_json::json!({"type": "stremio"})).unwrap();
+        assert_eq!(dto, TargetOutputDto::Stremio(StremioTargetOutputDto::default()));
+        if let TargetOutputDto::Stremio(output) = &dto {
+            assert_eq!(output.stream_format, StremioStreamFormat::Ts);
+        }
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json, serde_json::json!({"type": "stremio"}));
+        assert_eq!(serde_json::from_value::<TargetOutputDto>(json.clone()).unwrap(), dto);
+
+        let yaml: TargetOutputDto = serde_saphyr::from_str("type: stremio\n").unwrap();
+        assert_eq!(yaml, dto);
+        let rendered = serde_saphyr::to_string(&dto).unwrap();
+        assert!(rendered.contains("type: stremio"), "{rendered}");
+        assert!(!rendered.contains("stream_format"), "default stream_format must be omitted: {rendered}");
+        assert_eq!(serde_saphyr::from_str::<TargetOutputDto>(&rendered).unwrap(), dto);
+
+        let full: TargetOutputDto = serde_json::from_value(serde_json::json!({
+            "type": "stremio", "name": "Sport", "description": "Desc", "logo": "https://example/logo.png",
+            "stream_format": "hls", "use_output": "m3u"
+        }))
+        .unwrap();
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(json["stream_format"], "hls");
+        assert_eq!(json["use_output"], "m3u");
+        assert_eq!(serde_json::from_value::<TargetOutputDto>(json).unwrap(), full);
+        let yaml_full: TargetOutputDto =
+            serde_saphyr::from_str("type: stremio\nname: Sport\nstream_format: hls\nuse_output: xtream\n").unwrap();
+        if let TargetOutputDto::Stremio(output) = yaml_full {
+            assert_eq!(output.stream_format, StremioStreamFormat::Hls);
+            assert_eq!(output.use_output, Some(TargetType::Xtream));
+        }
+    }
+
+    #[test]
+    fn stremio_rejects_unknown_keys() {
+        assert!(serde_json::from_value::<TargetOutputDto>(serde_json::json!({"type": "stremio", "bogus": 1})).is_err());
+    }
+
+    #[test]
+    fn stremio_prepare_trims_and_blanks_to_none() {
+        let mut output = StremioTargetOutputDto {
+            name: Some("  Sport  ".to_string()),
+            description: Some("   ".to_string()),
+            logo: Some(" https://example/logo.png ".to_string()),
+            stream_format: StremioStreamFormat::Ts,
+            use_output: Some(TargetType::M3u),
+        };
+        output.prepare(()).unwrap();
+        assert_eq!(output.name.as_deref(), Some("Sport"));
+        assert_eq!(output.description, None);
+        assert_eq!(output.logo.as_deref(), Some("https://example/logo.png"));
+        assert_eq!(output.stream_format, StremioStreamFormat::Ts);
+    }
+
+    #[test]
+    fn stremio_stream_format_defaults_to_ts() {
+        assert_eq!(StremioStreamFormat::default(), StremioStreamFormat::Ts);
+        assert!(StremioStreamFormat::Ts.is_default());
+        assert!(!StremioStreamFormat::Hls.is_default());
+        assert_eq!(StremioStreamFormat::Ts.to_string(), "ts");
+        assert_eq!("hls".parse::<StremioStreamFormat>().unwrap(), StremioStreamFormat::Hls);
     }
 }
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added a `stremio` target output: a target with an `xtream` or `m3u` output installs in Stremio as its own addon
+  with a per-target manifest, token-in-path authentication, catalog search and paging, the current EPG programme
+  as the live description, series episode lists, and `hls` or `ts` live streams via `stream_format` (`ts` sets
+  `behaviorHints.notWebReady: true`). The `/stremio` routes send open CORS headers and reuse the existing
+  `/live`, `/movie`, `/series`, and `/m3u-stream` stream endpoints.
 - Fixed: reconnecting a live MPEG-TS failover group stream right after a manual switch stays on the chosen member for
   30 seconds instead of falling back to the default member.
 

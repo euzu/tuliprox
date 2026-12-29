@@ -261,7 +261,9 @@ impl ConfigService {
                                                 .ok()
                                         });
                                     }
-                                    TargetOutputDto::HdHomeRun(_) | TargetOutputDto::Subsonic(_) => {}
+                                    TargetOutputDto::HdHomeRun(_)
+                                    | TargetOutputDto::Subsonic(_)
+                                    | TargetOutputDto::Stremio(_) => {}
                                 }
                             }
                         }

@@ -732,6 +732,14 @@
       "FILTER": "Expresión de filtro que selecciona qué elementos llegan a esta salida. Se aplica antes de que el plugin genere el archivo.",
       "PLUGIN_ID": "Especifica el identificador del complemento instalado que procesa este formato de salida de destino."
     },
+    "OUTPUT_STREMIO_FORM": {
+      "NAME": "Nombre visible del complemento Stremio que se muestra en el manifiesto y en el cliente Stremio. Deje vacío para usar el nombre del destino.",
+      "DESCRIPTION": "Descripción opcional del complemento Stremio que se muestra al instalarlo en Stremio.",
+      "LOGO": "URL de imagen HTTP(S) opcional usada como icono del complemento en Stremio.",
+      "STREAM_FORMAT": "Formato de reproducción usado solo para canales de TV en vivo (`hls` = `.m3u8`, listo para web; `ts` = `.ts`, marca el flujo como `notWebReady` para reproductores nativos). Las películas (VOD) y series no se ven afectadas y conservan su extensión de contenedor original (por ejemplo `.mp4` o `.mkv`).",
+      "USE_OUTPUT": "Selecciona qué salida de respaldo de este destino proporciona el catálogo y las rutas de reproducción de Stremio (`xtream` o `m3u`). En modo Automático se usa `xtream` si está presente; de lo contrario `m3u`.",
+      "MANIFEST_URL": "Pegue esta URL en Stremio para instalar el complemento de este destino. Reemplace `<USER_TOKEN>` por el token del usuario correspondiente configurado en Usuarios (`api-proxy.yml`); siempre que aparezca `<TULIPROX_URL>` (por ejemplo, si no hay un servidor utilizable o hay varios servidores configurados), reemplácelo por la URL base del servidor del usuario."
+    },
     "OUTPUT_STRM_FORM": {
       "EXPORT_STYLE": "La convención de nomenclatura utilizada para generar archivos .strm (p. ej. kodi, plex, jellyfin).",
       "FILTER": "Expresión de filtro utilizada para especificar qué elementos deben exportarse como archivos .strm."
@@ -3760,7 +3768,11 @@
     "METADATA_TAB_QUEUE_RETRIES": "Cola y reintentos",
     "LIBRARY_TAB_GENERAL": "General",
     "SUBSONIC_TAB_GENERAL": "General",
-    "SUBSONIC_TAB_SCROBBLING": "Scrobbling"
+    "SUBSONIC_TAB_SCROBBLING": "Scrobbling",
+    "STREMIO": "Stremio",
+    "DESCRIPTION": "Descripción",
+    "LIVE_STREAM_FORMAT": "Formato de transmisión en vivo",
+    "STREMIO_MANIFEST_URL": "URL del manifiesto"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Elige el usuario con el que quieres ver. El reproductor muestra lo que este usuario puede ver. Los favoritos y las posiciones se guardan para este usuario.",
@@ -4440,7 +4452,8 @@
     "OUTPUT_MULTIPLE_SUBSONIC_AUTO_UNLINKED": "Salida Subsonic desconectada del destino {target}: solo se permite una salida subsonic por destino",
     "BRICK_OutputXtream": "Xtream",
     "BRICK_Target": "Destino",
-    "BRICK_InputTvChannel": "Canal de TV"
+    "BRICK_InputTvChannel": "Canal de TV",
+    "BRICK_OutputStremio": "Stremio"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Selección de categorías de la lista de reproducción"

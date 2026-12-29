@@ -34,6 +34,7 @@ pub enum BlockType {
     /// A `type: subsonic` output: `TargetOutputDto::Subsonic`, the marker
     /// that opens the music APIs for this target.
     OutputSubsonic,
+    OutputStremio,
 }
 
 // Define string constants
@@ -60,6 +61,7 @@ impl BlockType {
     pub const OUTPUT_STRM: &'static str = "OutputStrm";
     pub const OUTPUT_PLUGIN: &'static str = "OutputPlugin";
     pub const OUTPUT_SUBSONIC: &'static str = "OutputSubsonic";
+    pub const OUTPUT_STREMIO: &'static str = "OutputStremio";
 
     pub fn is_input(&self) -> bool {
         matches!(
@@ -88,6 +90,7 @@ impl BlockType {
                 | Self::OutputStrm
                 | Self::OutputPlugin
                 | Self::OutputSubsonic
+                | Self::OutputStremio
         )
     }
 
@@ -134,6 +137,7 @@ impl From<&str> for BlockType {
             BlockType::OUTPUT_STRM => BlockType::OutputStrm,
             BlockType::OUTPUT_PLUGIN => BlockType::OutputPlugin,
             BlockType::OUTPUT_SUBSONIC => BlockType::OutputSubsonic,
+            BlockType::OUTPUT_STREMIO => BlockType::OutputStremio,
             _ => BlockType::Target, // fallback
         }
     }
@@ -182,6 +186,7 @@ impl fmt::Display for BlockType {
             BlockType::OutputStrm => Self::OUTPUT_STRM,
             BlockType::OutputPlugin => Self::OUTPUT_PLUGIN,
             BlockType::OutputSubsonic => Self::OUTPUT_SUBSONIC,
+            BlockType::OutputStremio => Self::OUTPUT_STREMIO,
         };
         write!(f, "{s}")
     }
@@ -338,6 +343,8 @@ pub struct SourceEditorContext {
     /// The edited target reads music inputs only; IPTV-only target
     /// settings stay hidden then.
     pub target_music_only: bool,
+    /// Name of the target connected to the edited output block, if any.
+    pub output_target_name: Option<String>,
     /// Names of the EPG source blocks except the edited one.
     pub other_epg_sources: Rc<Vec<String>>,
     /// Names of the inputs whose account can deliver an `auto` guide.
@@ -385,6 +392,14 @@ mod tests {
         assert_eq!(BlockType::OutputSubsonic.to_string(), "OutputSubsonic");
         assert_eq!(BlockSpec::from_drag_data("OutputSubsonic"), BlockSpec::of(BlockType::OutputSubsonic));
         assert!(!BlockType::OutputSubsonic.is_plugin());
+    }
+
+    #[test]
+    fn stremio_output_has_its_own_source_editor_block() {
+        assert!(BlockType::OutputStremio.is_output());
+        assert_eq!(BlockType::from("OutputStremio"), BlockType::OutputStremio);
+        assert_eq!(BlockType::OutputStremio.to_string(), "OutputStremio");
+        assert_eq!(BlockSpec::from_drag_data("OutputStremio"), BlockSpec::of(BlockType::OutputStremio));
     }
 
     #[test]

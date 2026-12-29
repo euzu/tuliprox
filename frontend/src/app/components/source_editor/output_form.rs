@@ -1,6 +1,7 @@
 use crate::app::components::{
     BlockId, BlockType, EditMode, HdHomeRunTargetOutputView, M3uTargetOutputView, PluginTargetOutputView,
-    SourceEditorContext, StrmTargetOutputView, SubsonicTargetOutputView, XtreamTargetOutputView,
+    SourceEditorContext, StremioTargetOutputView, StrmTargetOutputView, SubsonicTargetOutputView,
+    XtreamTargetOutputView,
 };
 use shared::model::TargetOutputDto;
 use std::rc::Rc;
@@ -99,6 +100,17 @@ pub fn ConfigOutputView(props: &ConfigOutputViewProps) -> Html {
                 });
 
                 html! { <SubsonicTargetOutputView block_id={block_id} output={output} allow_write={props.allow_write} /> }
+            }
+            BlockType::OutputStremio => {
+                let output = props.output.as_ref().and_then(|to| {
+                    if let TargetOutputDto::Stremio(stremio) = &**to {
+                        Some(Rc::new(stremio.clone()))
+                    } else {
+                        None
+                    }
+                });
+
+                html! { <StremioTargetOutputView block_id={block_id} output={output} allow_write={props.allow_write} /> }
             }
         },
         EditMode::Inactive => html! {},

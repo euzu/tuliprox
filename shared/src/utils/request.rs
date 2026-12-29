@@ -293,18 +293,80 @@ fn mask_port(port: &str) -> &str {
     }
 }
 
+fn separator_len(bytes: &[u8], index: usize) -> Option<usize> {
+    if bytes.get(index) == Some(&b'/') {
+        return Some(1);
+    }
+    if bytes.get(index) == Some(&b'%')
+        && bytes.get(index + 1) == Some(&b'2')
+        && bytes.get(index + 2).is_some_and(|byte| byte.eq_ignore_ascii_case(&b'f'))
+    {
+        return Some(3);
+    }
+    None
+}
+
+fn mask_stremio_token(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut result = String::with_capacity(path.len());
+    let mut copied = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(first_sep) = separator_len(bytes, index) else {
+            index += 1;
+            continue;
+        };
+        let name_start = index + first_sep;
+        let Some(name) = bytes.get(name_start..name_start + 7) else {
+            index += 1;
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(b"stremio") {
+            index += 1;
+            continue;
+        }
+        let Some(second_sep) = separator_len(bytes, name_start + 7) else {
+            index += 1;
+            continue;
+        };
+        let token_start = name_start + 7 + second_sep;
+        let mut token_end = bytes.len();
+        let mut scan = token_start;
+        while scan < bytes.len() {
+            let is_boundary = if second_sep == 1 { bytes[scan] == b'/' } else { separator_len(bytes, scan).is_some() };
+            if is_boundary {
+                token_end = scan;
+                break;
+            }
+            scan += 1;
+        }
+        let token = &path[token_start..token_end];
+        if token.is_empty() || token == "***" {
+            index = token_end;
+            continue;
+        }
+        result.push_str(&path[copied..token_start]);
+        result.push_str("***");
+        copied = token_end;
+        index = token_end;
+    }
+    result.push_str(&path[copied..]);
+    result
+}
+
 fn mask_url_reference(reference: &str) -> String {
     let (before_fragment, fragment) =
         reference.split_once('#').map_or((reference, None), |(path, fragment)| (path, Some(fragment)));
     let (path, query) =
         before_fragment.split_once('?').map_or((before_fragment, None), |(path, query)| (path, Some(query)));
+    let path = &mask_stremio_token(path);
     // Preserve ordinary paths and the established Xtream credential masking.
     // Origin HLS segment paths carry their credential in the hex directory.
     let stream_path = CONSTANTS.re_stream_path.replace(path, "/${context}/***/");
     let mut result = CONSTANTS.re_hls_segment_path.replace(&stream_path, "$1***$2").into_owned();
     if let Some(query) = query {
         result.push('?');
-        result.push_str(&mask_query_values(query));
+        result.push_str(&mask_stremio_token(&mask_query_values(query)));
     }
     if let Some(fragment) = fragment {
         result.push('#');
@@ -833,6 +895,35 @@ mod tests {
             ("https://[2001:db8::1]:8443/auth-path?opaque=secret", "https://[***]:8443/auth-path?opaque=***"),
             ("https://bad host/auth-path/0.ts?opaque=secret", "https://***/auth-path/0.ts?opaque=***"),
             ("/auth-path/0.ts?opaque=secret", "/auth-path/0.ts?opaque=***"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_sensitive_info(input), expected, "input: {input}");
+            assert_eq!(sanitize_sensitive_info(expected), expected, "masking must be idempotent");
+        }
+    }
+
+    #[test]
+    fn sanitize_sensitive_info_masks_stremio_token() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let cases = [
+            ("/stremio/secret-token/sport/manifest.json", "/stremio/***/sport/manifest.json"),
+            ("/prefix/stremio/secret-token/sport/manifest.json", "/prefix/stremio/***/sport/manifest.json"),
+            (
+                "https://host.example/prefix/stremio/secret-token/sport/manifest.json",
+                "https://***/prefix/stremio/***/sport/manifest.json",
+            ),
+            ("/stremio/secret-token", "/stremio/***"),
+            ("/STREMIO/secret-token/sport/manifest.json", "/STREMIO/***/sport/manifest.json"),
+            ("/stremio/tok1/a/stremio/tok2/b", "/stremio/***/a/stremio/***/b"),
+            ("/stremio%2Fsecret-token%2Fsport/manifest.json", "/stremio%2F***%2Fsport/manifest.json"),
+            ("/stremio/%2Fsecret/sport/manifest.json", "/stremio/***/sport/manifest.json"),
+            ("/stremio/tok%2Fsecret/sport/manifest.json", "/stremio/***/sport/manifest.json"),
+            ("/stremio/tok%2fpart1%2Fpart2", "/stremio/***"),
+            ("/redirect?/stremio/secret-token/x", "/redirect?/stremio/***/x"),
+            ("/stremio//sport/manifest.json", "/stremio//sport/manifest.json"),
+            ("/other/secret-token/manifest.json", "/other/secret-token/manifest.json"),
+            ("/stremio/***/sport/manifest.json", "/stremio/***/sport/manifest.json"),
         ];
         for (input, expected) in cases {
             assert_eq!(sanitize_sensitive_info(input), expected, "input: {input}");

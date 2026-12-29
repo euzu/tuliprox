@@ -53,6 +53,7 @@ pub(in crate::api) mod recording_api;
 pub(in crate::api) mod recording_media_api;
 pub(in crate::api) mod stream_failover_api;
 mod stream_history_api;
+pub(in crate::api) mod stremio_api;
 pub(in crate::api) mod target_bouquet_api;
 mod tv_channels_api;
 mod user_api;
