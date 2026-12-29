@@ -431,7 +431,7 @@ mod scss_tests {
 
     #[test]
     fn every_theme_colours_plugin_bricks_and_no_plugin_hue_meets_a_built_in_one() {
-        const BUILT_IN_BRICKS: [&str; 16] = [
+        const BUILT_IN_BRICKS: [&str; 17] = [
             "--theme-graph-input-xtream",
             "--theme-graph-input-m3u",
             "--theme-graph-input-library",
@@ -448,6 +448,7 @@ mod scss_tests {
             "--theme-graph-output-hdhomerun",
             "--theme-graph-output-strm",
             "--theme-graph-output-subsonic",
+            "--theme-graph-output-stremio",
         ];
         assert_eq!(ALL_THEME_STYLES.len(), Theme::ALL.len(), "every theme must be checked");
         for (name, scss) in ALL_THEME_STYLES {
@@ -515,7 +516,7 @@ mod scss_tests {
         }
         assert_eq!(bricks.matches("@include block-type-colors;").count(), 2, "tiles and blocks share the colours");
         let theme = include_str!("../../../scss/_theme.scss");
-        for name in ["input-music-library", "input-music-radio", "output-subsonic"] {
+        for name in ["input-music-library", "input-music-radio", "output-subsonic", "output-stremio"] {
             let declared = format!("--brick-{name}-color: var(--theme-graph-{name});");
             assert!(theme.contains(&declared), "{declared} is missing in the theme");
             assert!(bricks.contains(&format!("var(--brick-{name}-color)")), "no rule uses the colour of {name}");

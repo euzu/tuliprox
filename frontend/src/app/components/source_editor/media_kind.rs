@@ -74,9 +74,11 @@ pub fn target_is_music_only(blocks: &[Block], connections: &[Connection], target
 pub fn output_block_allowed(kind: TargetMediaKind, block_type: BlockType) -> bool {
     match block_type {
         BlockType::OutputSubsonic => kind != TargetMediaKind::IptvOnly,
-        BlockType::OutputXtream | BlockType::OutputM3u | BlockType::OutputStrm | BlockType::OutputHdHomeRun => {
-            kind != TargetMediaKind::MusicOnly
-        }
+        BlockType::OutputXtream
+        | BlockType::OutputM3u
+        | BlockType::OutputStrm
+        | BlockType::OutputHdHomeRun
+        | BlockType::OutputStremio => kind != TargetMediaKind::MusicOnly,
         BlockType::OutputPlugin => true,
         _ => false,
     }

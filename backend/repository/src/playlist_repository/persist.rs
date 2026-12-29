@@ -620,7 +620,10 @@ async fn persist_locked_playlist_views(
                     !(target.has_output(TargetType::M3u) || target.has_output(TargetType::Xtream))
                         && (!pl.is_empty() || allows_empty_base)
                 }
-                TargetOutput::Strm(_) | TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => false,
+                TargetOutput::Strm(_)
+                | TargetOutput::HdHomeRun(_)
+                | TargetOutput::Plugin(_)
+                | TargetOutput::Stremio(_) => false,
             };
             if writes_lineup_db {
                 marker_created = !radio_lineup_marker_path(&target_path).exists();
@@ -673,7 +676,7 @@ async fn persist_locked_playlist_views(
             }
             // Rendered afterwards by the processing crate, which owns the plugin host (plan §18
             // *W6a seam freeze*, output providers); like HdHomeRun there is nothing to persist here.
-            TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => Ok(false),
+            TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) | TargetOutput::Stremio(_) => Ok(false),
             // No playlist file; without an xtream or m3u output the music
             // radio list reads the stations from this database.
             TargetOutput::Subsonic(_) => {

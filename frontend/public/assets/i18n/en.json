@@ -740,6 +740,14 @@
       "FILTER": "Filter expression selecting which items reach this output. It is applied before the plugin renders.",
       "PLUGIN_ID": "Specifies the identifier of the installed plugin that renders this target output format."
     },
+    "OUTPUT_STREMIO_FORM": {
+      "NAME": "Display name of the Stremio addon shown in the manifest and Stremio client. Leave empty to use the target name.",
+      "DESCRIPTION": "Optional description of the Stremio addon shown when installing it in Stremio.",
+      "LOGO": "Optional HTTP(S) image URL used as the addon icon in Stremio.",
+      "STREAM_FORMAT": "Playback format used for live TV channels only (`hls` = `.m3u8`, web-ready; `ts` = `.ts`, marks the stream as `notWebReady` for native players). Movies (VOD) and series are not affected and keep their original container extension (for example `.mp4` or `.mkv`).",
+      "USE_OUTPUT": "Selects which backing output on this target supplies the Stremio catalog and playback routes (`xtream` or `m3u`). In Auto mode, `xtream` is used when present, otherwise `m3u`.",
+      "MANIFEST_URL": "Paste this URL into Stremio to install the addon for this target. Replace `<USER_TOKEN>` with the respective user's token configured under Users (`api-proxy.yml`), and `<TULIPROX_URL>` with the user's server base URL when multiple servers are configured."
+    },
     "OUTPUT_STRM_FORM": {
       "EXPORT_STYLE": "The naming convention used for generating .strm files (e.g. kodi, plex, jellyfin).",
       "FILTER": "Filter expression used to specify which items should be exported as .strm files."
@@ -3768,7 +3776,11 @@
     "METADATA_TAB_QUEUE_RETRIES": "Queue and retries",
     "LIBRARY_TAB_GENERAL": "General",
     "SUBSONIC_TAB_GENERAL": "General",
-    "SUBSONIC_TAB_SCROBBLING": "Scrobbling"
+    "SUBSONIC_TAB_SCROBBLING": "Scrobbling",
+    "STREMIO": "Stremio",
+    "DESCRIPTION": "Description",
+    "LIVE_STREAM_FORMAT": "Live stream format",
+    "STREMIO_MANIFEST_URL": "Manifest URL"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Choose the user to watch as. The player shows what this user may see. Favourites and positions are stored for this user.",
@@ -4448,7 +4460,8 @@
     "OUTPUT_MULTIPLE_SUBSONIC_AUTO_UNLINKED": "Subsonic output disconnected from target {target}: only one subsonic output per target",
     "BRICK_OutputXtream": "Xtream",
     "BRICK_Target": "Target",
-    "BRICK_InputTvChannel": "TV Channel"
+    "BRICK_InputTvChannel": "TV Channel",
+    "BRICK_OutputStremio": "Stremio"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Playlist Category Selection"

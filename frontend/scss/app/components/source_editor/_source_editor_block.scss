@@ -84,6 +84,10 @@ $port-size: 10px;
     --brick-color: var(--brick-output-subsonic-color);
   }
 
+  &-OutputStremio {
+    --brick-color: var(--brick-output-stremio-color);
+  }
+
   &-OutputPlugin {
     --brick-color: var(--brick-plugin-color);
   }

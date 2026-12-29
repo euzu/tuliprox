@@ -102,12 +102,13 @@ pub const BLOCK_TYPES_EPG: [BlockType; 1] = [BlockType::EpgSource];
 
 pub const BLOCK_TYPES_TARGET: [BlockType; 1] = [BlockType::Target];
 
-pub const BLOCK_TYPES_OUTPUT: [BlockType; 6] = [
+pub const BLOCK_TYPES_OUTPUT: [BlockType; 7] = [
     BlockType::OutputXtream,
     BlockType::OutputM3u,
     BlockType::OutputHdHomeRun,
     BlockType::OutputStrm,
     BlockType::OutputSubsonic,
+    BlockType::OutputStremio,
     BlockType::OutputPlugin,
 ];
 

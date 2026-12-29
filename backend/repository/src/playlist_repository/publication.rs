@@ -286,7 +286,8 @@ pub(super) fn validate_force_empty_output_filters(
             TargetOutput::Xtream(_)
             | TargetOutput::HdHomeRun(_)
             | TargetOutput::Plugin(_)
-            | TargetOutput::Subsonic(_) => continue,
+            | TargetOutput::Subsonic(_)
+            | TargetOutput::Stremio(_) => continue,
         };
         let Some(filtered_playlist) = prepared_output else {
             continue;

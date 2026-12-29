@@ -166,7 +166,8 @@ pub(crate) fn target_mutated_resources(
             tuliprox_core::model::TargetOutput::Xtream(_)
             | tuliprox_core::model::TargetOutput::HdHomeRun(_)
             | tuliprox_core::model::TargetOutput::Plugin(_)
-            | tuliprox_core::model::TargetOutput::Subsonic(_) => {}
+            | tuliprox_core::model::TargetOutput::Subsonic(_)
+            | tuliprox_core::model::TargetOutput::Stremio(_) => {}
         }
     }
     resources

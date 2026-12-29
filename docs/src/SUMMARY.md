@@ -31,6 +31,7 @@
   - [source.yml (Inputs, Panel API & Targets)](./configuration/source.md)
     - [Failover Groups & Stream Failover](./configuration/failover-groups.md)
       - [Failover Groups: Settings Reference](./configuration/failover-groups-settings.md)
+    - [Stremio Addon Output](./configuration/stremio.md)
   - [api-proxy.yml (Server, Users & RBAC)](./configuration/api-proxy.md)
   - [template.yml (Macros & Regex)](./configuration/template.md)
   - [mapping.yml (Mapper DSL & Logic)](./configuration/mapping-dsl.md)

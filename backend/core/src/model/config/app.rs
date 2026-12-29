@@ -307,7 +307,8 @@ impl AppConfig {
                         TargetOutput::Xtream(_)
                         | TargetOutput::M3u(_)
                         | TargetOutput::Plugin(_)
-                        | TargetOutput::Subsonic(_) => {}
+                        | TargetOutput::Subsonic(_)
+                        | TargetOutput::Stremio(_) => {}
                         TargetOutput::Strm(strm_output) => {
                             Self::check_candidate_username(candidate, strm_output.username.as_deref(), &target.name)?;
                         }

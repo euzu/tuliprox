@@ -10,6 +10,7 @@ use crate::app::components::{epg_source_name, target_input_types, Block, BlockTy
 ///   - 1x `OutputHdhomerun`
 ///   - up to 4x `OutputStrm`
 ///   - 1x `OutputSubsonic`, only when a current input feeds Subsonic
+///   - 1x `OutputStremio`, only when a current input feeds IPTV
 ///
 /// An IPTV output needs a current input that feeds IPTV (`music_radio`
 /// counts for both worlds); plugin outputs always fit. Adding an input
@@ -74,9 +75,11 @@ pub fn can_connect(from_block: &Block, to_block: &Block, connections: &[Connecti
         let input_types = target_input_types(blocks, connections, from_id);
         let fits = match to_block.block_type {
             BlockType::OutputSubsonic => input_types.iter().any(|input_type| input_type.feeds_subsonic()),
-            BlockType::OutputXtream | BlockType::OutputM3u | BlockType::OutputStrm | BlockType::OutputHdHomeRun => {
-                input_types.iter().any(|input_type| input_type.feeds_iptv())
-            }
+            BlockType::OutputXtream
+            | BlockType::OutputM3u
+            | BlockType::OutputStrm
+            | BlockType::OutputHdHomeRun
+            | BlockType::OutputStremio => input_types.iter().any(|input_type| input_type.feeds_iptv()),
             BlockType::OutputPlugin => true,
             _ => true,
         };
@@ -90,6 +93,7 @@ pub fn can_connect(from_block: &Block, to_block: &Block, connections: &[Connecti
         let mut count_hdhomerun = 0;
         let mut count_strm = 0;
         let mut count_subsonic = 0;
+        let mut count_stremio = 0;
 
         for conn in connections.iter().filter(|c| c.from == from_id) {
             if let Some(out_block) = blocks.iter().find(|b| b.id == conn.to) {
@@ -99,6 +103,7 @@ pub fn can_connect(from_block: &Block, to_block: &Block, connections: &[Connecti
                     BlockType::OutputHdHomeRun => count_hdhomerun += 1,
                     BlockType::OutputStrm => count_strm += 1,
                     BlockType::OutputSubsonic => count_subsonic += 1,
+                    BlockType::OutputStremio => count_stremio += 1,
                     _ => {}
                 }
             }
@@ -110,6 +115,7 @@ pub fn can_connect(from_block: &Block, to_block: &Block, connections: &[Connecti
             BlockType::OutputHdHomeRun if count_hdhomerun >= 1 => return false,
             BlockType::OutputStrm if count_strm >= 4 => return false,
             BlockType::OutputSubsonic if count_subsonic >= 1 => return false,
+            BlockType::OutputStremio if count_stremio >= 1 => return false,
             _ => {}
         }
     }
@@ -124,7 +130,8 @@ mod tests {
     use crate::app::components::BlockInstance;
     use shared::model::{
         ConfigInputDto, ConfigTargetDto, HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto,
-        PluginTargetOutputDto, StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
+        PluginTargetOutputDto, StremioTargetOutputDto, StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto,
+        XtreamTargetOutputDto,
     };
     use std::rc::Rc;
 
@@ -199,6 +206,7 @@ mod tests {
             BlockType::OutputXtream => TargetOutputDto::Xtream(XtreamTargetOutputDto::default()),
             BlockType::OutputStrm => TargetOutputDto::Strm(StrmTargetOutputDto::default()),
             BlockType::OutputHdHomeRun => TargetOutputDto::HdHomeRun(HdHomeRunTargetOutputDto::default()),
+            BlockType::OutputStremio => TargetOutputDto::Stremio(StremioTargetOutputDto::default()),
             BlockType::OutputPlugin => TargetOutputDto::Plugin(PluginTargetOutputDto::default()),
             other => panic!("not an output block type: {other}"),
         };
@@ -220,8 +228,13 @@ mod tests {
 
     #[test]
     fn output_must_fit_the_media_the_current_inputs_feed() {
-        let iptv_outputs =
-            [BlockType::OutputXtream, BlockType::OutputM3u, BlockType::OutputStrm, BlockType::OutputHdHomeRun];
+        let iptv_outputs = [
+            BlockType::OutputXtream,
+            BlockType::OutputM3u,
+            BlockType::OutputStrm,
+            BlockType::OutputHdHomeRun,
+            BlockType::OutputStremio,
+        ];
         // library only: subsonic fits, no IPTV output does, plugin always does.
         {
             let (target, blocks, connections) = target_scene(&[InputType::MusicLibrary]);

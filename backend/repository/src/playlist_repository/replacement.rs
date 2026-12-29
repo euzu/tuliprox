@@ -405,7 +405,7 @@ impl TargetReplacement {
                     staged.lock_paths.push(m3u_get_file_path_for_db(target_path));
                     continue;
                 }
-                TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => continue,
+                TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) | TargetOutput::Stremio(_) => continue,
             };
             if lineup == Some(view) {
                 let path = match view {

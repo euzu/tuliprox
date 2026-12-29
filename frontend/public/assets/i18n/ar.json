@@ -732,6 +732,14 @@
       "FILTER": "تعبير تصفية يحدد العناصر التي تصل إلى هذا المخرج. يُطبَّق قبل أن تنشئ الإضافة الملف.",
       "PLUGIN_ID": "يحدد معرف المكون الإضافي المثبت الذي يعرض تنسيق مخرجات الهدف هذا."
     },
+    "OUTPUT_STREMIO_FORM": {
+      "NAME": "اسم العرض لإضافة Stremio كما يظهر في البيان وعميل Stremio. اتركه فارغًا لاستخدام اسم الهدف.",
+      "DESCRIPTION": "وصف اختياري لإضافة Stremio يظهر عند تثبيتها في Stremio.",
+      "LOGO": "عنوان URL اختياري لصورة HTTP(S) يُستخدم كأيقونة للإضافة في Stremio.",
+      "STREAM_FORMAT": "تنسيق التشغيل المستخدم لقنوات البث المباشر فقط (`hls` = `.m3u8`، جاهز للويب؛ `ts` = `.ts`، يحدد البث كـ `notWebReady` للمشغلات الأصلية). لا تتأثر الأفلام (VOD) والمسلسلات وتحتفظ بامتداد الحاوية الأصلي (مثل `.mp4` أو `.mkv`).",
+      "USE_OUTPUT": "يحدد المخرج الداعم في هذا الهدف الذي يزود Stremio بالفهرس ومسارات التشغيل (`xtream` أو `m3u`). في الوضع التلقائي يُستخدم `xtream` إذا كان موجودًا، وإلا `m3u`.",
+      "MANIFEST_URL": "الصق هذا الرابط في Stremio لتثبيت الإضافة لهذا الهدف. استبدل `<USER_TOKEN>` برمز المستخدم المعني المضبوط في قسم المستخدمين (`api-proxy.yml`)، واستبدل `<TULIPROX_URL>` بعنوان URL الأساسي لخادم المستخدم عند ضبط أكثر من خادم."
+    },
     "OUTPUT_STRM_FORM": {
       "EXPORT_STYLE": "اتفاقية التسمية المستخدمة لإنشاء ملفات .strm (مثل kodi، plex، jellyfin).",
       "FILTER": "تعبير تصفية يستخدم لتحديد العناصر التي يجب تصديرها كملفات .strm."
@@ -3760,7 +3768,11 @@
     "METADATA_TAB_QUEUE_RETRIES": "قائمة الانتظار وإعادة المحاولة",
     "LIBRARY_TAB_GENERAL": "عام",
     "SUBSONIC_TAB_GENERAL": "عام",
-    "SUBSONIC_TAB_SCROBBLING": "تسجيل الاستماع"
+    "SUBSONIC_TAB_SCROBBLING": "تسجيل الاستماع",
+    "STREMIO": "Stremio",
+    "DESCRIPTION": "الوصف",
+    "LIVE_STREAM_FORMAT": "تنسيق البث المباشر",
+    "STREMIO_MANIFEST_URL": "رابط ملف البيان"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "اختر المستخدم الذي تشاهد باسمه. يعرض المشغل ما يحق لهذا المستخدم رؤيته. تُحفظ المفضلة ومواضع المشاهدة لهذا المستخدم.",
@@ -4440,7 +4452,8 @@
     "OUTPUT_MULTIPLE_SUBSONIC_AUTO_UNLINKED": "تم فصل مخرج Subsonic عن الهدف {target}: يُسمح بمخرج subsonic واحد فقط لكل هدف",
     "BRICK_OutputXtream": "Xtream",
     "BRICK_Target": "هدف",
-    "BRICK_InputTvChannel": "قناة تلفزيونية"
+    "BRICK_InputTvChannel": "قناة تلفزيونية",
+    "BRICK_OutputStremio": "Stremio"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "اختيار فئة قائمة التشغيل"

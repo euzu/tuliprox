@@ -127,3 +127,16 @@ sources:
 #       - name: music
 #         output:
 #           - type: subsonic
+
+# Stremio example (standalone snippet; merge under the `sources:` block above;
+# see docs/src/configuration/stremio.md): a stremio output pairs with an
+# xtream or m3u output on the same target and installs as its own addon.
+# sources:
+#   - inputs: [iptv-org]
+#     targets:
+#       - name: sport
+#         output:
+#           - type: xtream
+#           - type: stremio
+#             name: "Tuliprox Sport"
+#             stream_format: ts

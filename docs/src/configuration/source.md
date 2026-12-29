@@ -2065,7 +2065,7 @@ sources:
 | `mapping`          | List          |    No    |           | References mapping IDs from `mapping.yml` for advanced transformation logic. This is where deep structural rewriting and metadata normalization can be applied.                                                              |
 | `sort`             | Object        |    No    |           | Defines ordering for groups and channels after transformations. This affects the final playlist structure seen by clients and can significantly improve navigation quality in IPTV players.                                  |
 | `options`          | Object        |    No    |           | Target-level behavior switches such as logo suppression, duplicate removal, and shared live-stream handling. These options influence memory usage, playlist cleanliness, and reverse-proxy behavior.                         |
-| `output`           | List          |   Yes    |           | Mandatory list of output formats. A single target can generate multiple output representations (e.g., `xtream`, `m3u`, `strm`, `hdhomerun`) from the same transformed result set.                                            |
+| `output`           | List          |   Yes    |           | Mandatory list of output formats. A single target can generate multiple output representations (e.g., `xtream`, `m3u`, `strm`, `hdhomerun`, `stremio`) from the same transformed result set.                                 |
 | `curation`         | Object        |    No    |           | Optional target-wide catalog policy with Trakt and/or TMDB Trending sources. Mutually exclusive with legacy `output[].trakt`; see [target-wide curation](#target-wide-curation-curation).                                    |
 | `favourites`       | List          |    No    |           | Duplicates final transformed channels into dedicated favorite groups after processing is complete. This adds curated views without changing the original group structure.                                                    |
 | `watch`            | List          |    No    |           | Watch entries for this target: channel changes in matching groups and/or matching groups that appear or disappear. Changes are reported as Messaging events; see [Watch](#329-watch-watch).                                  |
@@ -2814,7 +2814,7 @@ Every output block contains at least:
 
 | Parameter | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                        |
 |:----------|:-------|:--------:|:--------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `type`    | Enum   |   Yes    |         | Output format type. Supported: `xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`. Determines serialization and serving of the final playlist.                                               |
+| `type`    | Enum   |   Yes    |         | Output format type. Supported: `xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`, `stremio`. Determines serialization and serving of the final playlist.                                    |
 | `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations (not accepted for `subsonic` outputs). Derives specialized output subsets from the same target without duplicating it.         |
 
 **Specific Output Properties** are defined for each type:
@@ -3153,7 +3153,7 @@ The media fit is validated when the config loads:
 
 * A `subsonic` output on a target without a `music_library` or `music_radio` input is an error, and a target
   takes at most one `subsonic` output.
-* An IPTV output (`xtream`, `m3u`, `strm`, `hdhomerun`) on a target whose inputs are only `music_library`
+* An IPTV output (`xtream`, `m3u`, `strm`, `hdhomerun`, `stremio`) on a target whose inputs are only `music_library`
   inputs is an error, so such a target takes only `subsonic` (and `plugin`) outputs. A `music_radio` input
   feeds IPTV outputs too (its stations are live channels), so a radio-only target may carry a `subsonic`
   output, IPTV outputs, or both.
@@ -3162,6 +3162,35 @@ The media fit is validated when the config loads:
 * In the source editor, an output block only connects to a target whose current inputs feed it. When the last
   fitting input is deleted or disconnected, the editor disconnects the output again (the block stays on the
   canvas) and shows a note about it.
+
+---
+
+### 6. Type `stremio`
+
+```yaml
+output:
+  - type: xtream
+  - type: stremio
+    name: "Tuliprox Sport"
+    stream_format: ts
+```
+
+The `stremio` output exposes the target as a standalone Stremio addon with its own `id` and
+`name`. It writes no playlist file and reads its catalog from the paired `xtream` or `m3u`
+output; playback uses the existing stream endpoints. A target takes at most one `stremio`
+output, and a target whose inputs are only `music_library` inputs cannot carry one.
+
+| Parameter | Type | Required | Default | Technical Impact & Background |
+| :--- | :--- | :---: | :--- | :--- |
+| `type` | Enum | Yes | | Must be `stremio`. |
+| `name` | String | No | `Tuliprox <target>` | Display name of the addon in Stremio. |
+| `description` | String | No | `Tuliprox target <target>` | Addon description shown in Stremio. |
+| `logo` | String | No | | URL of the addon logo. |
+| `stream_format` | Enum | No | `ts` | Live stream format: `ts` serves `.ts` live URLs and sets `behaviorHints.notWebReady: true`; `hls` serves `.m3u8` live URLs. Movies and series keep their original container extension. |
+| `use_output` | Enum | No | `xtream` if present, else `m3u` | Backing output for the catalog: `xtream` or `m3u`. |
+
+Users install the addon with a per-user token in the URL path; see
+[Stremio Addon Output](./stremio.md) for the user setup, the addon URL, and the endpoints.
 
 ---
 

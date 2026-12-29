@@ -12,6 +12,7 @@ use crate::{
             music::subsonic::subsonic_api_register,
             plugins_ui_api::plugins_ui_frames_register,
             provider_resolve_api::provider_resolve_api_register,
+            stremio_api::stremio_api_register,
             v1_api::v1_api_register,
             web_index::{index_register_with_path, index_register_without_path},
             websocket_api::ws_api_register,
@@ -900,7 +901,8 @@ pub async fn start_server(
         .merge(provider_resolve_api_register())
         .merge(xmltv_api_register())
         .merge(hls_api_register())
-        .merge(cvs_api_register());
+        .merge(cvs_api_register())
+        .merge(stremio_api_register());
     if let Some(rate_limiter) = cfg.reverse_proxy.as_ref().and_then(|r| r.rate_limit.clone()) {
         api_router = add_rate_limiter(api_router, &rate_limiter);
     }

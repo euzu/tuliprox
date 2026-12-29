@@ -24,8 +24,8 @@ use shared::{
     model::{
         permission::Permission, ConfigInputDto, ConfigInputStagedDto, ConfigSourceDto, ConfigTargetDto,
         HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto, NamedEpgSourceDto, OutputMediaViolation,
-        PluginSlotDto, PluginTargetOutputDto, SourcesConfigDto, StrmTargetOutputDto, SubsonicTargetOutputDto,
-        TargetOutputDto, XtreamTargetOutputDto,
+        PluginSlotDto, PluginTargetOutputDto, SourcesConfigDto, StremioTargetOutputDto, StrmTargetOutputDto,
+        SubsonicTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
     },
     utils::BATCH_SCHEME_PREFIX,
 };
@@ -561,6 +561,7 @@ fn target_type_label_key(target_type: shared::model::TargetType) -> &'static str
         shared::model::TargetType::HdHomeRun => "SOURCE_EDITOR.BRICK_OutputHdHomeRun",
         shared::model::TargetType::Plugin => "SOURCE_EDITOR.BRICK_OutputPlugin",
         shared::model::TargetType::Subsonic => "SOURCE_EDITOR.BRICK_OutputSubsonic",
+        shared::model::TargetType::Stremio => "SOURCE_EDITOR.BRICK_OutputStremio",
     }
 }
 
@@ -770,6 +771,9 @@ fn create_instance(spec: &BlockSpec) -> BlockInstance {
         BlockType::OutputSubsonic => {
             BlockInstance::Output(Rc::new(TargetOutputDto::Subsonic(SubsonicTargetOutputDto::default())))
         }
+        BlockType::OutputStremio => {
+            BlockInstance::Output(Rc::new(TargetOutputDto::Stremio(StremioTargetOutputDto::default())))
+        }
     }
 }
 
@@ -796,6 +800,9 @@ fn create_output_instance(output: &TargetOutputDto) -> (BlockInstance, BlockType
         }
         TargetOutputDto::Subsonic(dto) => {
             (BlockInstance::Output(Rc::new(TargetOutputDto::Subsonic(dto.clone()))), BlockType::OutputSubsonic)
+        }
+        TargetOutputDto::Stremio(dto) => {
+            (BlockInstance::Output(Rc::new(TargetOutputDto::Stremio(dto.clone()))), BlockType::OutputStremio)
         }
     }
 }
@@ -878,6 +885,18 @@ fn output_has_target_curation(state: &EditorState, output_id: BlockId) -> bool {
         state
             .get_block(connection.from)
             .is_some_and(|block| matches!(&block.instance, BlockInstance::Target(target) if target.curation.is_some()))
+    })
+}
+
+fn output_target_name(state: &EditorState, output_id: BlockId) -> Option<String> {
+    state.connections.iter().filter(|connection| connection.to == output_id).find_map(|connection| {
+        state.get_block(connection.from).and_then(|block| match &block.instance {
+            BlockInstance::Target(target) => {
+                let trimmed = target.name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        })
     })
 }
 
@@ -2471,6 +2490,12 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 target_is_music_only(&state.blocks, &state.connections, block.id)
             }
             _ => false,
+        },
+        output_target_name: match &*edit_mode {
+            EditMode::Active(block) if block.block_type.is_output() => {
+                output_target_name(&editor_state_ref.borrow(), block.id)
+            }
+            _ => None,
         },
         edit_mode: edit_mode.clone(),
         allow_write: can_write_sources,

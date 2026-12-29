@@ -16,6 +16,7 @@ pub enum TargetType {
     /// The Subsonic/OpenSubsonic music output (`type: subsonic`). A marker:
     /// it writes no playlist file and gates the music APIs to this target.
     Subsonic,
+    Stremio,
 }
 
 impl TargetType {
@@ -29,6 +30,7 @@ impl TargetType {
             Self::HdHomeRun => "hdhomerun",
             Self::Plugin => "plugin",
             Self::Subsonic => "subsonic",
+            Self::Stremio => "stremio",
         }
     }
 
@@ -61,6 +63,9 @@ impl TargetType {
             // A marker output: no playlist file, no filter, no EPG and no
             // playlist database a memory cache could serve.
             Self::Subsonic => {
+                TargetCapabilities { supports_filter: false, supports_epg: false, supports_memory_cache: false }
+            }
+            Self::Stremio => {
                 TargetCapabilities { supports_filter: false, supports_epg: false, supports_memory_cache: false }
             }
         }
@@ -121,6 +126,19 @@ mod tests {
         assert_eq!(TargetType::Subsonic.as_str(), "subsonic");
         assert_eq!(serde_json::to_value(TargetType::Subsonic).unwrap(), serde_json::json!("subsonic"));
         assert_eq!(serde_json::from_value::<TargetType>(serde_json::json!("subsonic")).unwrap(), TargetType::Subsonic);
+    }
+
+    #[test]
+    fn stremio_spells_stremio_in_serde_and_strum() {
+        let capabilities = TargetType::Stremio.capabilities();
+        assert!(!capabilities.supports_filter);
+        assert!(!capabilities.supports_epg);
+        assert!(!capabilities.supports_memory_cache);
+        assert_eq!(TargetType::Stremio.as_str(), "stremio");
+        assert_eq!(serde_json::to_value(TargetType::Stremio).unwrap(), serde_json::json!("stremio"));
+        assert_eq!(serde_json::from_value::<TargetType>(serde_json::json!("stremio")).unwrap(), TargetType::Stremio);
+        assert_eq!(TargetType::Stremio.to_string(), "Stremio");
+        assert_eq!("stremio".parse::<TargetType>().unwrap(), TargetType::Stremio);
     }
 
     #[test]

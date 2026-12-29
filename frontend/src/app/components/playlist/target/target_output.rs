@@ -56,6 +56,11 @@ pub fn TargetOutput(props: &TargetOutputProps) -> Html {
                         {translate.t("LABEL.SUBSONIC")}
                         </span>
                     },
+                    TargetOutputDto::Stremio(_) => html! {
+                        <span class={"tp__target-output__stremio"}>
+                        {translate.t("LABEL.STREMIO")}
+                        </span>
+                    },
                     TargetOutputDto::HdHomeRun(hdhr) => html! {
                         <RevealContent preview={ html!{
                             <span class={"tp__target-output__hdhomerun"}>

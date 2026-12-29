@@ -112,8 +112,11 @@ impl ConfigTargetDto {
         let mut strm_cnt = 0;
         let mut hdhr_cnt = 0;
         let mut subsonic_cnt = 0;
+        let mut stremio_cnt = 0;
         let mut hdhomerun_needs_m3u = false;
         let mut hdhomerun_needs_xtream = false;
+        let mut stremio_needs_m3u = false;
+        let mut stremio_needs_xtream = false;
 
         //let mut strm_export_styles = vec![];
         let mut strm_directories: Vec<&str> = vec![];
@@ -168,6 +171,25 @@ impl ConfigTargetDto {
                 }
                 TargetOutputDto::Subsonic(_) => {
                     subsonic_cnt += 1;
+                }
+                TargetOutputDto::Stremio(stremio_output) => {
+                    stremio_cnt += 1;
+                    if let Some(use_output) = stremio_output.use_output.as_ref() {
+                        match use_output {
+                            TargetType::M3u => {
+                                stremio_needs_m3u = true;
+                            }
+                            TargetType::Xtream => {
+                                stremio_needs_xtream = true;
+                            }
+                            _ => {
+                                return Err(TuliproxError::ConfigTarget(format!(
+                                    "Stremio output option `use_output` only accepts `m3u` or `xtream` for target: {}",
+                                    self.name
+                                )))
+                            }
+                        }
+                    }
                 }
                 TargetOutputDto::Plugin(plugin_output) => {
                     // Each plugin output owns one file in the target directory.
@@ -226,8 +248,29 @@ impl ConfigTargetDto {
             }
         }
 
-        if m3u_cnt > 1 || xtream_cnt > 1 || hdhr_cnt > 1 || subsonic_cnt > 1 {
+        if m3u_cnt > 1 || xtream_cnt > 1 || hdhr_cnt > 1 || subsonic_cnt > 1 || stremio_cnt > 1 {
             return Err(TuliproxError::ConfigTarget(format!("Multiple output formats with same type : {}", self.name)));
+        }
+
+        if stremio_cnt > 0 {
+            if xtream_cnt == 0 && m3u_cnt == 0 {
+                return Err(TuliproxError::ConfigTarget(format!(
+                    "Stremio output is only permitted when used in combination with xtream or m3u output: {}",
+                    self.name
+                )));
+            }
+            if stremio_needs_m3u && m3u_cnt == 0 {
+                return Err(TuliproxError::ConfigTarget(format!(
+                    "Stremio output has `use_output=m3u` but no `m3u` output defined: {}",
+                    self.name
+                )));
+            }
+            if stremio_needs_xtream && xtream_cnt == 0 {
+                return Err(TuliproxError::ConfigTarget(format!(
+                    "Stremio output has `use_output=xtream` but no `xtream` output defined: {}",
+                    self.name
+                )));
+            }
         }
 
         if strm_cnt > 0 && xtream_cnt == 0 && m3u_cnt == 0 {
@@ -302,6 +345,7 @@ pub use options::{
 };
 pub use output::{
     output_media_violation, HdHomeRunTargetOutputDto, M3uTargetOutputDto, OutputMediaViolation, PluginTargetOutputDto,
-    StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
+    StremioStreamFormat, StremioTargetOutputDto, StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto,
+    XtreamTargetOutputDto,
 };
 pub use plugin_ref::PluginRef;

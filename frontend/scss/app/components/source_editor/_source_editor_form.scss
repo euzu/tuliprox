@@ -325,3 +325,24 @@
   > span { flex: 1; min-width: 8rem; overflow-wrap: anywhere; }
   > .tp__select { min-width: 12rem; flex: 1; }
 }
+
+.tp__stremio-manifest-url {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-small);
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--padding-mini) var(--padding-small);
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius-small);
+  background-color: var(--input-background-color);
+  color: var(--text-color);
+
+  &__value {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: var(--font-size-sm);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+}
