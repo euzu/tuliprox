@@ -189,6 +189,7 @@ static VARIABLES: &[VariableDefinition] = &[
     var!("game_day", DateTime, All, All, "Day of week", datetime::game_day),
     var!("game_day_short", DateTime, All, All, "Short day of week", datetime::game_day_short),
     var!("game_time", DateTime, All, All, "Game start time", datetime::game_time),
+    var!("match_day", DateTime, All, All, "Day of a match over several days (Day 2)", datetime::match_day),
     var!("today_tonight", DateTime, All, All, "today/tonight or the relative day", datetime::today_tonight),
     var!("today_tonight_title", DateTime, All, All, "Title-case relative day", datetime::today_tonight_title),
     var!("days_until", DateTime, All, All, "Days until the game", datetime::days_until),

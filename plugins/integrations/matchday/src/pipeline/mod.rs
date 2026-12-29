@@ -17,7 +17,11 @@ pub mod update;
 use crate::{
     cache,
     filler::event::{EventFillerConfig, EventFillerGenerator, EventFillerInput, EventFillerOptions},
-    lifecycle::{identity::FeedSide, timing::segment_start_unix, FeedLabelStyle, PlannedChannel},
+    lifecycle::{
+        identity::FeedSide,
+        timing::{match_days, segment_start_unix},
+        FeedLabelStyle, PlannedChannel,
+    },
     matching::classifier::FeedSide as ClassifierFeedSide,
     model::{Event, StatusState, Team},
     settings::PluginTemplates,
@@ -439,6 +443,64 @@ impl Renderer {
     #[must_use]
     pub fn programmes(&self, channel: &PlannedChannel, channel_id: &str) -> Vec<EpgProgrammeV11> {
         let template = self.template_for(channel);
+        let start = segment_start_unix(&channel.event, channel.segment.as_deref()).unwrap_or(channel.event.start_unix);
+        let stop = channel.end_at_unix;
+        // A channel with no room has no programme at all: filler without the event
+        // it surrounds would leave a pregame and a postgame around nothing.
+        if stop <= start {
+            return Vec::new();
+        }
+        let create = channel.create_at_unix;
+        let delete = channel.delete_at_unix.unwrap_or(stop).max(stop);
+
+        let days = if channel.segment.is_none() { match_days(&channel.event) } else { Vec::new() };
+        let Some(last_day) = days.last() else {
+            let mut programmes = vec![self.event_programme(channel, template, channel_id, start, stop, false)];
+            programmes.extend(self.filler(channel, template, channel_id, (start, stop), (create, delete)));
+            return programmes;
+        };
+
+        // One programme per day of play. The time between two days is pregame of
+        // the next day; the postgame follows the last day only. The lifecycle set
+        // the end of the last day, so its length, a custom one too, is that of every day.
+        let day_length = stop.saturating_sub(last_day.start_unix);
+        if day_length <= 0 {
+            return Vec::new();
+        }
+        let mut programmes = Vec::new();
+        let mut free_from = create;
+        for (index, day) in days.iter().enumerate() {
+            let next = days.get(index + 1).map(|next| next.start_unix);
+            let day_stop = next.map_or(stop, |next| day.start_unix.saturating_add(day_length).min(next));
+            if day_stop <= day.start_unix {
+                continue;
+            }
+            let mut anchored = channel.clone();
+            anchored.event.start_unix = day.start_unix;
+            let free_to = if next.is_some() { day_stop } else { delete };
+            programmes.push(self.event_programme(&anchored, template, channel_id, day.start_unix, day_stop, true));
+            programmes.extend(self.filler(
+                &anchored,
+                template,
+                channel_id,
+                (day.start_unix, day_stop),
+                (free_from, free_to),
+            ));
+            free_from = free_from.max(day_stop);
+        }
+        programmes
+    }
+
+    /// The programme of the event itself, or of one day of it.
+    fn event_programme(
+        &self,
+        channel: &PlannedChannel,
+        template: &Template,
+        channel_id: &str,
+        start: i64,
+        stop: i64,
+        is_multi_day: bool,
+    ) -> EpgProgrammeV11 {
         let (context, game) = self.context(channel);
         let resolver = self.resolver();
         let selection =
@@ -451,15 +513,6 @@ impl Renderer {
                 .cloned()
                 .unwrap_or_else(|| fallback.to_string())
         };
-        let start = segment_start_unix(&channel.event, channel.segment.as_deref()).unwrap_or(channel.event.start_unix);
-        let stop = channel.end_at_unix;
-        // A channel with no room has no programme at all: filler without the event
-        // it surrounds would leave a pregame and a postgame around nothing.
-        if stop <= start {
-            return Vec::new();
-        }
-
-        let mut programmes = Vec::new();
         let title = resolver.resolve(&pick("title", &template.title_format), &context);
         let subtitle = resolver.resolve(&pick("subtitle", &template.subtitle_template), &context);
         let description =
@@ -469,7 +522,9 @@ impl Renderer {
         let icon =
             (!art.trim().is_empty()).then(|| resolver.resolve_art(&art, &context)).filter(|icon| !icon.is_empty());
         let categories = self.categories(template, &resolver, &context);
-        programmes.push(EpgProgrammeV11 {
+        // Between two days of play the match is live, but no day is on.
+        let is_on = !is_multi_day || (start..stop).contains(&self.now);
+        EpgProgrammeV11 {
             channel: channel_id.to_string(),
             start,
             stop,
@@ -478,16 +533,13 @@ impl Renderer {
             categories,
             catchup_id: None,
             icon,
-            is_live: template.xmltv_flags.live && channel.event.status.state == StatusState::Live,
+            is_live: template.xmltv_flags.live && is_on && channel.event.status.state == StatusState::Live,
             is_new: template.xmltv_flags.new,
             previously_shown: false,
             extra: Vec::new(),
             sub_title: (!subtitle.trim().is_empty()).then_some(subtitle),
             episode_nums: Vec::new(),
-        });
-
-        programmes.extend(self.filler(channel, template, channel_id, start, stop));
-        programmes
+        }
     }
 
     fn categories(
@@ -505,13 +557,14 @@ impl Renderer {
             .collect()
     }
 
+    /// The filler around `event`, a start and an end, inside `window`.
     fn filler(
         &self,
         channel: &PlannedChannel,
         template: &Template,
         channel_id: &str,
-        event_start: i64,
-        event_end: i64,
+        (event_start, event_end): (i64, i64),
+        (window_start, window_end): (i64, i64),
     ) -> Vec<EpgProgrammeV11> {
         if !self.filler.pregame_enabled && !self.filler.postgame_enabled {
             return Vec::new();
@@ -522,17 +575,15 @@ impl Renderer {
             postgame_enabled: self.filler.postgame_enabled && base.postgame_enabled,
             ..base
         };
-        let create = channel.create_at_unix;
-        let delete = channel.delete_at_unix.unwrap_or(event_end).max(event_end);
         let pregame_start = if self.filler.pregame_minutes > 0 {
-            create.max(event_start.saturating_sub(self.filler.pregame_minutes.saturating_mul(60)))
+            window_start.max(event_start.saturating_sub(self.filler.pregame_minutes.saturating_mul(60)))
         } else {
-            create
+            window_start
         };
         let postgame_end = if self.filler.postgame_minutes > 0 {
-            delete.min(event_end.saturating_add(self.filler.postgame_minutes.saturating_mul(60))).max(event_end)
+            window_end.min(event_end.saturating_add(self.filler.postgame_minutes.saturating_mul(60))).max(event_end)
         } else {
-            delete
+            window_end
         };
         let options = EventFillerOptions {
             epg_start_unix: Some(pregame_start),

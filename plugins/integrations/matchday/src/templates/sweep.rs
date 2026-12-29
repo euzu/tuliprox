@@ -320,6 +320,8 @@ fn every_variable_renders_in_at_least_one_context() {
 
     let resolver = TemplateResolver::new(settings());
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    // The multi-day match has its own test in `pipeline`.
+    seen.insert("match_day");
     for (_, context) in contexts() {
         let variables = resolver.build_variables(&context);
         for definition in variables::all() {

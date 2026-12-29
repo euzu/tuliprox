@@ -9,7 +9,9 @@ use crate::{
         api_utils::{
             admission_failure_response, blocks_new_playback, create_catchup_session_key,
             create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity, evaluate_free_join,
-            failover_group::{archive_member_order, handle_stream_failure_for_group, resolve_playback_source},
+            failover_group::{
+                archive_member_order, effective_client_ip, handle_stream_failure_for_group, resolve_playback_source,
+            },
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target_by_credentials,
             is_dedicated_requested, is_running_playback, is_seekable_media_request, is_session_based_playback,
             is_stream_share_enabled, local_stream_response_guarded, maintenance_rejection_response,
@@ -1157,6 +1159,31 @@ async fn serve_hls_candidate(
     );
 }
 
+async fn bound_prefer_for(
+    work: &StreamEntryWork<'_>,
+    req: &StreamEntryRequest<'_>,
+    session: &CandidateSession,
+    is_live: bool,
+) -> Option<usize> {
+    let bound = session
+        .user_session
+        .as_ref()
+        .and_then(|session| session.member_binding.as_ref())
+        .filter(|b| work.resolved_target.group().is_some_and(|g| b.group_vid == g.group_vid.get()))
+        .map(|b| b.member_index);
+    if bound.is_some() || !is_live {
+        return bound;
+    }
+    let group = work.resolved_target.group()?;
+    let client_ip = effective_client_ip(&req.fingerprint.client_ip, &req.fingerprint.addr);
+    let member_vid = req
+        .app_state
+        .active_users
+        .manual_switch_preference(&work.user.username, &client_ip, work.target.id, group.group_vid.get())
+        .await?;
+    group.members.iter().position(|m| m.member_vid.get() == member_vid)
+}
+
 async fn serve_candidate_playback(
     work: &StreamEntryWork<'_>,
     prelude: &CandidatePrelude<'_>,
@@ -1227,12 +1254,7 @@ async fn serve_candidate_playback(
         .map(|session| &session.provider);
 
     let is_live = work.stream_req.context != ApiStreamContext::Timeshift && pli.item_type != PlaylistItemType::Catchup;
-    let bound_prefer = session
-        .user_session
-        .as_ref()
-        .and_then(|session| session.member_binding.as_ref())
-        .filter(|b| work.resolved_target.group().is_some_and(|g| b.group_vid == g.group_vid.get()))
-        .map(|b| b.member_index);
+    let bound_prefer = bound_prefer_for(work, req, session, is_live).await;
     let source = resolve_playback_source(&work.resolved_target, is_live, &prelude.input, &stream_url, bound_prefer);
 
     let dedicated = is_dedicated_requested(req.raw_query);

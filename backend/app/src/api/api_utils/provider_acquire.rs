@@ -3,8 +3,8 @@ use super::{
     cleanup_failed_detected_catchup_hls, connection_priority_for_kind, create_stream_response_details,
     detected_catchup_hls_response,
     failover_group::{
-        acquire_group_member, excluded_members, fixed_member_index_for, group_playback_settings, group_representative,
-        group_shared_key, open_failure_class, open_group_member, reserved_group_member,
+        acquire_group_member, effective_client_ip, excluded_members, fixed_member_index_for, group_playback_settings,
+        group_representative, group_shared_key, open_failure_class, open_group_member, reserved_group_member,
         shared_group_plays_other_member, wait_for_user_capacity, AcquiredMember, GroupOpenRequest,
         GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, PlaybackSource, ProbedPayload,
     },
@@ -1455,6 +1455,27 @@ async fn bind_group_member(
                 Arc::clone(&opened.url),
             )
             .await;
+    }
+    // A group open that fell back from its preferred member ends that stale manual switch preference.
+    if !request.is_head && derived.item_type == PlaylistItemType::Live {
+        if let PlaybackSource::Group { prefer: Some(preferred_idx), member_requested: false, .. } = request.source {
+            if let Some(preferred_vid) = group.members.get(preferred_idx).map(|m| m.member_vid.get()) {
+                if preferred_vid != member_binding.member_vid {
+                    let client_ip = effective_client_ip(&request.fingerprint.client_ip, &request.fingerprint.addr);
+                    request
+                        .app_state
+                        .active_users
+                        .clear_manual_switch_preference_if_member(
+                            &request.user.username,
+                            &client_ip,
+                            request.target.id,
+                            group.group_vid.get(),
+                            preferred_vid,
+                        )
+                        .await;
+                }
+            }
+        }
     }
     derived.bound_member = Some(member_binding);
     let OpenedGroupMember { index, details, input, url, channel, payload, .. } = opened;

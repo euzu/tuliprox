@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: reconnecting a live MPEG-TS failover group stream right after a manual switch stays on the chosen member for
+  30 seconds instead of falling back to the default member.
+
 - Matchday: separate feeds are now also recognised from a team name outside the matchup (for example
   `(Rockets In-Arena)`) and from a custom `feed_team` regex on `sources[]`, after the configured and
   built-in Home/Away badges.
@@ -38,6 +41,9 @@
 - **Matchday finds international cricket again.** `cricket-test`, `cricket-odi` and `cricket-t20i` answered http 404,
   because ESPN has no league for a whole class. The task now reads the current tours and collects their matches. A Test
   keeps its channel over all its days, and a stream that states a later day of a Test matches it.
+- **Matchday shows the days of a Test in the guide.** A Test was one programme from the first day to the end of the last.
+  Each day of play now has its own programme, and the time between two days is pregame of the next day. The new template
+  variable `{match_day}` names the day (`Day 2`).
 - **Matchday guide filler follows the time settings.** The programmes before and after a match ignored
   `templates.show_timezone` and `templates.time_format_24h` and always showed the time zone and a 12-hour clock.
 - **UI kit for plugin pages, delivered by the server.** Frame pages can load `_sdk/ui.css` and `_sdk/ui.js` next to

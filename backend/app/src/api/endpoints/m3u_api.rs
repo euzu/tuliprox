@@ -3,7 +3,7 @@ use crate::{
         api_utils::{
             admission_failure_response, archive_member_order, blocks_new_playback, coalesce_byte_stream,
             create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity, evaluate_free_join,
-            failover_group::{handle_stream_failure_for_group, resolve_playback_source},
+            failover_group::{effective_client_ip, handle_stream_failure_for_group, resolve_playback_source},
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
             get_user_target_by_credentials, is_running_playback, is_seekable_media_request, is_session_based_playback,
             is_stream_share_enabled, local_stream_response_guarded, maintenance_rejection_response,
@@ -902,17 +902,32 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
 
     let is_catchup = archive_discriminator.is_some() || pli.item_type == PlaylistItemType::Catchup;
     let is_live = !is_catchup;
-    let bound_prefer_idx =
+    let mut bound_prefer_idx =
         bound_prefer.and_then(|(gvid, idx)| resolved_target.group().filter(|g| g.group_vid.get() == gvid).map(|_| idx));
+    if is_live && bound_prefer_idx.is_none() {
+        if let Some(group) = resolved_target.group() {
+            let client_ip = effective_client_ip(&fingerprint.client_ip, &fingerprint.addr);
+            if let Some(member_vid) = app_state
+                .active_users
+                .manual_switch_preference(&user.username, &client_ip, target.id, group.group_vid.get())
+                .await
+            {
+                bound_prefer_idx = group.members.iter().position(|m| m.member_vid.get() == member_vid);
+            }
+        }
+    }
     let mut source = source
         .unwrap_or_else(|| resolve_playback_source(&resolved_target, is_live, &input, &session_url, bound_prefer_idx));
 
-    if let PlaybackSource::Group { group, prefer, .. } = &mut source {
-        if prefer.is_none() {
+    if let PlaybackSource::Group { group, prefer, member_requested, .. } = &mut source {
+        if prefer.is_none() && !*member_requested {
             if let Some((gvid, idx)) = bound_prefer {
                 if gvid == group.group_vid.get() {
                     *prefer = Some(idx);
                 }
+            }
+            if prefer.is_none() && resolved_target.group().is_some_and(|g| g.group_vid == group.group_vid) {
+                *prefer = bound_prefer_idx;
             }
         }
     }

@@ -8,9 +8,9 @@ mod tests;
 use super::{
     connection_priority_for_kind,
     failover_group::{
-        acquire_group_member, end_fixed_member_streams, excluded_members, fix_switched_member, fix_switched_viewers,
-        fixed_member_index_for, open_group_member, record_member_failure, GroupOpenRequest, GroupSelectionFailure,
-        GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
+        acquire_group_member, effective_client_ip, end_fixed_member_streams, excluded_members, fix_switched_member,
+        fix_switched_viewers, fixed_member_index_for, open_group_member, record_member_failure, GroupOpenRequest,
+        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
     },
     get_stream_options, StreamResponseMode,
 };
@@ -392,6 +392,48 @@ fn runtime_mode(ctx: &GroupFailoverContext, previous: usize) -> SelectionMode {
     }
 }
 
+/// A manual switch is the reconnect preference of the viewer; an automatic
+/// switch ends it. A restored previous member records nothing.
+async fn sync_manual_switch_preference(
+    ctx: &GroupFailoverContext,
+    previous: usize,
+    opened_index: usize,
+    reason: SwitchReason,
+    member_vid: u32,
+) {
+    let app_state = &ctx.app_state;
+    let client_ip = effective_client_ip(&ctx.fingerprint.client_ip, &ctx.fingerprint.addr);
+    let record = reason == SwitchReason::Manual && opened_index != previous;
+    if ctx.shared_key.is_some() {
+        if record || reason != SwitchReason::Manual {
+            app_state
+                .active_users
+                .sync_shared_manual_switch_preference(
+                    ctx.target.id,
+                    ctx.group.group_vid.get(),
+                    record.then_some(member_vid),
+                )
+                .await;
+        }
+    } else if record {
+        app_state
+            .active_users
+            .record_manual_switch_preference(
+                &ctx.user.username,
+                &client_ip,
+                ctx.target.id,
+                ctx.group.group_vid.get(),
+                member_vid,
+            )
+            .await;
+    } else if reason != SwitchReason::Manual {
+        app_state
+            .active_users
+            .clear_manual_switch_preference(&ctx.user.username, &client_ip, ctx.target.id, ctx.group.group_vid.get())
+            .await;
+    }
+}
+
 /// Takes over the opened member: a shared stream receives its provider slot, the session is bound
 /// to it and the switch is announced.
 async fn adopt_member(
@@ -445,6 +487,7 @@ async fn adopt_member(
             },
         )
         .await;
+    sync_manual_switch_preference(ctx, previous, opened.index, reason, member_vid).await;
     if ctx.shared_key.is_some() {
         // Every viewer of the shared stream plays the new member, not only the one that started it.
         app_state

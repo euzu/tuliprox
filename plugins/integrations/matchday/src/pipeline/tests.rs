@@ -1546,6 +1546,131 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
 }
 
 #[test]
+fn a_test_match_has_one_programme_per_day_and_filler_between_the_days() {
+    const DAY: i64 = 86_400;
+    let settings = settings(
+        r#"{"leagues":["cricket-test"],"templates":{"items":[{"name":"T","template_type":"event",
+            "title_format":"{match_day}: {home_team}","pregame_enabled":true,"postgame_enabled":true,
+            "xmltv_flags":{"live":true},"pregame_fallback":{"title":"Next {match_day}"},
+            "postgame_fallback":{"title":"Finished"}}],
+            "fallback":"T"}}"#,
+    );
+    let mut test = event("evt-test", NOW);
+    test.league = "cricket-test".to_string();
+    test.sport = "cricket".to_string();
+    test.status.state = StatusState::Live;
+    test.sessions = (0..3)
+        .map(|day| RacingSession {
+            code: format!("day{}", day + 1),
+            name: format!("Day {}", day + 1),
+            start_unix: NOW + day * DAY,
+            ..RacingSession::default()
+        })
+        .collect();
+    let home = test.home.name.clone();
+    // Eight hours a day, not the usual seven, as a custom duration sets it.
+    let end = NOW + 2 * DAY + 8 * 3600;
+    let channel = crate::lifecycle::PlannedChannel {
+        create_at_unix: NOW - 3600,
+        end_at_unix: end,
+        delete_at_unix: Some(end + 3600),
+        ..feed_channel(test, None, None)
+    };
+
+    let lifecycle = settings.lifecycle();
+    // Between day 1 and day 2.
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW + 20 * 3600);
+    let mut programmes = renderer.programmes(&channel, "ch");
+    programmes.sort_by_key(|programme| programme.start);
+
+    assert_eq!(programmes.first().map(|programme| programme.start), Some(NOW - 3600));
+    assert_eq!(programmes.last().map(|programme| programme.stop), Some(end + 3600));
+    assert!(programmes.windows(2).all(|pair| pair[0].stop == pair[1].start), "no gap and no overlap");
+    assert!(programmes.iter().all(|programme| !programme.is_live), "no day is on");
+    let lengths: Vec<i64> = programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref().is_some_and(|title| title.starts_with("Day ")))
+        .map(|programme| programme.stop - programme.start)
+        .collect();
+    assert_eq!(lengths, [8 * 3600; 3], "every day has the length of the last");
+    let mut titles: Vec<String> = programmes.into_iter().filter_map(|programme| programme.title).collect();
+    titles.dedup();
+    assert_eq!(
+        titles,
+        [
+            "Next Day 1".to_string(),
+            format!("Day 1: {home}"),
+            "Next Day 2".to_string(),
+            format!("Day 2: {home}"),
+            "Next Day 3".to_string(),
+            format!("Day 3: {home}"),
+            "Finished".to_string(),
+        ]
+    );
+
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW + DAY + 3600);
+    let live: Vec<i64> = renderer
+        .programmes(&channel, "ch")
+        .into_iter()
+        .filter(|programme| programme.is_live)
+        .map(|programme| programme.start)
+        .collect();
+    assert_eq!(live, [NOW + DAY], "only the day that is on is live");
+}
+
+#[test]
+fn a_sub_second_custom_duration_falls_back_to_the_test_day_length() {
+    const DAY: i64 = 86_400;
+    let settings = settings(
+        r#"{"leagues":["cricket-test"],"templates":{"items":[{"name":"T","template_type":"event",
+            "title_format":"{match_day}: {home_team}","game_duration_mode":"custom","game_duration_override":0.0001,
+            "pregame_enabled":true,"postgame_enabled":true,
+            "xmltv_flags":{"live":true},"pregame_fallback":{"title":"Next {match_day}"},
+            "postgame_fallback":{"title":"Finished"}}],
+            "fallback":"T"}}"#,
+    );
+    let mut test = event("evt-test-sub", NOW);
+    test.league = "cricket-test".to_string();
+    test.sport = "cricket".to_string();
+    test.status.state = StatusState::Live;
+    test.sessions = (0..3)
+        .map(|day| RacingSession {
+            code: format!("day{}", day + 1),
+            name: format!("Day {}", day + 1),
+            start_unix: NOW + day * DAY,
+            ..RacingSession::default()
+        })
+        .collect();
+    let lifecycle = settings.lifecycle();
+    let resolved = crate::lifecycle::assignment::resolve_event_template(
+        &lifecycle.template_assignments,
+        &lifecycle.templates,
+        lifecycle.template_fallback.as_deref(),
+        "cricket",
+        "cricket-test",
+    )
+    .expect("the fallback template resolves");
+    assert_eq!(resolved.duration_override, None);
+    let window = crate::lifecycle::timing::lifecycle_window(&test, resolved.duration_override, None, &lifecycle.timing);
+    assert_eq!(window.end_at_unix, NOW + 2 * DAY + 7 * 3600);
+    let channel = crate::lifecycle::PlannedChannel {
+        create_at_unix: window.create_at_unix,
+        end_at_unix: window.end_at_unix,
+        delete_at_unix: window.delete_at_unix,
+        template: Some(resolved),
+        ..feed_channel(test, None, None)
+    };
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW + DAY + 3600);
+    let programmes = renderer.programmes(&channel, "ch");
+    let lengths: Vec<i64> = programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref().is_some_and(|title| title.starts_with("Day ")))
+        .map(|programme| programme.stop - programme.start)
+        .collect();
+    assert_eq!(lengths, [7 * 3600; 3], "every day renders with the fallback day length");
+}
+
+#[test]
 fn team_name_feed_marks_split_the_nba_example_streams() {
     use crate::lifecycle::identity::FeedSide;
 

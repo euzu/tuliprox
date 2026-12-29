@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, openBrowser, sleep, until } from '../browser/browser.mjs';
+import { check, openBrowser, removeDir, sleep, until } from '../browser/browser.mjs';
 import { applyTheme, readTheme, startFrameServer } from './server.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -670,8 +670,8 @@ try {
   }
   process.exitCode = 1;
 } finally {
-  page?.close();
+  await page?.close();
   server.close();
-  fs.rmSync(root, { recursive: true, force: true });
+  removeDir(root);
 }
 process.exit();
