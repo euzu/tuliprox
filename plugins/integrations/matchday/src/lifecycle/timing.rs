@@ -363,6 +363,24 @@ fn session_duration_hours(code: &str, settings: &TimingSettings, league: &str, e
     session_duration_hours_for(code, &settings.sport_durations, league, event_name)
 }
 
+/// Seconds in a positive duration, when it is at least one second long.
+#[must_use]
+pub fn positive_duration_seconds(hours: f64) -> Option<i64> {
+    if !hours.is_finite() || hours <= 0.0 {
+        return None;
+    }
+    let seconds = hours * 3600.0;
+    if !seconds.is_finite() || seconds >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    let secs = seconds as i64;
+    (secs > 0).then_some(secs)
+}
+
+fn normalize_duration_override(duration_override: Option<f64>) -> Option<f64> {
+    duration_override.filter(|hours| *hours == 0.0 || positive_duration_seconds(*hours).is_some())
+}
+
 /// When the event plausibly ends.
 ///
 /// A session event anchors to its own session: the segment's sessions when it
@@ -378,6 +396,7 @@ pub fn event_end_at(
     segment: Option<&str>,
     settings: &TimingSettings,
 ) -> i64 {
+    let duration_override = normalize_duration_override(duration_override);
     if !event.sessions.is_empty() {
         let matches = segment_sessions(event, segment);
         let session =
@@ -409,6 +428,7 @@ fn card_segment_end_at(
     duration_override: Option<f64>,
     settings: &TimingSettings,
 ) -> Option<i64> {
+    let duration_override = normalize_duration_override(duration_override);
     let start = event.segment_times.get(code).copied()?;
     let next = event
         .segment_times
@@ -993,6 +1013,38 @@ mod tests {
             event_end_at(&card, Some(0.0), Some("main_card"), &settings),
             unix("2026-11-29T05:00:00Z"),
             "a zero duration never ends a segment before its own start"
+        );
+    }
+
+    #[test]
+    fn huge_duration_hours_have_no_positive_seconds() {
+        assert_eq!(positive_duration_seconds(f64::MAX), None);
+        assert_eq!(positive_duration_seconds(1e308), None);
+    }
+
+    #[test]
+    fn a_sub_second_override_falls_back_to_the_test_day_length() {
+        let settings = utc_settings();
+        let mut event = game("cricket-test", "cricket", unix("2026-12-26T10:00:00Z"));
+        event.sessions = (0..3)
+            .map(|day| RacingSession {
+                code: format!("day{}", day + 1),
+                name: format!("Day {}", day + 1),
+                start_unix: unix("2026-12-26T10:00:00Z") + day * 86_400,
+                ..RacingSession::default()
+            })
+            .collect();
+        let last_day_start = unix("2026-12-28T10:00:00Z");
+        let expected = last_day_start + 7 * 3600;
+        assert_eq!(event_end_at(&event, Some(0.0001), None, &settings), expected);
+        assert_eq!(event_end_at(&event, Some(-1.0), None, &settings), expected);
+        assert_eq!(event_end_at(&event, Some(f64::NAN), None, &settings), expected);
+        assert_eq!(event_end_at(&event, Some(f64::INFINITY), None, &settings), expected);
+        let card = three_segment_card();
+        assert_eq!(
+            event_end_at(&card, Some(0.0), Some("main_card"), &settings),
+            unix("2026-11-29T05:00:00Z"),
+            "a zero duration still ends a segment at its own start"
         );
     }
 

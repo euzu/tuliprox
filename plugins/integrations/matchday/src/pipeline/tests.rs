@@ -1619,6 +1619,58 @@ fn a_test_match_has_one_programme_per_day_and_filler_between_the_days() {
 }
 
 #[test]
+fn a_sub_second_custom_duration_falls_back_to_the_test_day_length() {
+    const DAY: i64 = 86_400;
+    let settings = settings(
+        r#"{"leagues":["cricket-test"],"templates":{"items":[{"name":"T","template_type":"event",
+            "title_format":"{match_day}: {home_team}","game_duration_mode":"custom","game_duration_override":0.0001,
+            "pregame_enabled":true,"postgame_enabled":true,
+            "xmltv_flags":{"live":true},"pregame_fallback":{"title":"Next {match_day}"},
+            "postgame_fallback":{"title":"Finished"}}],
+            "fallback":"T"}}"#,
+    );
+    let mut test = event("evt-test-sub", NOW);
+    test.league = "cricket-test".to_string();
+    test.sport = "cricket".to_string();
+    test.status.state = StatusState::Live;
+    test.sessions = (0..3)
+        .map(|day| RacingSession {
+            code: format!("day{}", day + 1),
+            name: format!("Day {}", day + 1),
+            start_unix: NOW + day * DAY,
+            ..RacingSession::default()
+        })
+        .collect();
+    let lifecycle = settings.lifecycle();
+    let resolved = crate::lifecycle::assignment::resolve_event_template(
+        &lifecycle.template_assignments,
+        &lifecycle.templates,
+        lifecycle.template_fallback.as_deref(),
+        "cricket",
+        "cricket-test",
+    )
+    .expect("the fallback template resolves");
+    assert_eq!(resolved.duration_override, None);
+    let window = crate::lifecycle::timing::lifecycle_window(&test, resolved.duration_override, None, &lifecycle.timing);
+    assert_eq!(window.end_at_unix, NOW + 2 * DAY + 7 * 3600);
+    let channel = crate::lifecycle::PlannedChannel {
+        create_at_unix: window.create_at_unix,
+        end_at_unix: window.end_at_unix,
+        delete_at_unix: window.delete_at_unix,
+        template: Some(resolved),
+        ..feed_channel(test, None, None)
+    };
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW + DAY + 3600);
+    let programmes = renderer.programmes(&channel, "ch");
+    let lengths: Vec<i64> = programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref().is_some_and(|title| title.starts_with("Day ")))
+        .map(|programme| programme.stop - programme.start)
+        .collect();
+    assert_eq!(lengths, [7 * 3600; 3], "every day renders with the fallback day length");
+}
+
+#[test]
 fn team_name_feed_marks_split_the_nba_example_streams() {
     use crate::lifecycle::identity::FeedSide;
 

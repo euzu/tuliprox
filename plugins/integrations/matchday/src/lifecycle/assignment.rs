@@ -88,7 +88,9 @@ pub fn template_duration_override(template: &Template) -> Option<f64> {
     if !template.game_duration_mode.eq_ignore_ascii_case("custom") {
         return None;
     }
-    template.game_duration_override.filter(|hours| hours.is_finite() && *hours > 0.0)
+    template
+        .game_duration_override
+        .filter(|hours| crate::lifecycle::timing::positive_duration_seconds(*hours).is_some())
 }
 
 /// The event template for a sport/league pair.
@@ -215,5 +217,19 @@ mod tests {
         assert_eq!(template_duration_override(&template), None);
         template.game_duration_override = Some(0.0);
         assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(0.0001);
+        assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(-1.0);
+        assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(f64::NAN);
+        assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(f64::INFINITY);
+        assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(1e308);
+        assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(f64::MAX);
+        assert_eq!(template_duration_override(&template), None);
+        template.game_duration_override = Some(0.5);
+        assert_eq!(template_duration_override(&template), Some(0.5));
     }
 }

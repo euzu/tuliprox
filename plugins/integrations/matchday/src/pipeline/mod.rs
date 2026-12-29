@@ -455,7 +455,7 @@ impl Renderer {
 
         let days = if channel.segment.is_none() { match_days(&channel.event) } else { Vec::new() };
         let Some(last_day) = days.last() else {
-            let mut programmes = vec![self.event_programme(channel, template, channel_id, start, stop)];
+            let mut programmes = vec![self.event_programme(channel, template, channel_id, start, stop, false)];
             programmes.extend(self.filler(channel, template, channel_id, (start, stop), (create, delete)));
             return programmes;
         };
@@ -464,6 +464,9 @@ impl Renderer {
         // the next day; the postgame follows the last day only. The lifecycle set
         // the end of the last day, so its length, a custom one too, is that of every day.
         let day_length = stop.saturating_sub(last_day.start_unix);
+        if day_length <= 0 {
+            return Vec::new();
+        }
         let mut programmes = Vec::new();
         let mut free_from = create;
         for (index, day) in days.iter().enumerate() {
@@ -475,7 +478,7 @@ impl Renderer {
             let mut anchored = channel.clone();
             anchored.event.start_unix = day.start_unix;
             let free_to = if next.is_some() { day_stop } else { delete };
-            programmes.push(self.event_programme(&anchored, template, channel_id, day.start_unix, day_stop));
+            programmes.push(self.event_programme(&anchored, template, channel_id, day.start_unix, day_stop, true));
             programmes.extend(self.filler(
                 &anchored,
                 template,
@@ -483,7 +486,7 @@ impl Renderer {
                 (day.start_unix, day_stop),
                 (free_from, free_to),
             ));
-            free_from = day_stop;
+            free_from = free_from.max(day_stop);
         }
         programmes
     }
@@ -496,6 +499,7 @@ impl Renderer {
         channel_id: &str,
         start: i64,
         stop: i64,
+        is_multi_day: bool,
     ) -> EpgProgrammeV11 {
         let (context, game) = self.context(channel);
         let resolver = self.resolver();
@@ -519,8 +523,7 @@ impl Renderer {
             (!art.trim().is_empty()).then(|| resolver.resolve_art(&art, &context)).filter(|icon| !icon.is_empty());
         let categories = self.categories(template, &resolver, &context);
         // Between two days of play the match is live, but no day is on.
-        let is_on =
-            channel.segment.is_some() || match_days(&channel.event).is_empty() || (start..stop).contains(&self.now);
+        let is_on = !is_multi_day || (start..stop).contains(&self.now);
         EpgProgrammeV11 {
             channel: channel_id.to_string(),
             start,
