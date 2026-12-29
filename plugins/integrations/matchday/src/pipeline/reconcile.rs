@@ -86,6 +86,36 @@ fn lookup_stream<'a>(
     inventories.get(input_name).and_then(|inventory| inventory.get(stream_key))
 }
 
+/// Whether a stream a channel held may still carry the channel's event.
+///
+/// A provider reuses its slots: the stream id stays while the event in the name
+/// changes. A held stream under another name is another event unless this run
+/// matched it again. A stream the provider no longer lists keeps its place.
+fn still_carries_event(
+    inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    member: &StoredMember,
+) -> bool {
+    lookup_stream(inventories, &member.input, &member.stream_key).is_none_or(|current| current.name == member.name)
+}
+
+/// The previous channels with only the streams that may still carry their event.
+fn previous_channels(
+    state: &PlanState,
+    inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+) -> Vec<PreviousChannel> {
+    let mut state = state.clone();
+    for channel in &mut state.channels {
+        channel.members.retain(|member| {
+            let keep = still_carries_event(inventories, member);
+            if !keep {
+                debug!("channel `{}` lets go of stream `{}`: its name changed", channel.id, member.stream_key);
+            }
+            keep
+        });
+    }
+    state.previous()
+}
+
 fn resolve_members(
     channel: &PlannedChannel,
     inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
@@ -318,8 +348,12 @@ fn linear_streams(
 
 /// The previous channels without members the user ignored or pinned to another
 /// event. A running game keeps its other members.
-fn without_corrected(state: &PlanState, corrections: &user::Corrections) -> Vec<PreviousChannel> {
-    let mut channels = state.previous();
+fn without_corrected(
+    state: &PlanState,
+    inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    corrections: &user::Corrections,
+) -> Vec<PreviousChannel> {
+    let mut channels = previous_channels(state, inventories);
     for channel in &mut channels {
         let event_id = channel.event_id.as_str();
         channel.members.retain(|member| {
@@ -409,6 +443,14 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
                 debug!("`{input}`: match result for stream `{}` has no inventory entry", record.stream_key);
                 continue;
             };
+            // The row describes the name it was made for. Only a correction holds for
+            // the stream whatever it is called.
+            if (item.excluded || item.name != record.stream_name)
+                && corrections.get(input, &record.stream_key).is_none()
+            {
+                debug!("`{input}`: stream `{}` changed since it was matched; skipping it", record.stream_key);
+                continue;
+            }
             let event = all_events.get(&event_id);
             let mut feed_side = record.feed_side;
             if live_correction {
@@ -471,7 +513,10 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
     let input_state = LifecycleInput {
         streams,
         events: all_events,
-        previous: previous.as_ref().map(|state| without_corrected(state, &corrections)).unwrap_or_default(),
+        previous: previous
+            .as_ref()
+            .map(|state| without_corrected(state, &inventories, &corrections))
+            .unwrap_or_default(),
         occupied_numbers: BTreeSet::new(),
         now_unix: now,
         last_reset_unix: previous.as_ref().and_then(|state| state.last_reset_unix),
@@ -609,6 +654,7 @@ mod tests {
             input: input.to_string(),
             epg_id: String::new(),
             last_pass: 1,
+            excluded: false,
         }
     }
 
@@ -688,6 +734,7 @@ mod tests {
             input: input.to_string(),
             epg_id: String::new(),
             last_pass: 1,
+            excluded: false,
         };
         let mut inventories: BTreeMap<String, BTreeMap<String, InventoryStream>> = BTreeMap::new();
         inventories.entry("Provider A".to_string()).or_default().extend([

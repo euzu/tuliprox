@@ -2178,3 +2178,82 @@ fn a_pinned_correction_outside_source_leagues_keeps_its_feed_side_across_loaded(
     assert_eq!(stored.feed_side, Some(FeedSide::Away));
     assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
 }
+
+/// A provider slot: its stream id stays while the event in its name changes.
+fn slot(id: &str, name: &str) -> Channel { channel(0, id, name, "Sports", ItemType::Live) }
+
+#[test]
+fn a_waiting_channel_lets_go_of_a_slot_that_carries_another_event() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("10", &game)]).expect("the hook succeeds");
+    assert_eq!(reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds").channels.len(), 1);
+
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[slot("10", "Stonehill vs. Notre Dame")])
+        .expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert!(result.channels.is_empty(), "the only slot shows another event now");
+}
+
+#[test]
+fn a_live_channel_lets_go_of_a_slot_that_carries_another_event() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("10", &game)]).expect("the hook succeeds");
+    reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+
+    // The provider moves the game to slot 12 and gives slot 10 to another event.
+    let moved = [slot("10", "USC vs. Wisconsin"), slot("12", &game)];
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &moved).expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    let urls: Vec<&str> = result.channels.iter().map(|channel| channel.value.url.as_str()).collect();
+    assert_eq!(urls, ["https://provider.example/12.ts"], "the pin does not hold the old slot");
+}
+
+#[test]
+fn a_slot_whose_new_name_is_excluded_is_let_go_too() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("10", &game)]).expect("the hook succeeds");
+    reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+
+    // The group filter leaves the slot out: the source no longer lists it, the provider still does.
+    let mut other = slot("10", "USC vs. Wisconsin");
+    other.group = "Movies".to_string();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[other]).expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert!(result.channels.is_empty(), "the slot is not the game any more");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    assert!(report.streams.is_empty(), "a stream outside the source is not matched");
+}
+
+#[test]
+fn a_cut_pass_examines_renamed_streams_first_and_trusts_no_row_of_an_old_name() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    let before = [slot("10", "Feed A"), slot("11", "Feed B"), slot("12", &game), slot("13", &game)];
+    on_playlist_loaded(&settings, "Provider A", &before).expect("the hook succeeds");
+
+    // Two slots change; the pass has room for one stream.
+    let after = [slot("10", "Feed A"), slot("11", "Feed B"), slot("12", "Boxing"), slot("13", "Darts")];
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(2, 0, 1), &after, 1, 4, INVENTORY_BUDGET_SECS)
+        .expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let row = |key: &str| report.streams.iter().find(|record| record.stream_key == key).expect("the row exists");
+    assert_eq!(row("12").stream_name, "Boxing", "a renamed stream goes first");
+    assert_eq!(row("13").stream_name, game, "the bound left this one for the next pass");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert!(result.channels.is_empty(), "a row of an old name says nothing about the slot now");
+}

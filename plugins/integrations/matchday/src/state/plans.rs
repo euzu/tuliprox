@@ -8,7 +8,19 @@
 use super::{chunk, key_part};
 use crate::lifecycle::{identity::FeedSide, PreviousChannel, PreviousMember};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use tuliprox_plugin_sdk::prelude::*;
+
+/// The stream keys of `input` that any stored plan holds.
+pub fn held_streams(input: &str) -> Result<BTreeSet<String>, String> {
+    let mut held = BTreeSet::new();
+    for binding in bindings()? {
+        let Some(state) = load(&binding.kind, &binding.name)? else { continue };
+        let members = state.channels.into_iter().flat_map(|channel| channel.members);
+        held.extend(members.filter(|member| member.input == input).map(|member| member.stream_key));
+    }
+    Ok(held)
+}
 
 /// One stream a channel held.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +28,7 @@ pub struct StoredMember {
     pub stream_key: String,
     pub input: String,
     pub url: String,
+    /// The name the stream had when it matched the channel's event.
     pub name: String,
     pub provider_stream_id: String,
 }

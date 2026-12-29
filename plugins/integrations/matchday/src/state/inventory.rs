@@ -31,6 +31,10 @@ pub struct InventoryStream {
     /// whose id is not the running pass is pruned when that pass completes.
     #[serde(default)]
     pub last_pass: u64,
+    /// The source no longer lists the stream, but a channel still holds it. It is
+    /// recorded for its current name and is never matched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
 }
 
 /// The KV key of an input's inventory.
@@ -67,6 +71,7 @@ mod tests {
             input: "Provider A".to_string(),
             epg_id: String::new(),
             last_pass: 1,
+            excluded: false,
         }
     }
 

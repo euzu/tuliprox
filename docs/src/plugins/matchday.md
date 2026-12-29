@@ -64,7 +64,8 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 - **`playlist.managed-channels` hook** (`managed-channel-hooks-v1-1`): plans the channels with the lifecycle rules at
   the host clock, assigns numbers, renders names, groups and logos through the templates, renders the event programme
   and the pregame/postgame filler, and returns the channels and programmes. The plan is stored per binding, which is
-  what keeps numbers sticky and keeps a live channel alive when its stream disappears.
+  what keeps numbers sticky and keeps a live channel alive when its stream disappears. A stream that is still listed under another name is let go
+  unless it matches the event again: providers reuse a slot, with the same stream id, for the next event.
 - **Team channels**: one guide channel per configured team with its schedule and filler. A team entry with
   `mode: managed` additionally returns a channel that carries the team's matched game streams inside the game window.
 - **Every stream of an event** either folds into one channel (`fallback_streams: best_only`, the default) or becomes a
