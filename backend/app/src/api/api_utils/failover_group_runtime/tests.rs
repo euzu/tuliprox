@@ -1427,6 +1427,7 @@ mod switcher {
 
         // Past the original 2 s deadline, only 1 s since split part 1 arrived.
         tokio::time::advance(Duration::from_millis(1000)).await;
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending));
         tx.unbounded_send(Ok(Bytes::from(audio_p2))).expect("send split audio part 2");
         let emitted = match poll_once(&mut switcher, &mut host) {
             GroupPoll::Data(bytes) => bytes,
