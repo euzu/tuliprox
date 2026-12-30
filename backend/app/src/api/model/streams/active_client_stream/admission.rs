@@ -408,7 +408,8 @@ pub(crate) async fn create_active_client_stream(
         send_custom_stream_flag = Some(Arc::new(AtomicU8::new(StreamMode::Inner as u8)));
     }
 
-    let (group_switcher, group_switch_guard) = if let Some(driver) = group_failover {
+    let (group_switcher, group_switch_guard) = if let Some(mut driver) = group_failover {
+        driver.set_stream_uid(request_uid);
         let switcher = GroupSwitcher::new(driver);
         let guard = app_state.failover_switch_registry.register_direct(request_uid, switcher.switch_sender());
         (Some(Box::new(switcher)), Some(guard))

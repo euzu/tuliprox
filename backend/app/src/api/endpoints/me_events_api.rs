@@ -379,7 +379,7 @@ async fn filter_event_for_user(
                 None
             }
         }
-        EventMessage::FailoverGroupMemberSwitched { target_id, group_vid, from_member_vid, to_member_vid, .. } => {
+        EventMessage::FailoverGroupMemberSwitched { target_id, group_vid, from_member_vid, to_member_vid, reason } => {
             if !user.player_features.source_switch {
                 return None;
             }
@@ -395,6 +395,7 @@ async fn filter_event_for_user(
                     group_virtual_id: group_vid,
                     from_member_vid,
                     to_member_vid,
+                    reason,
                 })
             } else {
                 None
@@ -1058,6 +1059,7 @@ mod tests {
                     group_virtual_id: 200,
                     from_member_vid: 1001,
                     to_member_vid: 1002,
+                    reason: SwitchReason::Manual,
                 }
             );
         } else {
@@ -1067,6 +1069,48 @@ mod tests {
         // Bob receives nothing
         let frame_b = tokio::time::timeout(Duration::from_millis(100), socket_bob.next()).await;
         assert!(frame_b.is_err(), "Bob should not receive failover event");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_failover_event_includes_automatic_reason_json() {
+        let env = setup_env();
+        let token_alice = env.create_user("alice_auto", true, true, PlayerRecordingLevel::Read);
+        let (addr, handle) = start_test_server(Arc::clone(&env.app_state)).await;
+        register_stream(&env.app_state, 12, "alice_auto", 201, Some(201)).await;
+
+        let url = format!("ws://{addr}/api/v1/me/events");
+        let mut req_a = url.into_client_request().unwrap();
+        req_a.headers_mut().insert("Authorization", format!("Bearer {token_alice}").parse().unwrap());
+        let (mut socket_alice, _) = connect_async(req_a).await.unwrap();
+        let _ = socket_alice.next().await.unwrap().unwrap(); // Connected
+
+        env.app_state.event_manager.send_event(EventMessage::FailoverGroupMemberSwitched {
+            target_id: 1,
+            group_vid: 201,
+            from_member_vid: 1001,
+            to_member_vid: 1002,
+            reason: SwitchReason::UpstreamEof,
+        });
+
+        let frame =
+            tokio::time::timeout(Duration::from_millis(500), socket_alice.next()).await.unwrap().unwrap().unwrap();
+        let TungsteniteMessage::Text(text) = frame else {
+            panic!("expected failover text frame");
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["reason"], "upstream_eof");
+        let event: PlayerEvent = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            event,
+            PlayerEvent::FailoverMemberSwitched {
+                group_virtual_id: 201,
+                from_member_vid: 1001,
+                to_member_vid: 1002,
+                reason: SwitchReason::UpstreamEof,
+            }
+        );
 
         handle.abort();
     }

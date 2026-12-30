@@ -1345,4 +1345,107 @@ mod switcher {
         fix_switched_viewers(&env.app_state, env.target.id, &env.group_record, korath).await;
         assert_eq!(fixed(), Some(1));
     }
+
+    fn split_audio_pes_packets(pid: u16, pts_90khz: u64) -> (Vec<u8>, Vec<u8>) {
+        let byte = |shift: u32, mask: u64| u8::try_from((pts_90khz >> shift) & mask).expect("pts byte");
+        let pts_bytes = [
+            0x21 | (byte(30, 0x07) << 1),
+            byte(22, 0xFF),
+            (byte(15, 0x7F) << 1) | 0x01,
+            byte(7, 0xFF),
+            (byte(0, 0x7F) << 1) | 0x01,
+        ];
+        let mut header = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x80, 0x05];
+        header.extend_from_slice(&pts_bytes);
+        let (head, tail) = header.split_at(11);
+        let af_len = 184 - 1 - head.len();
+        let pid_hi = u8::try_from((pid >> 8) & 0x1F).expect("pid high");
+        let pid_lo = u8::try_from(pid & 0xFF).expect("pid low");
+        let mut part1 = vec![0x47, 0x40 | pid_hi, pid_lo, 0x30, u8::try_from(af_len).expect("af_len"), 0x00];
+        part1.extend(std::iter::repeat_n(0xFF, af_len - 1));
+        part1.extend_from_slice(head);
+        assert_eq!(part1.len(), 188);
+
+        let mut part2 = vec![0x47, pid_hi, pid_lo, 0x10];
+        part2.extend_from_slice(tail);
+        part2.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        part2.resize(188, 0xFF);
+        (part1, part2)
+    }
+
+    fn ts_pid(packet: &[u8]) -> u16 { (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2]) }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_alignment_pes_hold_drains_before_member_switch_and_drops_unaligned_later_member() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let driver = &mut switcher.driver;
+        assert!(driver.process_chunk(Bytes::from(member_pcr_gop(0x100, 0, 1))).is_some());
+        driver.on_switched(1);
+        assert!(driver.process_chunk(Bytes::from(member_pcr_gop(0x100, 0, 1))).is_some());
+        assert!(!driver.is_aligning());
+
+        let (audio_p1, _) = split_audio_pes_packets(0x101, 90_000);
+        let trailing_video = pcr_packet(27_000);
+        let mut chunk = audio_p1;
+        chunk.extend_from_slice(&trailing_video);
+        assert_eq!(driver.process_chunk(Bytes::from(chunk)), None);
+        assert_eq!(driver.aligner.pes_hold_len(), 2 * 188);
+
+        driver.on_switched(2);
+        let flushed = driver.take_pending_output().expect("post-alignment pes_hold flushed before switch");
+        assert_eq!(flushed.len(), 2 * 188);
+        assert_eq!(ts_pid(&flushed[..188]), 0x101);
+        assert_eq!(ts_pid(&flushed[188..]), 0x100);
+        assert_eq!(driver.aligner.pes_hold_len(), 0);
+        assert!(driver.take_pending_output().is_none());
+
+        assert!(driver.is_aligning());
+        assert_eq!(driver.process_chunk(Bytes::from(pcr_packet(54_000))), None);
+        driver.on_switched(0);
+        assert_eq!(driver.take_pending_output(), None, "unaligned later member without PAT is still dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_alignment_pes_hold_prevents_false_stall_and_flushes_on_real_stall() {
+        let selection = FailoverGroupRuntimeConfig { no_data_timeout_secs: 2, ..no_budget() };
+        let (_env, mut switcher) = switcher(selection).await;
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut host = FakeHost::new(rx.boxed(), false);
+
+        assert!(switcher.driver.process_chunk(Bytes::from(member_pcr_gop(0x100, 0, 1))).is_some());
+        switcher.driver.on_switched(1);
+        tx.unbounded_send(Ok(Bytes::from(member_pcr_gop(0x100, 0, 1)))).expect("send member 1 gop");
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Data(_)));
+        assert!(!switcher.driver.is_aligning());
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending));
+
+        let (audio_p1, audio_p2) = split_audio_pes_packets(0x101, 90_000);
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        tx.unbounded_send(Ok(Bytes::from(audio_p1.clone()))).expect("send split audio part 1");
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending));
+        assert_eq!(switcher.driver.aligner.pes_hold_len(), 188);
+
+        // Past the original 2 s deadline, only 1 s since split part 1 arrived.
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending));
+        tx.unbounded_send(Ok(Bytes::from(audio_p2))).expect("send split audio part 2");
+        let emitted = match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => bytes,
+            other => panic!("expected split audio packets without false stall, got {other:?}"),
+        };
+        assert_eq!(emitted.len(), 2 * 188);
+        assert_eq!(ts_pid(&emitted[..188]), 0x101);
+        assert_eq!(ts_pid(&emitted[188..]), 0x101);
+
+        tx.unbounded_send(Ok(Bytes::from(audio_p1))).expect("send unclosed split audio part 1");
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending));
+        tokio::time::advance(Duration::from_millis(2000)).await;
+        let flushed = match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => bytes,
+            other => panic!("expected held packet flush on stall, got {other:?}"),
+        };
+        assert_eq!(flushed.len(), 188);
+        assert_eq!(ts_pid(&flushed), 0x101);
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Ended(GroupEnd::Stalled)));
+    }
 }

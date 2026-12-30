@@ -109,7 +109,11 @@ mod tests;
 
 mod buffer;
 mod clock;
-pub(crate) use clock::decode_pcr;
+pub(crate) use clock::{
+    add_pcr_offset_27mhz, add_pts_dts_offset, append_finite_discontinuity_packet, decode_pcr, decode_timestamp,
+    decode_valid_pcr, encode_pcr, encode_timestamp, forward_clock_distance_90khz, pcr_offset_27mhz, MAX_PTS_DTS,
+};
+pub(crate) use pes::pes_stream_id_has_optional_header;
 mod layout;
 mod pes;
 mod profile;

@@ -29,8 +29,10 @@ pub(crate) use registry::{DirectSwitchGuard, SharedSwitchGuard, SwitchReceiver, 
 pub use registry::{FailoverSwitchRegistry, SwitchError};
 use shared::model::{
     EventMessage, FailoverGroupPlayback, StreamChannel, StreamMemberInfo, SwitchReason, UserConnectionPermission,
+    VideoCodec, VideoResolution,
 };
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::{atomic::AtomicU8, Arc},
     task::{Context, Poll},
@@ -120,10 +122,12 @@ pub(crate) struct GroupFailoverDriver {
     keepalive: Pin<Box<Sleep>>,
     pending_since: Option<Instant>,
     underrun: bool,
-    /// Second piece of a split chunk, sent before the provider body is polled again.
-    pending_output: Option<Bytes>,
+    /// Queued output pieces sent before the provider body is polled again.
+    pending_output: VecDeque<Bytes>,
     /// Provider allocation of the current member while a shared stream owns it.
     shared_allocation: Option<AllocationId>,
+    /// Numeric stream uid for direct playbacks, used in switch diagnostics.
+    stream_uid: Option<u32>,
     /// True once a switch replaced the member the driver started with.
     has_switched: bool,
 }
@@ -155,13 +159,16 @@ impl GroupFailoverDriver {
             keepalive: Box::pin(tokio::time::sleep(Duration::ZERO)),
             pending_since: None,
             underrun: false,
-            pending_output: None,
+            pending_output: VecDeque::new(),
             shared_allocation: None,
+            stream_uid: None,
             has_switched: false,
             ctx,
             current,
         }
     }
+
+    pub(crate) fn set_stream_uid(&mut self, stream_uid: u32) { self.stream_uid = Some(stream_uid); }
 
     pub(crate) fn group_vid(&self) -> u32 { self.ctx.group.group_vid.get() }
 
@@ -186,18 +193,32 @@ impl GroupFailoverDriver {
     /// holds packets back.
     pub(crate) fn process_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         let now = clock_now();
+        let prev_pes_hold = self.aligner.pes_hold_len();
         let (first, second) = match self.aligner.push(chunk, now) {
-            SpliceOutput::Hold => return None,
+            SpliceOutput::Hold => {
+                if self.aligner.pes_hold_len() > prev_pes_hold {
+                    self.stall_armed = false;
+                }
+                return None;
+            }
             SpliceOutput::Emit(packets) => (packets, None),
             SpliceOutput::EmitTwo(first, second) => (first, Some(second)),
         };
         self.record_emit(&first, second.as_deref(), now);
-        self.pending_output = second;
+        if let Some(second) = second {
+            self.queue_pending_output(second);
+        }
         Some(first)
     }
 
-    /// The second piece of the last split chunk, to send before polling the provider again.
-    pub(crate) fn take_pending_output(&mut self) -> Option<Bytes> { self.pending_output.take() }
+    fn queue_pending_output(&mut self, bytes: Bytes) {
+        if !bytes.is_empty() {
+            self.pending_output.push_back(bytes);
+        }
+    }
+
+    /// Next queued output piece, to send before polling the provider again.
+    pub(crate) fn take_pending_output(&mut self) -> Option<Bytes> { self.pending_output.pop_front() }
 
     pub(crate) fn flush_held(&mut self) -> Option<Bytes> {
         self.hold_deadline = None;
@@ -296,6 +317,7 @@ impl GroupFailoverDriver {
             Arc::clone(&self.ctx),
             SwitchRequest {
                 shared_allocation: self.shared_allocation,
+                stream_uid: self.stream_uid,
                 previous: self.current,
                 exclude,
                 prefer,
@@ -305,23 +327,29 @@ impl GroupFailoverDriver {
         )))
     }
 
-    /// Queues the first member's held packets when a switch starts, so they go out before the
-    /// switch is polled. Later members keep their terminal policy in `flush_held`.
-    pub(crate) fn release_first_member_held(&mut self) {
-        if self.has_switched {
+    /// Queues packets held by the outgoing member before a switch is polled or the next member
+    /// is installed: the first member keeps its pre-RAP hold even without a PAT, while a later
+    /// member drains only its post-alignment split-PES hold and keeps its drop policy when still
+    /// aligning.
+    pub(crate) fn release_member_held(&mut self) {
+        let now = clock_now();
+        if !self.has_switched {
+            self.has_switched = true;
+            self.hold_deadline = None;
+            if let Some(held) = self.aligner.finish_first_rap_at(now) {
+                self.queue_pending_output(held);
+            }
             return;
         }
-        self.has_switched = true;
-        self.hold_deadline = None;
-        if let Some(held) = self.aligner.finish_first_rap_at(clock_now()) {
-            self.pending_output = Some(held);
+        if let Some(held) = self.aligner.flush_pes_hold(now) {
+            self.queue_pending_output(held);
         }
     }
 
     /// Continues on the member a switch opened.
     pub(crate) fn on_switched(&mut self, index: usize) {
         let now = clock_now();
-        self.release_first_member_held();
+        self.release_member_held();
         self.budget.on_switched(index, self.current, now);
         self.current = index;
         self.aligner.begin_member(now);
@@ -366,6 +394,7 @@ pub(crate) fn member_cancel_token(handle: Option<&ManagedProviderHandle>) -> Opt
 struct SwitchRequest {
     /// Provider allocation of the replaced member, when a shared stream owns it.
     shared_allocation: Option<AllocationId>,
+    stream_uid: Option<u32>,
     previous: usize,
     exclude: Vec<usize>,
     prefer: Option<usize>,
@@ -434,11 +463,64 @@ async fn sync_manual_switch_preference(
     }
 }
 
+fn probe_codec_label(probe: Option<&tuliprox_session::failover_group::ProbePart>) -> String {
+    match probe.map(|p| &p.codec) {
+        Some(codec) if *codec != VideoCodec::Other => codec.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn probe_resolution_label(probe: Option<&tuliprox_session::failover_group::ProbePart>) -> String {
+    match probe.map(|p| &p.resolution) {
+        Some(resolution) if *resolution != VideoResolution::Unknown => resolution.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn log_member_switch(
+    ctx: &GroupFailoverContext,
+    stream_uid: Option<u32>,
+    previous: usize,
+    opened_member: &tuliprox_repository::failover_group_repository::GroupMember,
+    reason: SwitchReason,
+) {
+    let now = std::time::Instant::now();
+    let from_member = &ctx.group.members[previous];
+    let from_member_vid = from_member.member_vid.get();
+    let to_member_vid = opened_member.member_vid.get();
+    let from_probe = ctx.app_state.member_health.health(&ctx.target_name, from_member, now).probe;
+    let to_probe = ctx.app_state.member_health.health(&ctx.target_name, opened_member, now).probe;
+    let from_codec = probe_codec_label(from_probe.as_ref());
+    let to_codec = probe_codec_label(to_probe.as_ref());
+    let from_res = probe_resolution_label(from_probe.as_ref());
+    let to_res = probe_resolution_label(to_probe.as_ref());
+    let format_changed = match (from_probe.as_ref(), to_probe.as_ref()) {
+        (Some(from), Some(to)) => {
+            (from.codec != VideoCodec::Other && to.codec != VideoCodec::Other && from.codec != to.codec)
+                || (from.resolution != VideoResolution::Unknown
+                    && to.resolution != VideoResolution::Unknown
+                    && from.resolution != to.resolution)
+        }
+        _ => false,
+    };
+    let is_shared = ctx.shared_key.is_some();
+    let uid_label = match stream_uid {
+        Some(uid) => uid.to_string(),
+        None if is_shared => "shared".to_string(),
+        None => "none".to_string(),
+    };
+    log::info!(
+        "Failover group switch: stream_uid={uid_label} group_vid={} from_member_vid={from_member_vid} to_member_vid={to_member_vid} reason={reason:?} shared={is_shared} from_codec=\"{from_codec}\" to_codec=\"{to_codec}\" from_resolution=\"{from_res}\" to_resolution=\"{to_res}\" format_changed={format_changed}",
+        ctx.group.group_vid.get(),
+    );
+}
+
 /// Takes over the opened member: a shared stream receives its provider slot, the session is bound
 /// to it and the switch is announced.
 async fn adopt_member(
     ctx: &GroupFailoverContext,
     detached: Option<AllocationId>,
+    stream_uid: Option<u32>,
     previous: usize,
     reason: SwitchReason,
     opened: OpenedGroupMember,
@@ -513,6 +595,7 @@ async fn adopt_member(
         .active_users
         .update_session_provider_binding(&ctx.user.username, &ctx.session_token, provider, Arc::clone(&opened.url))
         .await;
+    log_member_switch(ctx, stream_uid, previous, &opened.member, reason);
     app_state.event_manager.send_event(EventMessage::FailoverGroupMemberSwitched {
         target_id: ctx.target.id,
         group_vid: ctx.group.group_vid.get(),
@@ -576,8 +659,35 @@ fn make_open_request<'a>(
     }
 }
 
+async fn restore_previous_member(
+    ctx: &GroupFailoverContext,
+    stream_options: &StreamOptions,
+    mode: SelectionMode,
+    priority: i8,
+    shared_allocation: Option<AllocationId>,
+    stream_uid: Option<u32>,
+    previous: usize,
+) -> Option<RuntimeMember> {
+    let app_state = &ctx.app_state;
+    let all_others: Vec<usize> = (0..ctx.group.members.len()).filter(|&i| i != previous).collect();
+    let restore_req = make_selection_request(ctx, mode, priority, &all_others, &[], Some(previous), None);
+    let mut acquired = acquire_group_member(app_state, restore_req).await.ok()?;
+    if acquired.index != previous {
+        app_state.connection_manager.release_provider_handle(acquired.handle.disarm());
+        return None;
+    }
+    let open_deadline = tokio::time::Instant::now() + RUNTIME_OPEN_TIMEOUT;
+    let open_req = make_open_request(ctx, stream_options, priority, open_deadline);
+    let mut opened = open_group_member(&open_req, acquired).await.ok()?;
+    let (Some(stream), ProbedPayload::Ts) = (opened.details.stream.take(), opened.payload) else {
+        app_state.connection_manager.release_managed_provider_handle(opened.details.provider_handle);
+        return None;
+    };
+    adopt_member(ctx, shared_allocation, stream_uid, previous, SwitchReason::Manual, opened, stream).await
+}
+
 async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -> Option<RuntimeMember> {
-    let SwitchRequest { previous, mut exclude, mut prefer, deadline, reason, shared_allocation } = request;
+    let SwitchRequest { previous, mut exclude, mut prefer, deadline, reason, shared_allocation, stream_uid } = request;
     let app_state = &ctx.app_state;
     let priority = connection_priority_for_kind(&ctx.user, ctx.connection_kind);
     let stream_options = get_stream_options(&app_state.app_config, StreamResponseMode::Stream);
@@ -649,7 +759,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                     hard_exclude.push(opened.index);
                     continue;
                 };
-                return adopt_member(&ctx, shared_allocation, previous, reason, opened, stream).await;
+                return adopt_member(&ctx, shared_allocation, stream_uid, previous, reason, opened, stream).await;
             }
             Err(failure) => {
                 if reason == SwitchReason::Manual {
@@ -666,22 +776,8 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
         }
     }
     if reason == SwitchReason::Manual {
-        let all_others: Vec<usize> = (0..ctx.group.members.len()).filter(|&i| i != previous).collect();
-        let restore_req = make_selection_request(&ctx, mode, priority, &all_others, &[], Some(previous), None);
-        if let Ok(mut acquired) = acquire_group_member(app_state, restore_req).await {
-            if acquired.index == previous {
-                let open_deadline = tokio::time::Instant::now() + RUNTIME_OPEN_TIMEOUT;
-                let open_req = make_open_request(&ctx, &stream_options, priority, open_deadline);
-                if let Ok(mut opened) = open_group_member(&open_req, acquired).await {
-                    if let (Some(stream), ProbedPayload::Ts) = (opened.details.stream.take(), opened.payload) {
-                        return adopt_member(&ctx, shared_allocation, previous, SwitchReason::Manual, opened, stream)
-                            .await;
-                    }
-                }
-            } else {
-                app_state.connection_manager.release_provider_handle(acquired.handle.disarm());
-            }
-        }
+        return restore_previous_member(&ctx, &stream_options, mode, priority, shared_allocation, stream_uid, previous)
+            .await;
     }
     None
 }
@@ -890,7 +986,7 @@ impl GroupSwitcher {
             return false;
         };
         debug_if_enabled!("Group stream {} lost its member ({reason:?}); switching", self.driver.group_vid());
-        self.driver.release_first_member_held();
+        self.driver.release_member_held();
         host.release_member();
         self.switch = Some((switch, reason));
         true
@@ -915,7 +1011,7 @@ impl GroupSwitcher {
         self.driver.keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE_INTERVAL);
 
         let shared_allocation = self.driver.shared_allocation;
-        self.driver.release_first_member_held();
+        self.driver.release_member_held();
         host.release_member();
 
         let ctx = Arc::clone(&self.driver.ctx);
@@ -923,6 +1019,7 @@ impl GroupSwitcher {
             ctx,
             SwitchRequest {
                 shared_allocation,
+                stream_uid: self.driver.stream_uid,
                 previous,
                 exclude,
                 prefer: Some(target_index),

@@ -6,7 +6,7 @@ use bytes::BytesMut;
 // that computes modulo 2^33 on the base before multiplying.
 pub(super) const MAX_PCR: u64 = (1u64 << 33) * 300;
 
-pub(super) const MAX_PTS_DTS: u64 = 1 << 33;
+pub(crate) const MAX_PTS_DTS: u64 = 1 << 33;
 
 // 33 bit PTS/DTS cycle
 pub(super) const HLS_TS_SPLICE_MIN_GAP_TICKS_90KHZ: u64 = 90;
@@ -15,24 +15,24 @@ pub(super) const HLS_TS_PROFILE_MIN_TOLERANCE_TICKS_90KHZ: u64 = 2 * 90_000;
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn add_pts_dts_offset(timestamp: u64, offset_90khz: u64) -> u64 {
+pub(crate) fn add_pts_dts_offset(timestamp: u64, offset_90khz: u64) -> u64 {
     ((u128::from(timestamp) + u128::from(offset_90khz)) % u128::from(MAX_PTS_DTS)) as u64
 }
 
 #[inline]
-pub(super) fn forward_clock_distance_90khz(start: u64, end: u64) -> u64 {
+pub(crate) fn forward_clock_distance_90khz(start: u64, end: u64) -> u64 {
     end.wrapping_add(MAX_PTS_DTS).wrapping_sub(start) % MAX_PTS_DTS
 }
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn pcr_offset_27mhz(offset_90khz: u64) -> u64 {
+pub(crate) fn pcr_offset_27mhz(offset_90khz: u64) -> u64 {
     (u128::from(offset_90khz) * 300_u128 % u128::from(MAX_PCR)) as u64
 }
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn add_pcr_offset_27mhz(timestamp_27mhz: u64, offset_27mhz: u64) -> u64 {
+pub(crate) fn add_pcr_offset_27mhz(timestamp_27mhz: u64, offset_27mhz: u64) -> u64 {
     ((u128::from(timestamp_27mhz) + u128::from(offset_27mhz)) % u128::from(MAX_PCR)) as u64
 }
 
@@ -68,7 +68,7 @@ pub(super) const PES_DTS_OFFSET: usize = 14;
 
 /// Decodes a 5-byte DTS/PTS field from PES header into u64 timestamp.
 #[inline]
-pub(super) fn decode_timestamp(ts_bytes: &[u8]) -> u64 {
+pub(crate) fn decode_timestamp(ts_bytes: &[u8]) -> u64 {
     (((u64::from(ts_bytes[0]) >> 1) & 0x07) << 30)
         | (u64::from(ts_bytes[1]) << 22)
         | (((u64::from(ts_bytes[2]) >> 1) & 0x7F) << 15)
@@ -78,7 +78,7 @@ pub(super) fn decode_timestamp(ts_bytes: &[u8]) -> u64 {
 
 /// Encodes a u64 timestamp into 5-byte PES DTS/PTS field
 #[inline]
-pub(super) fn encode_timestamp(ts: u64) -> [u8; 5] {
+pub(crate) fn encode_timestamp(ts: u64) -> [u8; 5] {
     [
         0x20 | ((((ts >> 30) & 0x07) as u8) << 1) | 1,
         ((ts >> 22) & 0xFF) as u8,
@@ -98,6 +98,14 @@ pub(crate) fn decode_pcr(pcr_bytes: &[u8]) -> u64 {
         | ((u64::from(pcr_bytes[4])) >> 7);
     let pcr_ext = ((u64::from(pcr_bytes[4]) & 1) << 8) | u64::from(pcr_bytes[5]);
     pcr_base * 300 + pcr_ext
+}
+
+/// Decodes a 6-byte PCR field, returning `None` when the 9-bit extension exceeds 299.
+#[inline]
+pub(crate) fn decode_valid_pcr(pcr_bytes: &[u8]) -> Option<u64> {
+    let pcr_bytes = pcr_bytes.get(..6)?;
+    let pcr_ext = (u16::from(pcr_bytes[4] & 1) << 8) | u16::from(pcr_bytes[5]);
+    (pcr_ext <= 299).then(|| decode_pcr(pcr_bytes))
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +129,7 @@ pub(super) fn same_finite_ts_packet_layout(source: &[u8], prepared: &[u8]) -> bo
     !matches!(adaptation_field_control, 0b10 | 0b11) || source[4] == prepared[4]
 }
 
-pub(super) fn append_finite_discontinuity_packet(following_packet: &[u8], output: &mut BytesMut) {
+pub(crate) fn append_finite_discontinuity_packet(following_packet: &[u8], output: &mut BytesMut) {
     let following_cc = following_packet[3] & 0x0F;
     let marker_cc = if following_packet[3] & 0x10 != 0 { following_cc.wrapping_sub(1) & 0x0F } else { following_cc };
     let start = output.len();
@@ -139,7 +147,7 @@ pub(super) fn append_finite_discontinuity_packet(following_packet: &[u8], output
 /// Encode PCR timestamp (u64) back into 6 bytes
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn encode_pcr(pcr: u64) -> [u8; 6] {
+pub(crate) fn encode_pcr(pcr: u64) -> [u8; 6] {
     let pcr_base = pcr / 300;
     let pcr_ext = pcr % 300;
 
