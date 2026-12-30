@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: human-readable byte sizes and kbps rates now promote to the next unit when two-decimal rounding reaches the unit
+  boundary (for example `1.00 MB` instead of `1024.00 KB`, `1.00 Gbps` instead of `1000.00 Mbps`).
 - Fixed: rejected path traversal, absolute paths, and symlink escapes on the Web UI root file route when `web_ui.path`
   is configured (security issue reported by Ugur Celik (ucsurf)).
 

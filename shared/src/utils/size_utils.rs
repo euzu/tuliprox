@@ -29,9 +29,7 @@ pub fn parse_size_base_2(size_str: &str) -> Result<u64, String> {
     u64::from_str(&size_str).map_err(|_| format!("Invalid size: {size_str}"))
 }
 
-pub fn human_readable_byte_size(bytes: u64) -> String {
-    human_readable(bytes, 1024.0, &["B", "KB", "MB", "GB", "TB"])
-}
+pub fn human_readable_byte_size(bytes: u64) -> String { human_readable(bytes, 1024.0, &["B", "KB", "MB", "GB", "TB"]) }
 
 /// Formats `value` with two decimals in the largest unit it reaches.
 ///
@@ -108,10 +106,20 @@ mod tests {
         assert_eq!(human_readable_byte_size(1_048_575), "1.00 MB");
         assert_eq!(human_readable_byte_size(1_073_741_823), "1.00 GB");
         assert_eq!(human_readable_kbps(999_999), "1.00 Gbps");
-        // Values that do not round up to the next unit keep their unit.
-        assert_eq!(human_readable_byte_size(1_048_576), "1.00 MB");
+        // Exact promotion threshold and non-promoting values.
+        assert_eq!(human_readable_byte_size(0), "0.00 B");
         assert_eq!(human_readable_byte_size(1023), "1023.00 B");
+        assert_eq!(human_readable_byte_size(1024), "1.00 KB");
+        assert_eq!(human_readable_byte_size(1_048_570), "1023.99 KB");
+        assert_eq!(human_readable_byte_size(1_048_571), "1.00 MB");
+        assert_eq!(human_readable_byte_size(1_048_576), "1.00 MB");
+        assert_eq!(human_readable_byte_size(1024_u64.pow(5)), "1024.00 TB");
+        assert_eq!(human_readable_kbps(0), "0.00 kbps");
+        assert_eq!(human_readable_kbps(999), "999.00 kbps");
+        assert_eq!(human_readable_kbps(1000), "1.00 Mbps");
         assert_eq!(human_readable_kbps(999_994), "999.99 Mbps");
+        assert_eq!(human_readable_kbps(999_995), "1.00 Gbps");
+        assert_eq!(human_readable_kbps(1000_u64.pow(4)), "1000.00 Tbps");
     }
 
     #[test]
