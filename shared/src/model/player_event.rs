@@ -1,4 +1,4 @@
-use crate::model::{WatchProgressDto, WatchProgressKind};
+use crate::model::{SwitchReason, WatchProgressDto, WatchProgressKind};
 use serde::{Deserialize, Serialize};
 
 /// Reason why an active stream was ended by the server or user.
@@ -35,6 +35,7 @@ pub enum PlayerEvent {
         group_virtual_id: u32,
         from_member_vid: u32,
         to_member_vid: u32,
+        reason: SwitchReason,
     },
     RecordingFinished {
         id: String,

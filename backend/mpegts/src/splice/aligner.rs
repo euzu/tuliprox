@@ -3,9 +3,16 @@ use super::{
     pcr_clock::{PcrClock, PcrProgress},
     program_map::{ProgramMap, PAT_PID, PAT_TABLE_ID, PMT_TABLE_ID},
 };
-use crate::packet::{
-    es_has_keyframe, is_idr_start, pes_elementary_data, rewrite_section_version, section_version,
-    single_packet_section, ts_sync_offset, TsPacket, KEYFRAME_SCAN_BYTES, TS_PACKET_SIZE, TS_SYNC_BYTE,
+use crate::{
+    packet::{
+        es_has_keyframe, is_idr_start, pes_elementary_data, rewrite_section_version, section_version,
+        single_packet_section, ts_sync_offset, TsPacket, KEYFRAME_SCAN_BYTES, NULL_PID, TS_PACKET_SIZE, TS_SYNC_BYTE,
+    },
+    transport_stream_buffer::{
+        add_pcr_offset_27mhz, add_pts_dts_offset, append_finite_discontinuity_packet, decode_timestamp,
+        decode_valid_pcr, encode_pcr, encode_timestamp, forward_clock_distance_90khz, pcr_offset_27mhz,
+        pes_stream_id_has_optional_header, MAX_PTS_DTS,
+    },
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::{
@@ -13,10 +20,85 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MIN_SPLICE_CLOCK_GAP_90KHZ: u64 = 3_600;
+const HALF_PTS_DTS_CYCLE: u64 = MAX_PTS_DTS / 2;
+
+enum RebaseState {
+    None,
+    Pending { prev_pcr_27mhz: Option<u64>, prev_max_ts_90khz: Option<u64> },
+    Active { offset_90khz: u64, offset_27mhz: u64 },
+}
+
+fn extract_valid_pcr(view: TsPacket<'_>) -> Option<u64> {
+    if !view.has_pcr() {
+        return None;
+    }
+    view.0.get(6..12).and_then(decode_valid_pcr)
+}
+
+fn pcr_27mhz_ceil_90khz(pcr_27mhz: u64) -> u64 {
+    add_pts_dts_offset(pcr_27mhz / 300, u64::from(!pcr_27mhz.is_multiple_of(300)))
+}
+
+struct PesTimestamps {
+    pts: (usize, u64),
+    dts: Option<(usize, u64)>,
+}
+
+fn valid_timestamp(bytes: &[u8], expected_prefix: u8) -> bool {
+    bytes.len() >= 5 && bytes[0] >> 4 == expected_prefix && bytes[0] & 1 == 1 && bytes[2] & 1 == 1 && bytes[4] & 1 == 1
+}
+
+fn extract_pes_timestamps(view: TsPacket<'_>) -> Option<PesTimestamps> {
+    if !view.payload_unit_start() || (view.0[3] & 0xC0) != 0 {
+        return None;
+    }
+    let payload_offset = view.payload_offset()?;
+    let payload = &view.0[payload_offset..];
+    if payload.len() < 14
+        || !payload.starts_with(&[0x00, 0x00, 0x01])
+        || payload[3] < 0xBC
+        || !pes_stream_id_has_optional_header(payload[3])
+        || (payload[6] & 0xC0) != 0x80
+    {
+        return None;
+    }
+    let pts_dts_flags = (payload[7] >> 6) & 0b11;
+    let header_data_length = usize::from(payload[8]);
+    match pts_dts_flags {
+        0b10 if header_data_length >= 5 => {
+            let bytes = payload.get(9..14)?;
+            valid_timestamp(bytes, 0x02)
+                .then(|| PesTimestamps { pts: (payload_offset + 9, decode_timestamp(bytes)), dts: None })
+        }
+        0b11 if header_data_length >= 10 && payload.len() >= 19 => {
+            let pts_bytes = payload.get(9..14)?;
+            let dts_bytes = payload.get(14..19)?;
+            if !valid_timestamp(pts_bytes, 0x03) || !valid_timestamp(dts_bytes, 0x01) {
+                return None;
+            }
+            Some(PesTimestamps {
+                pts: (payload_offset + 9, decode_timestamp(pts_bytes)),
+                dts: Some((payload_offset + 14, decode_timestamp(dts_bytes))),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn update_max_ts(slot: &mut Option<u64>, ts: u64) {
+    if slot.is_none_or(|prev| forward_clock_distance_90khz(prev, ts) < HALF_PTS_DTS_CYCLE) {
+        *slot = Some(ts);
+    }
+}
+
 /// A change to an emitted packet, applied after the chunk was observed.
 enum PacketEdit {
     Discontinuity { offset: usize },
     Version { payload: std::ops::Range<usize>, version: u8 },
+    Cc { offset: usize, cc: u8 },
+    Pcr { offset: usize, bytes: [u8; 6] },
+    Timestamp { offset: usize, bytes: [u8; 5] },
 }
 
 pub enum SpliceOutput {
@@ -115,6 +197,11 @@ pub struct TsSpliceAligner {
     last_update: Option<Instant>,
     emitted_clock: PcrClock,
     new_member_pending: bool,
+    last_cc: Box<[Option<u8>; 8192]>,
+    pcr_discontinuity_pending: bool,
+    last_emitted_pcr_27mhz: Option<u64>,
+    max_emitted_ts_90khz: Option<u64>,
+    rebase: RebaseState,
 }
 
 impl TsSpliceAligner {
@@ -141,6 +228,11 @@ impl TsSpliceAligner {
             last_update: None,
             emitted_clock: PcrClock::new(),
             new_member_pending: false,
+            last_cc: Box::new([None; 8192]),
+            pcr_discontinuity_pending: false,
+            last_emitted_pcr_27mhz: None,
+            max_emitted_ts_90khz: None,
+            rebase: RebaseState::None,
         }
     }
 
@@ -177,6 +269,15 @@ impl TsSpliceAligner {
         self.programs.reset();
         self.offsets = VersionOffsets::default();
         self.discontinuity_seen.clear();
+        self.pcr_discontinuity_pending = true;
+        self.rebase = if self.last_emitted_pcr_27mhz.is_some() || self.max_emitted_ts_90khz.is_some() {
+            RebaseState::Pending {
+                prev_pcr_27mhz: self.last_emitted_pcr_27mhz,
+                prev_max_ts_90khz: self.max_emitted_ts_90khz,
+            }
+        } else {
+            RebaseState::None
+        };
         self.members += 1;
         self.new_member_pending = true;
         let buffered = self.buffer_at(now);
@@ -424,6 +525,153 @@ impl TsSpliceAligner {
             && (view.random_access() || is_idr_start(stream_type, view.payload()))
     }
 
+    fn observe_emitted_clock(&mut self, view: TsPacket<'_>) -> Duration {
+        match self.emitted_clock.observe(view) {
+            PcrProgress::Advance { delta, .. } => delta,
+            PcrProgress::None | PcrProgress::First { .. } | PcrProgress::Discontinuity { .. } => Duration::ZERO,
+        }
+    }
+
+    fn track_raw_frontier(&mut self, view: TsPacket<'_>) {
+        if let Some(pcr) = extract_valid_pcr(view) {
+            self.last_emitted_pcr_27mhz = Some(pcr);
+        }
+        if let Some(ts) = extract_pes_timestamps(view) {
+            update_max_ts(&mut self.max_emitted_ts_90khz, ts.pts.1);
+            if let Some((_, dts)) = ts.dts {
+                update_max_ts(&mut self.max_emitted_ts_90khz, dts);
+            }
+        }
+    }
+
+    fn process_first_member(&mut self, packets: &Bytes) -> Duration {
+        let mut media_delta = Duration::ZERO;
+        for packet in packets.as_chunks::<TS_PACKET_SIZE>().0 {
+            let view = TsPacket(packet);
+            media_delta = media_delta.saturating_add(self.observe_emitted_clock(view));
+            self.programs.observe(view);
+            let _ = self.emitted_version(view, false);
+            let pid = view.pid();
+            if pid == NULL_PID {
+                continue;
+            }
+            if view.has_payload() {
+                self.last_cc[usize::from(pid)] = Some(packet[3] & 0x0F);
+            } else {
+                self.last_cc[usize::from(pid)].get_or_insert(packet[3] & 0x0F);
+            }
+            if pid != PAT_PID && !self.programs.is_pmt_pid(pid) {
+                self.track_raw_frontier(view);
+            }
+        }
+        media_delta
+    }
+
+    /// Locks the member's uniform clock offset from the first emitted chunk carrying a valid PCR
+    /// or PES timestamp (best-effort without adding a post-align hold if the other clock kind
+    /// arrives in a later chunk).
+    fn resolve_pending_rebase(&mut self, packets: &Bytes) {
+        let RebaseState::Pending { prev_pcr_27mhz, prev_max_ts_90khz } = self.rebase else {
+            return;
+        };
+        let mut local_programs = ProgramMap::new();
+        let mut first_new_pcr_90khz: Option<u64> = None;
+        let mut min_new_ts_90khz: Option<u64> = None;
+        for packet in packets.as_chunks::<TS_PACKET_SIZE>().0 {
+            let view = TsPacket(packet);
+            local_programs.observe(view);
+            let pid = view.pid();
+            if pid == NULL_PID || pid == PAT_PID || self.programs.is_pmt_pid(pid) || local_programs.is_pmt_pid(pid) {
+                continue;
+            }
+            if first_new_pcr_90khz.is_none() {
+                if let Some(pcr) = extract_valid_pcr(view) {
+                    first_new_pcr_90khz = Some(pcr / 300);
+                }
+            }
+            if let Some(ts) = extract_pes_timestamps(view) {
+                for candidate in std::iter::once(ts.pts.1).chain(ts.dts.map(|(_, dts)| dts)) {
+                    match min_new_ts_90khz {
+                        None => min_new_ts_90khz = Some(candidate),
+                        Some(cur) if forward_clock_distance_90khz(candidate, cur) < HALF_PTS_DTS_CYCLE => {
+                            min_new_ts_90khz = Some(candidate);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if first_new_pcr_90khz.is_none() && min_new_ts_90khz.is_none() {
+            return;
+        }
+        let delta_pcr = match (prev_pcr_27mhz, first_new_pcr_90khz) {
+            (Some(prev), Some(new)) => {
+                let prev_ceil = pcr_27mhz_ceil_90khz(prev);
+                Some(forward_clock_distance_90khz(new, add_pts_dts_offset(prev_ceil, MIN_SPLICE_CLOCK_GAP_90KHZ)))
+            }
+            _ => None,
+        };
+        let delta_ts = match (prev_max_ts_90khz, min_new_ts_90khz) {
+            (Some(prev), Some(new)) => {
+                Some(forward_clock_distance_90khz(new, add_pts_dts_offset(prev, MIN_SPLICE_CLOCK_GAP_90KHZ)))
+            }
+            _ => None,
+        };
+        let offset_90khz = match (delta_pcr, delta_ts) {
+            (Some(d_pcr), Some(d_ts)) => {
+                if forward_clock_distance_90khz(d_pcr, d_ts) < HALF_PTS_DTS_CYCLE {
+                    d_ts
+                } else {
+                    d_pcr
+                }
+            }
+            (Some(d), None) | (None, Some(d)) => d,
+            (None, None) => match (prev_pcr_27mhz, min_new_ts_90khz, prev_max_ts_90khz, first_new_pcr_90khz) {
+                (Some(prev_pcr), Some(new_ts), _, _) => {
+                    let prev_ceil = pcr_27mhz_ceil_90khz(prev_pcr);
+                    forward_clock_distance_90khz(new_ts, add_pts_dts_offset(prev_ceil, MIN_SPLICE_CLOCK_GAP_90KHZ))
+                }
+                (_, _, Some(prev_ts), Some(new_pcr)) => {
+                    forward_clock_distance_90khz(new_pcr, add_pts_dts_offset(prev_ts, MIN_SPLICE_CLOCK_GAP_90KHZ))
+                }
+                _ => 0,
+            },
+        };
+        self.rebase = RebaseState::Active { offset_90khz, offset_27mhz: pcr_offset_27mhz(offset_90khz) };
+    }
+
+    fn apply_edits(packets: Bytes, edits: Vec<PacketEdit>, prepend_markers: &[usize]) -> Bytes {
+        // In place when the chunk is ours alone, a copy only when it is shared.
+        let mut buffer = packets.try_into_mut().unwrap_or_else(|shared| BytesMut::from(&shared[..]));
+        for edit in edits {
+            match edit {
+                PacketEdit::Discontinuity { offset } => buffer[offset + 5] |= 0x80,
+                PacketEdit::Cc { offset, cc } => buffer[offset + 3] = (buffer[offset + 3] & 0xF0) | cc,
+                PacketEdit::Pcr { offset, bytes } => buffer[offset..offset + 6].copy_from_slice(&bytes),
+                PacketEdit::Timestamp { offset, bytes } => buffer[offset..offset + 5].copy_from_slice(&bytes),
+                PacketEdit::Version { payload, version } => {
+                    let payload = &mut buffer[payload];
+                    if let Some(range) = single_packet_section(payload) {
+                        rewrite_section_version(&mut payload[range], version);
+                    }
+                }
+            }
+        }
+        if prepend_markers.is_empty() {
+            return buffer.freeze();
+        }
+        let mut out = BytesMut::with_capacity(buffer.len() + prepend_markers.len() * TS_PACKET_SIZE);
+        let mut marker_iter = prepend_markers.iter().copied().peekable();
+        for (index, edited_packet) in buffer.as_chunks::<TS_PACKET_SIZE>().0.iter().enumerate() {
+            if marker_iter.peek() == Some(&index) {
+                marker_iter.next();
+                append_finite_discontinuity_packet(edited_packet, &mut out);
+            }
+            out.extend_from_slice(edited_packet);
+        }
+        out.freeze()
+    }
+
     /// Observes packets about to be emitted and applies the version rewrite and discontinuity
     /// flags of a member after the first. Copies only when a packet changes.
     fn process_emitted(&mut self, packets: Bytes, now: Instant) -> Bytes {
@@ -434,22 +682,86 @@ impl TsSpliceAligner {
         self.buffer_at(now);
 
         let rewrite = self.members > 1;
-        let mut edits: Vec<PacketEdit> = Vec::new();
         let mut media_delta = Duration::ZERO;
+
+        if !rewrite {
+            let media_delta = self.process_first_member(&packets);
+            self.buffer = self.buffer.saturating_add(media_delta);
+            return packets;
+        }
+        self.resolve_pending_rebase(&packets);
+
+        let mut edits: Vec<PacketEdit> = Vec::new();
+        let mut prepend_markers: Vec<usize> = Vec::new();
 
         for (index, packet) in packets.as_chunks::<TS_PACKET_SIZE>().0.iter().enumerate() {
             let view = TsPacket(packet);
-            match self.emitted_clock.observe(view) {
-                PcrProgress::Advance { delta, .. } => media_delta = media_delta.saturating_add(delta),
-                PcrProgress::None | PcrProgress::First { .. } | PcrProgress::Discontinuity { .. } => {}
-            }
+            media_delta = media_delta.saturating_add(self.observe_emitted_clock(view));
             self.programs.observe(view);
             let offset = index * TS_PACKET_SIZE;
             let pid = view.pid();
-            if rewrite && self.discontinuity_seen.insert(pid) && view.adaptation_len().is_some_and(|len| len >= 1) {
-                edits.push(PacketEdit::Discontinuity { offset });
+            let is_psi = pid == PAT_PID || self.programs.is_pmt_pid(pid);
+
+            if pid != NULL_PID {
+                let incoming_cc = packet[3] & 0x0F;
+                let next_cc = if view.has_payload() {
+                    let next = self.last_cc[usize::from(pid)].map_or(incoming_cc, |prev| (prev + 1) & 0x0F);
+                    self.last_cc[usize::from(pid)] = Some(next);
+                    next
+                } else {
+                    let next = self.last_cc[usize::from(pid)].unwrap_or(incoming_cc);
+                    self.last_cc[usize::from(pid)].get_or_insert(next);
+                    next
+                };
+                if next_cc != incoming_cc {
+                    edits.push(PacketEdit::Cc { offset, cc: next_cc });
+                }
             }
-            if let Some(version) = self.emitted_version(view, rewrite) {
+
+            if pid != NULL_PID && !is_psi {
+                let valid_pcr = extract_valid_pcr(view);
+                if self.discontinuity_seen.insert(pid) {
+                    if view.adaptation_len().is_some_and(|len| len >= 1) {
+                        edits.push(PacketEdit::Discontinuity { offset });
+                        if valid_pcr.is_some() {
+                            self.pcr_discontinuity_pending = false;
+                        }
+                    } else {
+                        prepend_markers.push(index);
+                    }
+                } else if self.pcr_discontinuity_pending && valid_pcr.is_some() {
+                    edits.push(PacketEdit::Discontinuity { offset });
+                    self.pcr_discontinuity_pending = false;
+                }
+
+                let pes_ts = extract_pes_timestamps(view);
+                match self.rebase {
+                    RebaseState::Active { offset_90khz, offset_27mhz } => {
+                        if let Some(pcr) = valid_pcr {
+                            let new_pcr = add_pcr_offset_27mhz(pcr, offset_27mhz);
+                            if offset_27mhz != 0 {
+                                edits.push(PacketEdit::Pcr { offset: offset + 6, bytes: encode_pcr(new_pcr) });
+                            }
+                            self.last_emitted_pcr_27mhz = Some(new_pcr);
+                        }
+                        if let Some(ts) = pes_ts {
+                            for (rel_off, value) in std::iter::once(ts.pts).chain(ts.dts) {
+                                let new_ts = add_pts_dts_offset(value, offset_90khz);
+                                if offset_90khz != 0 {
+                                    let prefix = packet[rel_off] & 0xF0;
+                                    let mut bytes = encode_timestamp(new_ts);
+                                    bytes[0] = (bytes[0] & 0x0F) | prefix;
+                                    edits.push(PacketEdit::Timestamp { offset: offset + rel_off, bytes });
+                                }
+                                update_max_ts(&mut self.max_emitted_ts_90khz, new_ts);
+                            }
+                        }
+                    }
+                    RebaseState::None | RebaseState::Pending { .. } => self.track_raw_frontier(view),
+                }
+            }
+
+            if let Some(version) = self.emitted_version(view, true) {
                 if let Some(payload_offset) = view.payload_offset() {
                     edits.push(PacketEdit::Version {
                         payload: offset + payload_offset..offset + TS_PACKET_SIZE,
@@ -460,23 +772,10 @@ impl TsSpliceAligner {
         }
         self.buffer = self.buffer.saturating_add(media_delta);
 
-        if edits.is_empty() {
+        if prepend_markers.is_empty() && edits.is_empty() {
             return packets;
         }
-        // In place when the chunk is ours alone, a copy only when it is shared.
-        let mut buffer = packets.try_into_mut().unwrap_or_else(|shared| BytesMut::from(&shared[..]));
-        for edit in edits {
-            match edit {
-                PacketEdit::Discontinuity { offset } => buffer[offset + 5] |= 0x80,
-                PacketEdit::Version { payload, version } => {
-                    let payload = &mut buffer[payload];
-                    if let Some(range) = single_packet_section(payload) {
-                        rewrite_section_version(&mut payload[range], version);
-                    }
-                }
-            }
-        }
-        buffer.freeze()
+        Self::apply_edits(packets, edits, &prepend_markers)
     }
 
     /// Records the version a PSI section in `view` is emitted with; returns it when it differs from

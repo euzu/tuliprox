@@ -39,6 +39,9 @@ impl ProgramMap {
     #[must_use]
     pub(crate) fn program_of_pmt(&self, pmt_pid: u16) -> Option<u16> { self.pmt_pids.get(&pmt_pid).copied() }
 
+    #[must_use]
+    pub(crate) fn is_pmt_pid(&self, pid: u16) -> bool { self.pmt_pids.contains_key(&pid) }
+
     /// Learns PAT/PMT structure from `view`; returns true when it was a PMT of a known program.
     pub(crate) fn observe(&mut self, view: TsPacket<'_>) -> bool {
         if !view.payload_unit_start() {

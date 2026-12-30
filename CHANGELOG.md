@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Fixed: rejected path traversal, absolute paths, and symlink escapes on the Web UI root file route when `web_ui.path`
-  is configured (security issue reported by [https://uc.surf](https://uc.surf)).
+  is configured (security issue reported by Ugur Celik (ucsurf).
 
 - Added a `stremio` target output: a target with an `xtream` or `m3u` output installs in Stremio as its own addon
   with a per-target manifest, token-in-path authentication, catalog search and paging, the current EPG programme
@@ -12,6 +12,10 @@
   `/live`, `/movie`, `/series`, and `/m3u-stream` stream endpoints.
 - Fixed: reconnecting a live MPEG-TS failover group stream right after a manual switch stays on the chosen member for
   30 seconds instead of falling back to the default member.
+- Improved: live MPEG-TS failover switches now emit spec-compliant discontinuity signaling (including adaptation-only
+  marker packets on payload-only PIDs and on the first PCR packet), continuous per-PID continuity counters, and uniform
+  PCR/PTS/DTS timestamp rebasing across members. Failover switch logs now record `stream_uid`, member ids, `reason`,
+  and known codec/resolution transitions, and `failover_member_switched` player events now include `reason`.
 
 - Matchday: separate feeds are now also recognised from a team name outside the matchup (for example
   `(Rockets In-Arena)`) and from a custom `feed_team` regex on `sources[]`, after the configured and

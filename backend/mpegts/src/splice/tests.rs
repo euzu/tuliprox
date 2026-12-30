@@ -86,8 +86,14 @@ fn waits_for_keyframe_with_rai() {
     assert!(matches!(aligner.push(join(&[pat(0), video_pmt(0), video_cont(false)]), now), SpliceOutput::Hold));
     let out = emitted(aligner.push(join(&[pes(VIDEO_PID, true, false, &[&h264(1)])]), now));
     let out = packets(&out);
-    assert_eq!(out.len(), 4);
+    assert_eq!(out.len(), 5);
     assert_eq!((pid_of(out[0]), pid_of(out[1])), (0, PMT_PID));
+    assert_eq!(pid_of(out[2]), VIDEO_PID);
+    assert_eq!(out[2][3] & 0x30, 0x20, "prepended marker is adaptation-field only");
+    assert!(discontinuity(out[2]), "prepended marker carries discontinuity");
+    assert_eq!(cc_of(out[2]), 0);
+    assert_eq!(cc_of(out[3]), 1);
+    assert_eq!(cc_of(out[4]), 2);
 }
 
 #[test]
@@ -96,7 +102,13 @@ fn detects_h264_idr_without_rai() {
     let now = Instant::now();
     let mut aligner = switched_aligner(0, now);
     let out = aligner.push(join(&[pat(0), video_pmt(0), pes(VIDEO_PID, false, false, &[&h264(7), &h264(5)])]), now);
-    assert_eq!(packets(&emitted(out)).len(), 3);
+    let out = emitted(out);
+    let out = packets(&out);
+    assert_eq!(out.len(), 4);
+    assert_eq!(pid_of(out[2]), VIDEO_PID);
+    assert_eq!(out[2][3] & 0x30, 0x20);
+    assert!(discontinuity(out[2]));
+    assert_eq!((cc_of(out[2]), cc_of(out[3])), (0, 1));
 }
 
 #[test]
@@ -108,7 +120,12 @@ fn detects_hevc_idr_without_rai() {
     let mut aligner = switched_aligner(0, now);
     let pmt = pmt(0, &[(HEVC, VIDEO_PID)]);
     let out = aligner.push(join(&[pat(0), pmt, pes(VIDEO_PID, false, false, &[&hevc(19)])]), now);
-    assert_eq!(packets(&emitted(out)).len(), 3);
+    let out = emitted(out);
+    let out = packets(&out);
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[2][3] & 0x30, 0x20);
+    assert!(discontinuity(out[2]));
+    assert_eq!((cc_of(out[2]), cc_of(out[3])), (0, 1));
 }
 
 #[test]
@@ -165,8 +182,11 @@ fn falls_back_after_byte_budget_from_first_pat() {
     let input = [video_cont(false), pat(0), video_pmt(0), video_cont(false), video_cont(false), video_cont(false)];
     let out = emitted(aligner.push(join(&input), now));
     let out = packets(&out);
-    assert_eq!(out.len(), 5);
+    assert_eq!(out.len(), 6);
     assert_eq!(pid_of(out[0]), 0);
+    assert_eq!(pid_of(out[2]), VIDEO_PID);
+    assert_eq!(out[2][3] & 0x30, 0x20);
+    assert!(discontinuity(out[2]));
 }
 
 #[test]
@@ -177,8 +197,12 @@ fn falls_back_after_time_budget() {
     let later = now + Duration::from_secs(6);
     let out = emitted(aligner.push(join(&[video_cont(false)]), later));
     let out = packets(&out);
-    assert_eq!(out.len(), 2);
+    assert_eq!(out.len(), 3);
     assert_eq!(pid_of(out[0]), 0);
+    assert_eq!(pid_of(out[1]), VIDEO_PID);
+    assert_eq!(out[1][3] & 0x30, 0x20);
+    assert!(discontinuity(out[1]));
+    assert_eq!((cc_of(out[1]), cc_of(out[2])), (0, 1));
 }
 
 #[test]
@@ -191,7 +215,13 @@ fn first_rap_timeout_without_pat_emits_from_first_packet_on_poll_hold() {
     assert!(matches!(aligner.push(packets_in.clone(), now), SpliceOutput::Hold));
     assert_eq!(aligner.poll_hold(now + Duration::from_millis(4999)), None, "holds within the budget");
     assert!(aligner.is_aligning());
-    assert_eq!(aligner.poll_hold(now + budget), Some(packets_in.clone()), "starts at the first packet");
+    let held = aligner.poll_hold(now + budget).expect("starts at the first packet");
+    let held = packets(&held);
+    assert_eq!(held.len(), 3, "marker plus the two held packets");
+    assert_eq!(pid_of(held[0]), VIDEO_PID);
+    assert_eq!(held[0][3] & 0x30, 0x20);
+    assert!(discontinuity(held[0]));
+    assert_eq!((cc_of(held[0]), cc_of(held[1]), cc_of(held[2])), (0, 1, 2));
     assert!(!aligner.is_aligning());
 
     // A member that ends before it sent a PAT emits nothing.
@@ -239,11 +269,12 @@ fn first_rap_budget_starts_at_first_packet_after_begin_member() {
     let first_packet = now + budget + Duration::from_secs(6);
     assert!(matches!(aligner.push(Bytes::from(packet[100..].to_vec()), first_packet), SpliceOutput::Hold));
     assert_eq!(aligner.poll_hold(first_packet + Duration::from_millis(4999)), None, "holds within the budget");
-    assert_eq!(
-        aligner.poll_hold(first_packet + budget),
-        Some(packet),
-        "released one budget after the first complete packet"
-    );
+    let held = aligner.poll_hold(first_packet + budget).expect("released one budget after the first complete packet");
+    let held = packets(&held);
+    assert_eq!(held.len(), 2, "marker plus the held packet");
+    assert_eq!(held[0][3] & 0x30, 0x20);
+    assert!(discontinuity(held[0]));
+    assert_eq!((cc_of(held[0]), cc_of(held[1])), (0, 1));
 }
 
 #[test]
@@ -264,7 +295,7 @@ fn repeated_pat_inside_open_pes_still_completes_first_rap_on_continuation() {
 }
 
 #[test]
-fn sets_discontinuity_only_with_existing_adaptation_field() {
+fn sets_discontinuity_in_place_or_via_prepended_marker() {
     let now = Instant::now();
     let mut aligner = switched_aligner(0, now);
     let input = [
@@ -277,10 +308,19 @@ fn sets_discontinuity_only_with_existing_adaptation_field() {
     ];
     let out = emitted(aligner.push(join(&input), now));
     let out = packets(&out);
+    assert_eq!(out.len(), 7, "one prepended marker for the payload-only audio packet");
     assert!(discontinuity(out[2]), "first video packet has an adaptation field");
-    assert!(!discontinuity(out[3]), "first audio packet has none");
-    assert!(!discontinuity(out[4]), "audio was already seen");
-    assert!(!discontinuity(out[5]), "video was already seen");
+    assert_eq!(pid_of(out[3]), AUDIO_PID);
+    assert_eq!(out[3][3] & 0x30, 0x20, "audio marker is adaptation-field only");
+    assert_eq!(out[3][4], 183);
+    assert!(discontinuity(out[3]), "audio marker carries discontinuity");
+    assert_eq!(pid_of(out[4]), AUDIO_PID);
+    assert!(!discontinuity(out[4]), "first audio payload packet itself has no adaptation field");
+    // Member 1 had no audio packet: marker is the predecessor of the first payload CC.
+    assert_eq!((cc_of(out[3]), cc_of(out[4])), (15, 0));
+    assert!(!discontinuity(out[5]), "audio was already seen");
+    assert!(!discontinuity(out[6]), "video was already seen");
+    assert_eq!(cc_of(out[5]), 1, "second audio payload packet advances CC by one");
 }
 
 #[test]
@@ -322,7 +362,9 @@ fn multi_packet_section_passes_unchanged() {
     long_pmt[7] = 0xBF; // section_length claims more bytes than the packet holds
     emitted(aligner.push(join(&[pat(0), video_pmt(0), pes(VIDEO_PID, true, false, &[&h264(5)])]), now));
     let out = emitted(aligner.push(Bytes::from(long_pmt.clone()), now));
-    assert_eq!(&out[..], &long_pmt[..]);
+    let mut expected = long_pmt;
+    expected[3] = (expected[3] & 0xF0) | 2;
+    assert_eq!(&out[..], &expected[..], "only the CC advances: member 2 PMT CCs are 1 then 2");
 }
 
 #[test]
@@ -358,8 +400,11 @@ fn detects_idr_in_second_packet_of_pes() {
     let input = [pat(0), video_pmt(0), pes_start, idr_continuation, video_cont(false)];
     let out = emitted(aligner.push(join(&input), now));
     let out = packets(&out);
-    assert_eq!(out.len(), 5, "the splice starts at the PAT before the PES start");
+    assert_eq!(out.len(), 6, "the splice starts at the PAT before the PES start, plus the video marker");
     assert_eq!(pid_of(out[0]), 0);
+    assert_eq!(out[2][3] & 0x30, 0x20);
+    assert!(discontinuity(out[2]));
+    assert_eq!((cc_of(out[2]), cc_of(out[3])), (0, 1));
 }
 
 #[test]
@@ -1006,4 +1051,325 @@ fn poll_hold_at_floor_instant_emits_with_psi_rewrite() {
     assert_eq!(section_version(out_packets[0]), 1, "PAT version continues after member 1's version 0");
     assert_eq!(section_version(out_packets[1]), 1, "PMT version continues after member 1's version 0");
     assert!(discontinuity(out_packets[2]), "first video packet has discontinuity flag set");
+}
+
+#[test]
+fn payload_only_and_zero_af_len_packets_get_prepended_marker() {
+    let now = Instant::now();
+    let mut aligner = switched_aligner(0, now);
+    let zero_af = ts_with_zero_adaptation_len(AUDIO_PID, true, &[1; 20]);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, false, false, 450_000, None, None, &[&h264(5)]),
+        zero_af,
+        ts(AUDIO_PID, false, None, &[1; 20]),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 7);
+    assert_eq!(out[2][3] & 0x30, 0x20);
+    assert_eq!(out[2][4], 183);
+    assert!(discontinuity(out[2]));
+    assert_eq!((cc_of(out[2]), cc_of(out[3])), (0, 1));
+    assert_eq!(out[4][3] & 0x30, 0x20);
+    assert!(discontinuity(out[4]));
+    assert_eq!((cc_of(out[4]), cc_of(out[5])), (15, 0));
+    assert_eq!(out[5][4], 0, "following packet keeps its zero-length adaptation field");
+    assert_eq!(cc_of(out[6]), 1);
+    assert!(!discontinuity(out[6]));
+}
+
+#[test]
+fn first_valid_pcr_after_non_pcr_packet_gets_discontinuity() {
+    let now = Instant::now();
+    let mut aligner = switched_aligner(0, now);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, false, false, 450_000, None, None, &[&h264(5)]),
+        pes_with_pts_dts(VIDEO_PID, false, false, 453_600, None, Some(450_000 * 300), &[&h264(1)]),
+        pes_with_pts_dts(VIDEO_PID, false, false, 457_200, None, Some(453_600 * 300), &[&h264(1)]),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 6, "only the payload-only first packet gets a marker");
+    assert!(discontinuity(out[4]), "first valid PCR packet gets discontinuity in place");
+    assert!(!discontinuity(out[5]), "subsequent PCR packet does not");
+}
+
+#[test]
+fn continuity_counters_continue_across_switch() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    let null = TS_NULL_PACKET.to_vec();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes(VIDEO_PID, true, false, &[&h264(5)]),
+            ts(AUDIO_PID, true, None, &[1; 10]),
+            null.clone(),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes(VIDEO_PID, true, false, &[&h264(5)]),
+        ts(AUDIO_PID, true, None, &[1; 10]),
+        pcr_packet(VIDEO_PID, 27_000_000),
+        video_cont(false),
+        null.clone(),
+        pat(0),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 9, "audio marker plus the eight input packets");
+    assert_eq!(cc_of(out[0]), 1, "PAT CC continues");
+    assert_eq!(cc_of(out[1]), 1, "PMT CC continues");
+    assert_eq!(cc_of(out[2]), 1, "video CC continues");
+    assert_eq!(pid_of(out[3]), AUDIO_PID);
+    assert_eq!((cc_of(out[3]), cc_of(out[4])), (0, 1), "audio marker is the predecessor of the payload CC");
+    assert_eq!(pid_of(out[5]), VIDEO_PID);
+    assert_eq!(cc_of(out[5]), 1, "AF-only packet does not advance video CC");
+    assert_eq!(cc_of(out[6]), 2, "next video payload packet advances CC");
+    assert_eq!(out[7], &null[..], "NULL packet is untouched");
+    assert_eq!(cc_of(out[8]), 2, "second PAT advances PAT CC");
+}
+
+#[test]
+fn uniform_rebase_preserves_sync_and_prefixes() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), Some(8_996_400 * 300), &[&h264(5)]),
+            pes_with_pts_dts(AUDIO_PID, false, false, 8_998_200, None, None, &[]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 450_000, Some(446_400), Some(446_400 * 300), &[&h264(5)]),
+        pes_with_pts_dts(AUDIO_PID, false, false, 448_200, None, None, &[]),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 5, "audio payload-only packet gets a marker");
+    let video = out[2];
+    assert_eq!(decode_pes_pts_dts(video), Some((9_007_200, Some(9_003_600))));
+    assert_eq!(decode_pcr_of(video), Some(9_003_600 * 300));
+    let audio = out[4];
+    assert_eq!(decode_pes_pts_dts(audio), Some((9_005_400, None)));
+    // Prefix nibbles are checked by decode_pes_pts_dts; also check them directly.
+    let video_payload = if video[3] & 0x20 != 0 { 5 + usize::from(video[4]) } else { 4 };
+    assert_eq!(video[video_payload + 9] >> 4, 0x03);
+    assert_eq!(video[video_payload + 14] >> 4, 0x01);
+    let audio_payload = 4;
+    assert_eq!(audio[audio_payload + 9] >> 4, 0x02);
+}
+
+#[test]
+fn rebase_wraps_with_delta_ts_ahead() {
+    const MAX: u64 = 1 << 33;
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(
+                VIDEO_PID,
+                true,
+                false,
+                MAX - 3_600,
+                Some(MAX - 7_200),
+                Some((MAX - 7_200) * 300),
+                &[&h264(5)],
+            ),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 5_400, Some(1_800), Some(1_800 * 300), &[&h264(5)]),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    let video = out[2];
+    assert_eq!(decode_pes_pts_dts(video), Some((3_600, Some(0))));
+    assert_eq!(decode_pcr_of(video), Some(0));
+}
+
+#[test]
+fn rebase_wraps_with_delta_pcr_ahead() {
+    const MAX: u64 = 1 << 33;
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(
+                VIDEO_PID,
+                true,
+                false,
+                MAX - 7_200,
+                Some(MAX - 10_800),
+                Some((MAX - 10_800) * 300),
+                &[&h264(5)],
+            ),
+            pcr_packet(VIDEO_PID, (MAX - 3_600) * 300),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 10_800, Some(7_200), Some(7_200 * 300), &[&h264(5)]),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    let video = out[2];
+    assert_eq!(decode_pes_pts_dts(video), Some((3_600, Some(0))));
+    assert_eq!(decode_pcr_of(video), Some(0));
+}
+
+#[test]
+fn three_switches_keep_clocks_monotonic_and_cc_continuous() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    let member = |video_pts: u64, video_dts: u64, audio_pts: u64| {
+        vec![
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, video_pts, Some(video_dts), Some(video_dts * 300), &[&h264(5)]),
+            pes_with_pts_dts(AUDIO_PID, false, false, audio_pts, None, None, &[]),
+        ]
+    };
+    let first = emitted(aligner.push(join(&member(9_000_000, 8_996_400, 8_998_200)), now));
+    assert_eq!(cc_of(packets(&first)[2]), 0);
+    aligner.begin_member(now);
+    let second = emitted(aligner.push(join(&member(450_000, 446_400, 448_200)), now));
+    let second = packets(&second);
+    assert_eq!(decode_pes_pts_dts(second[2]), Some((9_007_200, Some(9_003_600))));
+    assert_eq!(cc_of(second[2]), 1);
+    aligner.begin_member(now);
+    let third = emitted(aligner.push(join(&member(93_600, 90_000, 91_800)), now));
+    let third = packets(&third);
+    assert_eq!(decode_pes_pts_dts(third[2]), Some((9_014_400, Some(9_010_800))));
+    assert_eq!(decode_pcr_of(third[2]), Some(9_010_800 * 300));
+    assert_eq!(cc_of(third[2]), 2);
+    assert_eq!(cc_of(third[0]), 2, "PAT CC: member 1, 2, 3 are 0, 1, 2");
+}
+
+#[test]
+fn invalid_pcr_ext_and_malformed_pes_pass_through() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), Some(8_996_400 * 300), &[&h264(5)]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let invalid_pcr = pcr_packet_raw(VIDEO_PID, 1_000, 300, false);
+    let mut malformed = pes_with_pts_dts(VIDEO_PID, false, false, 460_000, None, None, &[&h264(1)]);
+    // Clear a PTS marker bit in the payload-only packet (payload at 4, PTS field at 13..18).
+    malformed[15] &= !1;
+    let malformed_pts_bytes: Vec<u8> = malformed[13..18].to_vec();
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 450_000, Some(446_400), Some(446_400 * 300), &[&h264(5)]),
+        invalid_pcr.clone(),
+        malformed,
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 5);
+    assert_eq!(&out[3][6..12], &invalid_pcr[6..12], "invalid PCR bytes are not rewritten");
+    assert_eq!(decode_pes_pts_dts(out[4]), None);
+    assert_eq!(&out[4][13..18], &malformed_pts_bytes[..], "malformed PTS bytes are not rewritten");
+}
+
+#[test]
+fn member_without_timestamps_leaves_next_member_unrebased() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(join(&[pat(0), video_pmt(0), video_cont(false)]), now));
+    aligner.begin_member(now);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 450_000, Some(446_400), Some(446_400 * 300), &[&h264(5)]),
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(decode_pes_pts_dts(out[2]), Some((450_000, Some(446_400))));
+    assert_eq!(decode_pcr_of(out[2]), Some(446_400 * 300));
+}
+
+#[test]
+fn rebase_rounds_up_pcr_with_nonzero_extension() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    let m1_pcr = 9_000_000 * 300 + 299;
+    emitted(aligner.push(join(&[pat(0), video_pmt(0), pcr_packet(VIDEO_PID, m1_pcr)]), now));
+    aligner.begin_member(now);
+    let m2_pcr = 450_000 * 300;
+    let out = emitted(aligner.push(
+        join(&[pat(0), video_pmt(0), pcr_packet(VIDEO_PID, m2_pcr), pes(VIDEO_PID, true, false, &[&h264(5)])]),
+        now,
+    ));
+    let out = packets(&out);
+    assert_eq!(decode_pcr_of(out[2]), Some((9_000_001 + 3_600) * 300));
+}
+
+#[test]
+fn scrambled_and_non_pes_stream_id_packets_are_not_rewritten() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    let m1 = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), Some(8_996_400 * 300), &[&h264(5)]),
+    ];
+    emitted(aligner.push(join(&m1), now));
+    aligner.begin_member(now);
+
+    let mut scrambled =
+        pes_with_pts_dts(VIDEO_PID, true, false, 450_000, Some(446_400), Some(446_400 * 300), &[&h264(5)]);
+    scrambled[3] |= 0x80; // TS scrambling_control = 10
+    let s_pes = 5 + usize::from(scrambled[4]);
+    let scrambled_pts = scrambled[s_pes + 9..s_pes + 14].to_vec();
+
+    let mut non_pes = pes_with_pts_dts(VIDEO_PID, true, false, 450_000, None, None, &[&h264(5)]);
+    let n_pes = 5 + usize::from(non_pes[4]);
+    non_pes[n_pes + 3] = 0xB9; // stream_id < 0xBC
+    let non_pes_pts = non_pes[n_pes + 9..n_pes + 14].to_vec();
+
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 500_000, Some(496_400), Some(496_400 * 300), &[&h264(5)]),
+        scrambled,
+        non_pes,
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out[3][s_pes + 9..s_pes + 14], scrambled_pts[..], "TS-scrambled packet PTS is not rewritten");
+    assert_eq!(out[4][n_pes + 9..n_pes + 14], non_pes_pts[..], "stream_id < 0xBC is not rewritten");
 }

@@ -808,3 +808,278 @@ async fn a_requested_member_joins_the_group_that_plays_it() {
     assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 0));
     drop(group);
 }
+
+const AUDIO_PID: u16 = 0x101;
+const PMT_PID: u16 = 0x1000;
+const MIN_GAP_90KHZ: u64 = 3_600;
+
+fn encode_ts_90khz(prefix: u8, ts: u64) -> [u8; 5] {
+    [
+        (prefix << 4) | (u8::try_from((ts >> 30) & 0x07).expect("bits") << 1) | 1,
+        u8::try_from((ts >> 22) & 0xFF).expect("byte"),
+        (u8::try_from((ts >> 15) & 0x7F).expect("bits") << 1) | 1,
+        u8::try_from((ts >> 7) & 0xFF).expect("byte"),
+        (u8::try_from(ts & 0x7F).expect("bits") << 1) | 1,
+    ]
+}
+
+fn decode_ts_90khz(bytes: &[u8]) -> u64 {
+    (((u64::from(bytes[0]) >> 1) & 0x07) << 30)
+        | (u64::from(bytes[1]) << 22)
+        | (((u64::from(bytes[2]) >> 1) & 0x7F) << 15)
+        | (u64::from(bytes[3]) << 7)
+        | ((u64::from(bytes[4]) >> 1) & 0x7F)
+}
+
+fn encode_pcr_27mhz(pcr: u64) -> [u8; 6] {
+    let base = pcr / 300;
+    let ext = pcr % 300;
+    let b = |v: u64| u8::try_from(v & 0xFF).expect("byte");
+    [b(base >> 25), b(base >> 17), b(base >> 9), b(base >> 1), b((base & 1) << 7) | 0x7E | b(ext >> 8), b(ext)]
+}
+
+fn decode_pcr_27mhz(packet: &[u8]) -> Option<u64> {
+    let has_af = packet[3] & 0x20 != 0;
+    if !has_af || packet[4] < 7 || packet[5] & 0x10 == 0 {
+        return None;
+    }
+    let p = &packet[6..12];
+    let base = (u64::from(p[0]) << 25)
+        | (u64::from(p[1]) << 17)
+        | (u64::from(p[2]) << 9)
+        | (u64::from(p[3]) << 1)
+        | (u64::from(p[4]) >> 7);
+    let ext = ((u64::from(p[4]) & 1) << 8) | u64::from(p[5]);
+    Some(base * 300 + ext)
+}
+
+fn test_psi_packet(pid: u16, cc: u8, mut body: Vec<u8>) -> Vec<u8> {
+    let length = u8::try_from(body.len() - 3 + 4).expect("section len");
+    body[1] = 0xB0;
+    body[2] = length;
+    let crc = tuliprox_mpegts::packet::mpeg2_crc32(&body);
+    body.extend_from_slice(&crc.to_be_bytes());
+    let mut pkt =
+        vec![0x47, 0x40 | u8::try_from((pid >> 8) & 0x1F).expect("hi"), (pid & 0xFF) as u8, 0x10 | (cc & 0x0F), 0x00];
+    pkt.extend_from_slice(&body);
+    pkt.resize(188, 0xFF);
+    pkt
+}
+
+fn build_member_ts_with_clocks(video_pid: u16, base_secs: u64, psi_cc: u8, video_cc: u8, audio_cc: u8) -> Vec<u8> {
+    let v_hi = u8::try_from((video_pid >> 8) & 0x1F).expect("hi");
+    let v_lo = (video_pid & 0xFF) as u8;
+    let a_hi = u8::try_from((AUDIO_PID >> 8) & 0x1F).expect("hi");
+    let a_lo = (AUDIO_PID & 0xFF) as u8;
+
+    let pat = test_psi_packet(0, psi_cc, vec![0x00, 0, 0, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00]);
+    let pmt = test_psi_packet(
+        PMT_PID,
+        psi_cc,
+        vec![
+            0x02,
+            0,
+            0,
+            0x00,
+            0x01,
+            0xC1,
+            0x00,
+            0x00,
+            0xE0 | v_hi,
+            v_lo,
+            0xF0,
+            0x00,
+            0x1B,
+            0xE0 | v_hi,
+            v_lo,
+            0xF0,
+            0x00,
+            0x0F,
+            0xE0 | a_hi,
+            a_lo,
+            0xF0,
+            0x00,
+        ],
+    );
+
+    let pcr_27mhz = base_secs * 27_000_000;
+    let dts_90khz = base_secs * 90_000;
+    let v_pts_90khz = dts_90khz + 9_000; // +100 ms
+    let a_pts_90khz = dts_90khz + 4_500; // +50 ms
+
+    let mut v_pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0xC0, 0x0A];
+    v_pes.extend_from_slice(&encode_ts_90khz(0x03, v_pts_90khz));
+    v_pes.extend_from_slice(&encode_ts_90khz(0x01, dts_90khz));
+    v_pes.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    let af_len = u8::try_from(183 - v_pes.len()).expect("af_len");
+    let mut video = vec![0x47, 0x40 | v_hi, v_lo, 0x30 | (video_cc & 0x0F), af_len, 0x50];
+    video.extend_from_slice(&encode_pcr_27mhz(pcr_27mhz));
+    video.resize(5 + usize::from(af_len), 0xFF);
+    video.extend_from_slice(&v_pes);
+    assert_eq!(video.len(), 188);
+
+    // Payload-only AAC audio PES (AFC == 0b01, no adaptation field).
+    let mut audio = vec![0x47, 0x40 | a_hi, a_lo, 0x10 | (audio_cc & 0x0F)];
+    audio.extend_from_slice(&[0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x80, 0x05]);
+    audio.extend_from_slice(&encode_ts_90khz(0x02, a_pts_90khz));
+    audio.extend_from_slice(&[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC]);
+    audio.resize(188, 0xAA);
+
+    [pat, pmt, video, audio].concat()
+}
+
+fn ts_pid(packet: &[u8]) -> u16 { (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2]) }
+fn ts_afc(packet: &[u8]) -> u8 { (packet[3] >> 4) & 0b11 }
+fn ts_cc(packet: &[u8]) -> u8 { packet[3] & 0x0F }
+fn ts_discontinuity(packet: &[u8]) -> bool { packet[3] & 0x20 != 0 && packet[4] >= 1 && packet[5] & 0x80 != 0 }
+
+fn ts_pes_pts_dts(packet: &[u8]) -> Option<(u64, Option<u64>)> {
+    if packet[1] & 0x40 == 0 || packet[3] & 0x10 == 0 {
+        return None;
+    }
+    let start = if packet[3] & 0x20 != 0 { 5 + usize::from(packet[4]) } else { 4 };
+    let payload = packet.get(start..)?;
+    if payload.len() < 14 || !payload.starts_with(&[0x00, 0x00, 0x01]) {
+        return None;
+    }
+    match (payload[7] >> 6) & 0b11 {
+        0b10 => Some((decode_ts_90khz(&payload[9..14]), None)),
+        0b11 if payload.len() >= 19 => {
+            Some((decode_ts_90khz(&payload[9..14]), Some(decode_ts_90khz(&payload[14..19]))))
+        }
+        _ => None,
+    }
+}
+
+fn assert_spliced_ts_output(collected: &[u8]) {
+    assert_eq!(collected.len() % 188, 0, "all output bytes are whole 188-byte TS packets");
+    let pkts: Vec<&[u8]> = collected.as_chunks::<188>().0.iter().map(<[u8; 188]>::as_slice).collect();
+    assert!(pkts.iter().all(|p| p[0] == 0x47), "every packet starts with sync byte 0x47");
+
+    let last_solis = pkts.iter().rposition(|p| ts_pid(p) == SOLIS_PID).expect("last solis packet");
+    let first_korath = pkts.iter().position(|p| ts_pid(p) == KORATH_PID).expect("first korath packet");
+    let splice_pat_pos = pkts[..first_korath].iter().rposition(|p| ts_pid(p) == 0).expect("PAT opens member 2");
+    assert!(splice_pat_pos > last_solis, "member 2 PAT follows last solis packet");
+    assert!(
+        pkts[last_solis + 1..splice_pat_pos].iter().all(|p| matches!(ts_pid(p), AUDIO_PID | 0x1FFF)),
+        "only trailing member 1 audio and null keepalive packets between last solis packet and member 2 PAT"
+    );
+    assert_eq!(ts_pid(pkts[splice_pat_pos + 1]), PMT_PID, "PMT follows PAT");
+    assert_eq!((pkts[splice_pat_pos][10] >> 1) & 0x1F, 1, "PAT version bumped to 1");
+    assert_eq!((pkts[splice_pat_pos + 1][10] >> 1) & 0x1F, 1, "PMT version bumped to 1");
+
+    let pat_cc_before = pkts[..splice_pat_pos].iter().rev().find(|p| ts_pid(p) == 0).map(|p| ts_cc(p)).expect("m1 PAT");
+    assert_eq!(ts_cc(pkts[splice_pat_pos]), (pat_cc_before + 1) & 0x0F, "PAT CC continuous across switch");
+    let prev_map_cc =
+        pkts[..splice_pat_pos].iter().rev().find(|p| ts_pid(p) == PMT_PID).map(|p| ts_cc(p)).expect("m1 PMT");
+    assert_eq!(ts_cc(pkts[splice_pat_pos + 1]), (prev_map_cc + 1) & 0x0F, "PMT CC continuous across switch");
+
+    let audio_cc_before =
+        pkts[..splice_pat_pos].iter().rev().find(|p| ts_pid(p) == AUDIO_PID).map(|p| ts_cc(p)).expect("m1 audio");
+    let post_audio_indices: Vec<usize> =
+        (splice_pat_pos..pkts.len()).filter(|&i| ts_pid(pkts[i]) == AUDIO_PID).collect();
+    assert!(post_audio_indices.len() >= 2, "marker packet plus payload audio packet");
+    let marker = pkts[post_audio_indices[0]];
+    let first_m2_audio = pkts[post_audio_indices[1]];
+    assert!(ts_discontinuity(pkts[first_korath]), "first member 2 video/PCR packet sets discontinuity_indicator");
+    assert_eq!(ts_afc(marker), 0b10, "prepended marker is adaptation-field-only");
+    assert_eq!(marker[4], 183, "prepended marker adaptation field fills the packet");
+    assert!(ts_discontinuity(marker), "prepended marker sets discontinuity_indicator");
+    assert_eq!(ts_cc(marker), audio_cc_before, "marker CC matches outgoing audio baseline");
+    assert_eq!(ts_afc(first_m2_audio), 0b01, "audio packet stays payload-only");
+    assert!(!ts_discontinuity(first_m2_audio), "payload audio packet does not carry discontinuity_indicator");
+    assert_eq!(ts_cc(first_m2_audio), (audio_cc_before + 1) & 0x0F, "audio CC continuous across switch");
+
+    let m1_last_pcr_90khz =
+        pkts[..splice_pat_pos].iter().rev().find_map(|p| decode_pcr_27mhz(p)).expect("m1 PCR") / 300;
+    let m1_max_ts = pkts[..splice_pat_pos]
+        .iter()
+        .filter(|p| matches!(ts_pid(p), SOLIS_PID | AUDIO_PID))
+        .filter_map(|p| ts_pes_pts_dts(p))
+        .flat_map(|(pts, dts)| std::iter::once(pts).chain(dts))
+        .max()
+        .expect("m1 PTS/DTS");
+    assert_eq!(m1_last_pcr_90khz, 100 * 90_000, "m1 PCR baseline");
+    assert_eq!(m1_max_ts, 100 * 90_000 + 9_000, "m1 max TS baseline");
+
+    let m2_pcr_90khz = decode_pcr_27mhz(pkts[first_korath]).expect("m2 PCR") / 300;
+    let (m2_video_presentation, m2_video_decode) = ts_pes_pts_dts(pkts[first_korath]).expect("m2 video PTS/DTS");
+    let m2_video_decode = m2_video_decode.expect("m2 video DTS");
+    let (m2_audio_pts, _) = ts_pes_pts_dts(first_m2_audio).expect("m2 audio PTS");
+
+    assert_eq!(m2_pcr_90khz, m1_max_ts + MIN_GAP_90KHZ, "m2 PCR rebased to exact frontier + 40 ms");
+    assert_eq!(m2_video_decode, m1_max_ts + MIN_GAP_90KHZ, "m2 video DTS rebased to exact frontier + 40 ms");
+    assert_eq!(m2_audio_pts, m1_max_ts + MIN_GAP_90KHZ + 4_500, "m2 audio PTS preserves +50 ms offset");
+    assert_eq!(m2_video_presentation, m1_max_ts + MIN_GAP_90KHZ + 9_000, "m2 video PTS preserves +100 ms offset");
+}
+
+#[tokio::test]
+async fn manual_switch_splices_ts_with_continuous_cc_markers_and_rebased_clocks() {
+    use futures::StreamExt;
+
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .origin_mode("solis", FakeOriginMode::TsStream(build_member_ts_with_clocks(SOLIS_PID, 100, 0, 0, 0)))
+        .origin_mode("korath", FakeOriginMode::TsStream(build_member_ts_with_clocks(KORATH_PID, 5, 3, 5, 9)))
+        .build()
+        .await;
+    disable_burst(&env);
+
+    let mut events = env.app_state.event_manager.get_event_channel();
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut collected = Vec::new();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(has_pid(&collected, SOLIS_PID) && has_pid(&collected, AUDIO_PID)) {
+            let chunk = body.next().await.expect("member 1 stream").expect("chunk");
+            collected.extend_from_slice(&chunk);
+        }
+    })
+    .await
+    .expect("initial member 1 data");
+
+    let streams = env.app_state.active_users.active_streams().await;
+    let stream = streams.first().expect("active stream");
+    let registry = Arc::clone(&env.app_state.failover_switch_registry);
+    let stream_uid = stream.uid;
+    let is_shared = stream.channel.shared;
+    let target_id = stream.channel.target_id;
+    let group_vid = stream.channel.group_virtual_id.unwrap_or(stream.channel.virtual_id);
+    let korath_vid = env.member_vid("korath");
+    let switch_task =
+        tokio::spawn(
+            async move { registry.switch_stream(stream_uid, is_shared, target_id, group_vid, korath_vid).await },
+        );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(chunk)) = body.next().await {
+            collected.extend_from_slice(&chunk);
+            let pkts: Vec<&[u8]> = collected.as_chunks::<188>().0.iter().map(<[u8; 188]>::as_slice).collect();
+            if let Some(k_pos) = pkts.iter().position(|p| ts_pid(p) == KORATH_PID) {
+                if pkts[k_pos + 1..].iter().any(|p| ts_pid(p) == AUDIO_PID && ts_afc(p) == 0b01) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("member 2 spliced data");
+
+    switch_task.await.expect("switch join").expect("manual switch ok");
+
+    let switched_event = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(EventMessage::FailoverGroupMemberSwitched { from_member_vid, to_member_vid, reason, .. }) =
+                events.recv().await
+            {
+                return (from_member_vid, to_member_vid, reason);
+            }
+        }
+    })
+    .await
+    .expect("manual switch event");
+    assert_eq!(switched_event, (env.member_vid("solis"), env.member_vid("korath"), SwitchReason::Manual));
+    assert_spliced_ts_output(&collected);
+}

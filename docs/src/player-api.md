@@ -2292,7 +2292,7 @@ Every frame is JSON text with a `type` tag. The first frame is always:
 | Event                      | Frame                                                                                                     |
 |:---------------------------|:----------------------------------------------------------------------------------------------------------|
 | `stream_ended`             | `{"type":"stream_ended","uid":104,"virtual_id":1042,"reason":"kicked"}`                                   |
-| `failover_member_switched` | `{"type":"failover_member_switched","group_virtual_id":9001,"from_member_vid":2001,"to_member_vid":2002}` |
+| `failover_member_switched` | `{"type":"failover_member_switched","group_virtual_id":9001,"from_member_vid":2001,"to_member_vid":2002,"reason":"manual"}` |
 | `recording_finished`       | `{"type":"recording_finished","id":"3f6a1e0c-...","state":"completed"}`                                   |
 | `connection_denied`        | `{"type":"connection_denied","max_connections":2}`                                                        |
 | `progress_changed`         | `{"type":"progress_changed","kind":"movie","item_id":20,"position_secs":90,...}`                          |
@@ -2303,7 +2303,8 @@ Every frame is JSON text with a `type` tag. The first frame is always:
 - `stream_ended`: one of the caller's streams ended; `reason` is `kicked` (replaced by another device), `preempted`
   (higher priority or capacity), or `stopped` (the caller ended it with `DELETE /api/v1/me/streams/{uid}`).
 - `failover_member_switched`: an own active stream on a failover group moved to another member. Only target virtual ids
-  are sent. Requires `source_switch`.
+  are sent, together with `reason` (`upstream_error`, `upstream_eof`, `stall`, `underrun`, or `manual`). Requires
+  `source_switch`.
 - `progress_changed`: a watch position of the user was stored, by any device. The frame holds the record as in
   `GET /api/v1/me/progress/{kind}/{item_id}`. Requires `watch_progress`.
 - `progress_removed`: a watch position was removed, by a device or because the limits dropped it. Without `kind` and `item_id` all of them were. Requires
