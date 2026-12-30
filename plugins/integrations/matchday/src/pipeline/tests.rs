@@ -2469,3 +2469,153 @@ fn a_corrected_stream_survives_a_new_name_and_the_filter() {
     let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
     assert_eq!(result.channels.len(), 1, "the user's choice holds whatever the name is");
 }
+
+#[test]
+fn an_excluded_held_stream_renamed_after_pruning_queues_one_follow_up_and_stops_after_release() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings(r#""auto_update":true"#);
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("10", &game)]).expect("pass 1 succeeds");
+    let first_jobs = mock::job_requests().len();
+    assert_eq!(reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds").channels.len(), 1);
+
+    // Move the slot to an excluded group while keeping its name: its report row is pruned,
+    // but the channel still retains the member.
+    let mut excluded_same = slot("10", &game);
+    excluded_same.group = "Movies".to_string();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[excluded_same]).expect("pass 2 succeeds");
+    let jobs_after_exclude = mock::job_requests().len();
+    assert_eq!(reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds").channels.len(), 1);
+    assert_eq!(crate::pipeline::loaded::inventory_len("Provider A"), 0, "excluded rows do not count as listed");
+
+    // Now rename the still-excluded slot: follow-up must queue one update so reconcile releases it.
+    let mut excluded_renamed = slot("10", "USC vs. Wisconsin");
+    excluded_renamed.group = "Movies".to_string();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(3, 0, 1), std::slice::from_ref(&excluded_renamed))
+        .expect("pass 3 succeeds");
+    assert_eq!(
+        mock::job_requests().len(),
+        jobs_after_exclude + 1,
+        "renaming the excluded held stream queues a rebuild"
+    );
+    assert!(first_jobs >= 1);
+    assert!(reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds").channels.is_empty());
+
+    // After release, another identical pass must not queue a second update.
+    let jobs_after_release = mock::job_requests().len();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(4, 0, 1), &[excluded_renamed]).expect("pass 4 succeeds");
+    assert_eq!(mock::job_requests().len(), jobs_after_release, "no extra update queues after release");
+}
+
+#[test]
+fn a_repeatedly_renamed_stream_does_not_starve_an_unchanged_stream() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let mut examined_1 = 0usize;
+    for pass in 1_u64..=6 {
+        let streams = [slot("10", &format!("Rotating Feed {pass}")), slot("11", "Stable Feed")];
+        on_playlist_loaded_batch_with_limits(
+            &settings,
+            "Provider A",
+            batch(pass, 0, 1),
+            &streams,
+            1,
+            4,
+            INVENTORY_BUDGET_SECS,
+        )
+        .expect("the hook succeeds");
+        let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+        if report.streams.iter().any(|row| row.stream_key == "11" && row.last_pass == pass) {
+            examined_1 += 1;
+        }
+    }
+    assert!(examined_1 >= 2, "stream 11 must make progress across passes, got {examined_1}");
+}
+
+#[test]
+fn an_interleaved_batch_advances_the_unchanged_cursor() {
+    use crate::pipeline::loaded::cursor_key;
+
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let before: Vec<Channel> = (0..8).map(|i| slot(&format!("{}", 10 + i), &format!("Feed {i}"))).collect();
+    on_playlist_loaded(&settings, "Provider A", &before).expect("pass 1 succeeds");
+
+    // Rename the first 6 streams and keep the last 2 unchanged; with max_streams=4,
+    // the 3:1 interleave examines 3 renamed + 1 unchanged (index 6), so cursor advances to 7.
+    let mut after = before.clone();
+    for (i, channel) in after.iter_mut().take(6).enumerate() {
+        channel.name = format!("Renamed {i}");
+    }
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(2, 0, 1), &after, 4, 4, INVENTORY_BUDGET_SECS)
+        .expect("pass 2 succeeds");
+    assert_eq!(
+        serde_json::from_slice::<usize>(&mock::kv_snapshot()[&cursor_key("Provider A", 0)]).expect("the cursor reads"),
+        7,
+        "cursor must advance past the examined unchanged stream"
+    );
+}
+
+#[test]
+fn a_released_channel_frees_its_number_while_a_moved_live_event_keeps_it() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("10", &game)]).expect("the hook succeeds");
+    let first = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(first.channels.len(), 1);
+    let number = first.channels[0].value.chno;
+
+    // Moving to a new slot keeps the sticky channel number.
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[slot("10", "Other"), slot("12", &game)])
+        .expect("the hook succeeds");
+    let moved = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(moved.channels.len(), 1);
+    assert_eq!(moved.channels[0].value.url, "https://provider.example/12.ts");
+    assert_eq!(moved.channels[0].value.chno, number, "a moved live event keeps its number");
+
+    // Releasing the only slot removes the channel cleanly without a spurious warning.
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    on_playlist_loaded(&settings, "Provider A", &[slot("10", &game)]).expect("the hook succeeds");
+    let _ = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[slot("10", "Other Event")])
+        .expect("the hook succeeds");
+    let released = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert!(released.channels.is_empty());
+    assert!(
+        mock::logs().iter().all(|line| !line.message.contains("has no stream left to play")),
+        "releasing a channel should not log a missing-stream warning: {:?}",
+        mock::logs()
+    );
+    let state = crate::state::plans::load("target", "Main TV").expect("the plan reads").expect("the plan exists");
+    assert!(state.channels.is_empty(), "the released channel leaves the stored plan");
+}
+
+#[test]
+fn an_excluded_id_less_held_stream_is_recorded_under_its_name_key() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW - 1800);
+    let settings = base_settings("");
+    let game = format!("{AWAY} at {HOME}");
+    on_playlist_loaded(&settings, "Provider A", &[slot("", &game)]).expect("the hook succeeds");
+    assert_eq!(reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds").channels.len(), 1);
+
+    let mut excluded = slot("", &game);
+    excluded.group = "Movies".to_string();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &[excluded]).expect("the hook succeeds");
+    let stored = inventory::load("Provider A").expect("the inventory reads").expect("the inventory exists");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].stream_key, format!("name:{game}"));
+    assert!(stored[0].excluded, "the excluded id-less held stream must be recorded under its name key");
+}

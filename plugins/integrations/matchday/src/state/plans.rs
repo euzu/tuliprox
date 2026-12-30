@@ -11,15 +11,39 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use tuliprox_plugin_sdk::prelude::*;
 
-/// The stream keys of `input` that any stored plan holds.
-pub fn held_streams(input: &str) -> Result<BTreeSet<String>, String> {
-    let mut held = BTreeSet::new();
+/// A stream of one input that a stored plan channel holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldMember {
+    pub event_id: String,
+    pub stream_key: String,
+    pub name: String,
+    pub url: String,
+}
+
+/// Every member of `input` that any stored plan holds.
+pub fn held_members(input: &str) -> Result<Vec<HeldMember>, String> {
+    let mut held = Vec::new();
     for binding in bindings()? {
         let Some(state) = load(&binding.kind, &binding.name)? else { continue };
-        let members = state.channels.into_iter().flat_map(|channel| channel.members);
-        held.extend(members.filter(|member| member.input == input).map(|member| member.stream_key));
+        for channel in state.channels {
+            for member in channel.members {
+                if member.input == input {
+                    held.push(HeldMember {
+                        event_id: channel.event_id.clone(),
+                        stream_key: member.stream_key,
+                        name: member.name,
+                        url: member.url,
+                    });
+                }
+            }
+        }
     }
     Ok(held)
+}
+
+/// The stream keys of `input` that any stored plan holds.
+pub fn held_streams(input: &str) -> Result<BTreeSet<String>, String> {
+    Ok(held_members(input)?.into_iter().map(|member| member.stream_key).collect())
 }
 
 /// One stream a channel held.
