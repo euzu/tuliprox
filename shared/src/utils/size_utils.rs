@@ -30,20 +30,25 @@ pub fn parse_size_base_2(size_str: &str) -> Result<u64, String> {
 }
 
 pub fn human_readable_byte_size(bytes: u64) -> String {
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    #[allow(clippy::cast_precision_loss)]
-    let mut size = bytes as f64;
-    let mut unit = units[0];
+    human_readable(bytes, 1024.0, &["B", "KB", "MB", "GB", "TB"])
+}
 
-    for next_unit in units.iter().skip(1) {
-        if size < 1024.0 {
-            break;
-        }
-        size /= 1024.0;
-        unit = next_unit;
+/// Formats `value` with two decimals in the largest unit it reaches.
+///
+/// A value just below a unit boundary (e.g. 1 MiB - 1 byte) would round to
+/// "1024.00 KB" at two decimals, so promote it to the next unit whenever
+/// the rounded display would reach the base.
+fn human_readable(value: u64, base: f64, units: &[&str]) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let mut size = value as f64;
+    let mut unit_index = 0;
+
+    while unit_index + 1 < units.len() && size >= base - 0.005 {
+        size /= base;
+        unit_index += 1;
     }
 
-    format!("{size:.2} {unit}")
+    format!("{size:.2} {}", units[unit_index])
 }
 
 pub fn parse_to_kbps(input: &str) -> Result<u64, String> {
@@ -90,25 +95,24 @@ fn join_unit_names(units: &[(&str, u64, u64)]) -> String {
     result
 }
 
-pub fn human_readable_kbps(kbps: u64) -> String {
-    let units = ["kbps", "Mbps", "Gbps", "Tbps"];
-    let mut speed = kbps as f64;
-    let mut unit = units[0];
-
-    for next_unit in units.iter().skip(1) {
-        if speed < 1000.0 {
-            break;
-        }
-        speed /= 1000.0;
-        unit = next_unit;
-    }
-
-    format!("{speed:.2} {unit}")
-}
+pub fn human_readable_kbps(kbps: u64) -> String { human_readable(kbps, 1000.0, &["kbps", "Mbps", "Gbps", "Tbps"]) }
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::{parse_size_base_2, parse_to_kbps};
+    use crate::utils::{human_readable_byte_size, human_readable_kbps, parse_size_base_2, parse_to_kbps};
+
+    #[test]
+    fn human_readable_promotes_when_rounding_reaches_next_unit() {
+        // Just below 1 MiB / 1 Gbps: formatting with two decimals would
+        // otherwise print "1024.00 KB" / "1000.00 Mbps".
+        assert_eq!(human_readable_byte_size(1_048_575), "1.00 MB");
+        assert_eq!(human_readable_byte_size(1_073_741_823), "1.00 GB");
+        assert_eq!(human_readable_kbps(999_999), "1.00 Gbps");
+        // Values that do not round up to the next unit keep their unit.
+        assert_eq!(human_readable_byte_size(1_048_576), "1.00 MB");
+        assert_eq!(human_readable_byte_size(1023), "1023.00 B");
+        assert_eq!(human_readable_kbps(999_994), "999.99 Mbps");
+    }
 
     #[test]
     fn test_parse_kpbs() {
