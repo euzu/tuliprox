@@ -677,6 +677,7 @@ fn a_rescheduled_event_moved_later_keeps_its_channel_with_the_new_delete_time() 
         event_id: "e1".to_string(),
         number: Some(101),
         locked: true,
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:old".to_string() }],
         create_at_unix: Some(NOW - 3600),
         end_at_unix: Some(NOW + 3600),
         delete_at_unix: Some(NOW - 60),
@@ -763,6 +764,7 @@ fn an_armed_relayout_regrids_sticky_numbers_on_the_next_run() {
         event_id: "e1".to_string(),
         number: Some(105),
         locked: true,
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:old".to_string() }],
         ..PreviousChannel::default()
     }];
 

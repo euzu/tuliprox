@@ -54,6 +54,9 @@
   marketplace sources. A secret that an earlier save already wrote in plain text stays plain: replace it by its
   `${env:VAR}` reference by hand, and rotate it if it was shared.
 
+- **Matchday lets go of a stream that carries another event.** Providers reuse a slot, with the same stream id, for the
+  next event. A channel whose event lost its stream kept the slot and showed whatever the provider put there. It now
+  keeps a stream only under the name that matched, and a pass that runs out of time examines renamed streams first.
 - **Matchday finds international cricket again.** `cricket-test`, `cricket-odi` and `cricket-t20i` answered http 404,
   because ESPN has no league for a whole class. The task now reads the current tours and collects their matches. A Test
   keeps its channel over all its days, and a stream that states a later day of a Test matches it.

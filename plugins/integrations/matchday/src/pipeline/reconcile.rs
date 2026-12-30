@@ -20,7 +20,7 @@ use crate::{
     cache,
     lifecycle::{
         identity::base_event_id, plan_channels, KeywordSet, LifecycleInput, LifecyclePlan, MatchedStream,
-        PlannedChannel, PreviousChannel, StreamMatchType,
+        PlannedChannel, PreviousChannel, PreviousMember, StreamMatchType,
     },
     logos,
     matching::{
@@ -84,6 +84,63 @@ fn lookup_stream<'a>(
     stream_key: &str,
 ) -> Option<&'a InventoryStream> {
     inventories.get(input_name).and_then(|inventory| inventory.get(stream_key))
+}
+
+/// Whether a stream a channel held may still carry the channel's event.
+///
+/// A provider reuses its slots: the stream id stays while the event in the name
+/// changes. A held stream under another name is another event unless this run
+/// matched it again. A stream the provider no longer lists keeps its place.
+fn still_carries_event(
+    inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    member: &StoredMember,
+) -> bool {
+    lookup_stream(inventories, &member.input, &member.stream_key).is_none_or(|current| current.name == member.name)
+}
+
+/// The previous channels with only the members that may still carry their event
+/// and were not ignored or pinned to another event by the user.
+///
+/// A stream that this run matched to the event again, or that the user pinned to
+/// it, keeps its place in the order whatever its name is now.
+fn previous_channels(
+    state: &PlanState,
+    inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    streams: &[MatchedStream],
+    corrections: &user::Corrections,
+) -> Vec<PreviousChannel> {
+    let matched: BTreeSet<(&str, &str, &str)> = streams
+        .iter()
+        .map(|stream| (stream.input_name.as_str(), stream.stream_key.as_str(), stream.event_id.as_str()))
+        .collect();
+    state
+        .channels
+        .iter()
+        .map(|channel| {
+            let events = [channel.event_id.as_str(), base_event_id(&channel.event_id)];
+            let mut previous = channel.to_previous();
+            previous.members = channel
+                .members
+                .iter()
+                .filter(|member| {
+                    let (input, key) = (member.input.as_str(), member.stream_key.as_str());
+                    let correction = corrections.get(input, key);
+                    if correction.is_some_and(|target| !events.contains(&target)) {
+                        return false;
+                    }
+                    let keep = correction.is_some()
+                        || still_carries_event(inventories, member)
+                        || events.iter().any(|event| matched.contains(&(input, key, *event)));
+                    if !keep {
+                        debug!("channel `{}` lets go of stream `{key}`: its name changed", channel.id);
+                    }
+                    keep
+                })
+                .map(|member| PreviousMember { input: member.input.clone(), stream_key: member.stream_key.clone() })
+                .collect();
+            previous
+        })
+        .collect()
 }
 
 fn resolve_members(
@@ -316,21 +373,6 @@ fn linear_streams(
     Ok(pinned)
 }
 
-/// The previous channels without members the user ignored or pinned to another
-/// event. A running game keeps its other members.
-fn without_corrected(state: &PlanState, corrections: &user::Corrections) -> Vec<PreviousChannel> {
-    let mut channels = state.previous();
-    for channel in &mut channels {
-        let event_id = channel.event_id.as_str();
-        channel.members.retain(|member| {
-            corrections
-                .get(&member.input, &member.stream_key)
-                .is_none_or(|target| target == event_id || target == base_event_id(event_id))
-        });
-    }
-    channels
-}
-
 /// The `reconcile` body.
 pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<ManagedChannelResult, String> {
     let hook_started = clock::now_unix();
@@ -409,6 +451,14 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
                 debug!("`{input}`: match result for stream `{}` has no inventory entry", record.stream_key);
                 continue;
             };
+            // The row describes the name it was made for. Only a correction holds for
+            // the stream whatever it is called.
+            if (item.excluded || item.name != record.stream_name)
+                && corrections.get(input, &record.stream_key).is_none()
+            {
+                debug!("`{input}`: stream `{}` changed since it was matched; skipping it", record.stream_key);
+                continue;
+            }
             let event = all_events.get(&event_id);
             let mut feed_side = record.feed_side;
             if live_correction {
@@ -468,10 +518,14 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
         streams.extend(linear_streams(settings, name, &inventories, &corrections, &all_events, hook_started)?);
     }
 
+    let previous_plan = previous
+        .as_ref()
+        .map(|state| previous_channels(state, &inventories, &streams, &corrections))
+        .unwrap_or_default();
     let input_state = LifecycleInput {
         streams,
         events: all_events,
-        previous: previous.as_ref().map(|state| without_corrected(state, &corrections)).unwrap_or_default(),
+        previous: previous_plan,
         occupied_numbers: BTreeSet::new(),
         now_unix: now,
         last_reset_unix: previous.as_ref().and_then(|state| state.last_reset_unix),
@@ -609,6 +663,7 @@ mod tests {
             input: input.to_string(),
             epg_id: String::new(),
             last_pass: 1,
+            excluded: false,
         }
     }
 
@@ -688,6 +743,7 @@ mod tests {
             input: input.to_string(),
             epg_id: String::new(),
             last_pass: 1,
+            excluded: false,
         };
         let mut inventories: BTreeMap<String, BTreeMap<String, InventoryStream>> = BTreeMap::new();
         inventories.entry("Provider A".to_string()).or_default().extend([

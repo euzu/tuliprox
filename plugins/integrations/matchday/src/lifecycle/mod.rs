@@ -953,6 +953,14 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             });
             continue;
         }
+        if channel.members.is_empty() {
+            removals.push(RemovedChannel {
+                id: channel.id.clone(),
+                number: channel.number,
+                reason: RemovalReason::NoLongerMatched,
+            });
+            continue;
+        }
         let start = timing::segment_start_unix(event, segment.as_deref()).unwrap_or(event.start_unix);
         planned.push(PlannedChannel {
             id: channel.id.clone(),

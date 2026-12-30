@@ -108,6 +108,8 @@ channel per event with a pregame, event and postgame guide.
   renders names, groups and logos through the templates, renders the event
   programme and the pregame/postgame filler, and returns the channels and
   programmes. The plan is stored per binding for sticky numbers and keep-alive.
+  A stream whose name changed is let go unless it matches the event again,
+  because providers reuse a slot for the next event.
 - **Team channels**: one guide channel per configured team, with its schedule
   rendered through a team template (the team's point of view, `.next` and
   `.last` games) and pregame, postgame, idle and offseason filler. A `managed`

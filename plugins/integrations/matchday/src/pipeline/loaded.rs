@@ -41,7 +41,7 @@ use crate::{
         match_cache,
         matches::{self, MatchCategory, MatchReport, StreamMatch},
         passes::{self, PassState},
-        registry, user,
+        plans, registry, user,
     },
     time, Settings,
 };
@@ -65,16 +65,21 @@ const MAX_GUIDE_ID_LEN: usize = 256;
 /// The live channels of the configured groups in one batch, within the scan
 /// budget. The cheap checks run first: the item type, then the group regex, then
 /// the stream-name regex.
+///
+/// A stream in `held` plays in a channel. When the source no longer lists it, it
+/// is recorded as excluded, so the reconciler sees the name it carries now.
+#[allow(clippy::too_many_arguments)]
 fn collect_inventory(
     source: &SourceSettings,
     input: &str,
     channels: &[Channel],
+    held: &BTreeSet<String>,
     started: i64,
     pass: u64,
     scan_budget_secs: i64,
 ) -> (Vec<InventoryStream>, bool, bool) {
-    let mut streams = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut streams: Vec<InventoryStream> = Vec::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut truncated = false;
     let mut stopped = false;
     for (index, channel) in channels.iter().enumerate() {
@@ -90,19 +95,26 @@ fn collect_inventory(
         // not apply to it. Without a guide id there is nothing to match.
         let epg_id = channel.epg_id.as_deref().map(str::trim).unwrap_or_default();
         let linear = (1..=MAX_GUIDE_ID_LEN).contains(&epg_id.len()) && source.is_linear(&channel.name);
-        if !linear && (!source.allows_group(&channel.group) || !source.allows_name(&channel.name)) {
+        let excluded = !linear && (!source.allows_group(&channel.group) || !source.allows_name(&channel.name));
+        if excluded && held.is_empty() {
             continue;
         }
-        let provider_stream_id = channel.input_stream_id.trim().to_string();
+        let provider_stream_id = channel.input_stream_id.trim();
         let stream_key = if provider_stream_id.is_empty() {
             format!("name:{}", channel.name.trim())
         } else {
-            provider_stream_id.clone()
+            provider_stream_id.to_string()
         };
-        if !seen.insert(stream_key.clone()) {
+        if excluded && !held.contains(&stream_key) {
             continue;
         }
-        streams.push(InventoryStream {
+        let provider_stream_id = provider_stream_id.to_string();
+        // A provider can list one id twice. A copy the source lists wins over one it filters.
+        let known = seen.get(&stream_key).copied();
+        if known.is_some_and(|position| excluded || !streams[position].excluded) {
+            continue;
+        }
+        let stream = InventoryStream {
             stream_key,
             name: channel.name.trim().to_string(),
             group: channel.group.trim().to_string(),
@@ -111,7 +123,14 @@ fn collect_inventory(
             input: input.to_string(),
             epg_id: if linear { epg_id.to_string() } else { String::new() },
             last_pass: pass,
-        });
+            excluded,
+        };
+        if let Some(position) = known {
+            streams[position] = stream;
+            continue;
+        }
+        seen.insert(stream.stream_key.clone(), streams.len());
+        streams.push(stream);
         if streams.len() >= MAX_INVENTORY_STREAMS {
             truncated = true;
             break;
@@ -132,6 +151,10 @@ fn merge_inventory(input: &str, batch: &[InventoryStream], pass: u64) -> Result<
         .map(|stream| (stream.stream_key.clone(), stream))
         .collect();
     for stream in batch {
+        let listed = |known: &InventoryStream| known.last_pass == pass && !known.excluded;
+        if stream.excluded && merged.get(&stream.stream_key).is_some_and(listed) {
+            continue;
+        }
         let mut record = stream.clone();
         record.last_pass = pass;
         merged.insert(record.stream_key.clone(), record);
@@ -334,11 +357,76 @@ struct BatchRun {
     budget_secs: i64,
 }
 
+/// How many renamed streams may run ahead of the next unchanged stream in one batch.
+const PRIORITY_STREAK: usize = 3;
+
+/// Builds the match order for one batch and returns `(order, unchanged)`.
+///
+/// Streams whose name changed since their row was written go ahead of unchanged
+/// streams so a cut pass releases renamed slots first. To keep repeated renames
+/// from starving unchanged streams, a renamed stream whose previous row is newer
+/// than the oldest unchanged stream waits behind unchanged streams, and
+/// first-time renames are interleaved with unchanged streams.
+fn match_order(
+    inventory: &[InventoryStream],
+    merged: &BTreeMap<String, StreamMatch>,
+    start: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let total = inventory.len();
+    let mut unchanged = Vec::new();
+    let mut changed = Vec::new();
+    for step in 0..total {
+        let index = (start + step) % total;
+        let stream = &inventory[index];
+        if merged.get(&stream.stream_key).is_some_and(|record| record.stream_name == stream.name) {
+            unchanged.push(index);
+        } else {
+            changed.push(index);
+        }
+    }
+    let Some(min_unchanged_pass) = unchanged
+        .iter()
+        .filter_map(|index| merged.get(&inventory[*index].stream_key).map(|record| record.last_pass))
+        .min()
+    else {
+        return (changed, unchanged);
+    };
+    let (priority_changed, repeat_changed): (Vec<usize>, Vec<usize>) = changed.into_iter().partition(|index| {
+        let previous_pass = merged.get(&inventory[*index].stream_key).map_or(0, |record| record.last_pass);
+        previous_pass <= min_unchanged_pass
+    });
+    let mut order = Vec::with_capacity(total);
+    let mut changed_iter = priority_changed.into_iter();
+    let mut unchanged_iter = unchanged.iter().copied();
+    loop {
+        let mut pushed = false;
+        for _ in 0..PRIORITY_STREAK {
+            if let Some(index) = changed_iter.next() {
+                order.push(index);
+                pushed = true;
+            } else {
+                break;
+            }
+        }
+        if let Some(index) = unchanged_iter.next() {
+            order.push(index);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    order.extend(repeat_changed);
+    (order, unchanged)
+}
+
 /// Matches the streams of one batch starting at the batch's rotation cursor and
 /// returns the merged report.
 ///
-/// At most `max_streams` streams and `budget_secs` seconds counted from hook
-/// entry are examined; the cursor then continues where this call stopped and
+/// Streams whose name changed since their row was written go first, interleaved
+/// so repeated renames cannot starve unchanged streams. At most
+/// `max_streams` streams and `budget_secs` seconds counted from hook entry are
+/// examined; the cursor then continues where this call stopped and
 /// wraps. Rows this call did not examine are kept from the stored report; when
 /// this call completes the pass, a row is kept only while its stream belongs to
 /// the pass's inventory (`pass_keys`), so a stream the pass did not examine and
@@ -398,10 +486,17 @@ fn match_batch(
 
     let total = inventory.len();
     let start = if total == 0 { 0 } else { load_cursor(input, run.batch_index) % total };
+    let previous = matches::load(input)?.unwrap_or_default();
+    let mut merged: BTreeMap<String, StreamMatch> =
+        previous.streams.into_iter().map(|record| (record.stream_key.clone(), record)).collect();
+    // A provider slot keeps its id while the event in its name changes. Renamed
+    // streams go ahead of unchanged ones, with fairness so repeated renames
+    // cannot starve unchanged streams.
+    let (order, unchanged) = match_order(inventory, &merged, start);
     let mut records = Vec::new();
     let mut examined = 0usize;
     let mut extra_events: Option<BTreeMap<String, crate::model::Event>> = None;
-    for step in 0..total {
+    for index in &order {
         // A 3 s match budget with a whole-second clock still gives at least two
         // seconds of matching, so the inclusive comparison is safe here.
         if examined >= run.max_streams || clock::now_unix().saturating_sub(run.started) >= run.budget_secs {
@@ -411,7 +506,7 @@ fn match_batch(
             );
             break;
         }
-        let stream = &inventory[(start + step) % total];
+        let stream = &inventory[*index];
         let (outcomes, classified) =
             matcher.match_stream_classified(state::stream_id(&stream.stream_key), &stream.name, today);
         let pinned_events = match corrections.get(input, &stream.stream_key) {
@@ -449,12 +544,17 @@ fn match_batch(
     // key alone keeps the rotation of an earlier batch of the pass: the batches
     // are different slices of the input, so one cursor cannot serve them all.
     if examined < total {
-        store_cursor(input, run.batch_index, (start + examined) % total)?;
+        let examined_slice = &order[..examined];
+        let next = unchanged
+            .iter()
+            .copied()
+            .find(|index| !examined_slice.contains(index))
+            .or_else(|| order.get(examined).copied());
+        if let Some(next) = next {
+            store_cursor(input, run.batch_index, next)?;
+        }
     }
 
-    let previous = matches::load(input)?.unwrap_or_default();
-    let mut merged: BTreeMap<String, StreamMatch> =
-        previous.streams.into_iter().map(|record| (record.stream_key.clone(), record)).collect();
     for record in records {
         merged.insert(record.stream_key.clone(), record);
     }
@@ -505,8 +605,15 @@ pub fn on_playlist_loaded_batch_with_limits(
         warn!("`{input}`: the host reported a pass without calls; nothing is loaded");
         return Ok(Vec::new());
     }
-    let (batch_inventory, truncated, stopped) =
-        collect_inventory(&source, input, channels, started, batch.pass, scan_budget_secs);
+    let (batch_inventory, truncated, stopped) = collect_inventory(
+        &source,
+        input,
+        channels,
+        &plans::held_streams(input)?,
+        started,
+        batch.pass,
+        scan_budget_secs,
+    );
     if truncated {
         warn!("`{input}`: more than {MAX_INVENTORY_STREAMS} live streams match the source; the batch is cut");
     }
@@ -548,11 +655,11 @@ pub fn on_playlist_loaded_batch_with_limits(
     // names of linear channels are not matched, so they have no row.
     let pass_keys: BTreeSet<String> = merged
         .iter()
-        .filter(|stream| stream.last_pass == batch.pass && stream.epg_id.is_empty())
+        .filter(|stream| stream.last_pass == batch.pass && stream.epg_id.is_empty() && !stream.excluded)
         .map(|stream| stream.stream_key.clone())
         .collect();
     let named_streams: Vec<InventoryStream> =
-        batch_inventory.into_iter().filter(|stream| stream.epg_id.is_empty()).collect();
+        batch_inventory.into_iter().filter(|stream| stream.epg_id.is_empty() && !stream.excluded).collect();
     let now = clock::now_unix();
     let run = BatchRun {
         generation: state.generation,
@@ -600,7 +707,9 @@ pub fn on_playlist_loaded(
 
 /// The number of streams a source's inventory holds.
 #[must_use]
-pub fn inventory_len(input: &str) -> usize { inventory::load(input).ok().flatten().map_or(0, |streams| streams.len()) }
+pub fn inventory_len(input: &str) -> usize {
+    inventory::load(input).ok().flatten().map_or(0, |streams| streams.iter().filter(|stream| !stream.excluded).count())
+}
 
 #[cfg(test)]
 mod inventory_tests {
