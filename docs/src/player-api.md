@@ -2289,16 +2289,16 @@ Every frame is JSON text with a `type` tag. The first frame is always:
 {"type":"connected","server_time":1763678400}
 ```
 
-| Event                      | Frame                                                                                                     |
-|:---------------------------|:----------------------------------------------------------------------------------------------------------|
-| `stream_ended`             | `{"type":"stream_ended","uid":104,"virtual_id":1042,"reason":"kicked"}`                                   |
+| Event                      | Frame                                                                                                                       |
+|:---------------------------|:----------------------------------------------------------------------------------------------------------------------------|
+| `stream_ended`             | `{"type":"stream_ended","uid":104,"virtual_id":1042,"reason":"kicked"}`                                                     |
 | `failover_member_switched` | `{"type":"failover_member_switched","group_virtual_id":9001,"from_member_vid":2001,"to_member_vid":2002,"reason":"manual"}` |
-| `recording_finished`       | `{"type":"recording_finished","id":"3f6a1e0c-...","state":"completed"}`                                   |
-| `connection_denied`        | `{"type":"connection_denied","max_connections":2}`                                                        |
-| `progress_changed`         | `{"type":"progress_changed","kind":"movie","item_id":20,"position_secs":90,...}`                          |
-| `progress_removed`         | `{"type":"progress_removed","kind":"movie","item_id":20}`                                                 |
-| `resync_required`          | `{"type":"resync_required"}`                                                                              |
-| `error`                    | `{"type":"error","code":"unauthorized"}`                                                                  |
+| `recording_finished`       | `{"type":"recording_finished","id":"3f6a1e0c-...","state":"completed"}`                                                     |
+| `connection_denied`        | `{"type":"connection_denied","max_connections":2}`                                                                          |
+| `progress_changed`         | `{"type":"progress_changed","kind":"movie","item_id":20,"position_secs":90,...}`                                            |
+| `progress_removed`         | `{"type":"progress_removed","kind":"movie","item_id":20}`                                                                   |
+| `resync_required`          | `{"type":"resync_required"}`                                                                                                |
+| `error`                    | `{"type":"error","code":"unauthorized"}`                                                                                    |
 
 - `stream_ended`: one of the caller's streams ended; `reason` is `kicked` (replaced by another device), `preempted`
   (higher priority or capacity), or `stopped` (the caller ended it with `DELETE /api/v1/me/streams/{uid}`).

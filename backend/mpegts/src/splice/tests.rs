@@ -1373,3 +1373,256 @@ fn scrambled_and_non_pes_stream_id_packets_are_not_rewritten() {
     assert_eq!(out[3][s_pes + 9..s_pes + 14], scrambled_pts[..], "TS-scrambled packet PTS is not rewritten");
     assert_eq!(out[4][n_pes + 9..n_pes + 14], non_pes_pts[..], "stream_id < 0xBC is not rewritten");
 }
+
+fn pes_pts_header(stream_id: u8, pts_90khz: u64) -> Vec<u8> {
+    let mut pts_bytes = crate::transport_stream_buffer::encode_timestamp(pts_90khz);
+    pts_bytes[0] = (pts_bytes[0] & 0x0F) | 0x20;
+    let mut header = vec![0x00, 0x00, 0x01, stream_id, 0x00, 0x00, 0x80, 0x80, 0x05];
+    header.extend_from_slice(&pts_bytes);
+    header
+}
+
+fn pes_pts_dts_header(stream_id: u8, pts_90khz: u64, dts_90khz: u64) -> Vec<u8> {
+    let mut pts_bytes = crate::transport_stream_buffer::encode_timestamp(pts_90khz);
+    pts_bytes[0] = (pts_bytes[0] & 0x0F) | 0x30;
+    let mut dts_bytes = crate::transport_stream_buffer::encode_timestamp(dts_90khz);
+    dts_bytes[0] = (dts_bytes[0] & 0x0F) | 0x10;
+    let mut header = vec![0x00, 0x00, 0x01, stream_id, 0x00, 0x00, 0x80, 0xC0, 0x0A];
+    header.extend_from_slice(&pts_bytes);
+    header.extend_from_slice(&dts_bytes);
+    header
+}
+
+fn split_pes_two_packets_with_flags(pid: u16, af_flags: u8, header: &[u8], split_at: usize) -> (Vec<u8>, Vec<u8>) {
+    let (head, tail) = header.split_at(split_at);
+    let mut cont_payload = tail.to_vec();
+    cont_payload.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    (ts(pid, true, Some(af_flags), head), ts(pid, false, None, &cont_payload))
+}
+
+fn split_pes_two_packets(pid: u16, header: &[u8], split_at: usize) -> (Vec<u8>, Vec<u8>) {
+    split_pes_two_packets_with_flags(pid, 0x00, header, split_at)
+}
+
+fn no_ts_video_rap() -> Vec<u8> {
+    ts(VIDEO_PID, true, Some(0x40), &[0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00])
+}
+
+fn payload_slice(packet: &[u8]) -> &[u8] {
+    let offset = if packet[3] & 0x20 != 0 { 5 + usize::from(packet[4]) } else { 4 };
+    &packet[offset..]
+}
+
+fn decode_split_pts(pkt1: &[u8], pkt2: &[u8]) -> u64 {
+    let mut bytes = payload_slice(pkt1).to_vec();
+    bytes.extend_from_slice(payload_slice(pkt2));
+    assert_eq!(bytes[9] >> 4, 0x02, "PTS-only prefix nibble preserved");
+    assert_eq!(bytes[9] & 1, 1);
+    assert_eq!(bytes[11] & 1, 1);
+    assert_eq!(bytes[13] & 1, 1);
+    crate::transport_stream_buffer::decode_timestamp(&bytes[9..14])
+}
+
+fn decode_split_pts_dts(pkt1: &[u8], pkt2: &[u8]) -> (u64, u64) {
+    let mut bytes = payload_slice(pkt1).to_vec();
+    bytes.extend_from_slice(payload_slice(pkt2));
+    assert_eq!(bytes[9] >> 4, 0x03, "PTS prefix nibble preserved");
+    assert_eq!(bytes[14] >> 4, 0x01, "DTS prefix nibble preserved");
+    assert_eq!(bytes[9] & 1, 1);
+    assert_eq!(bytes[11] & 1, 1);
+    assert_eq!(bytes[13] & 1, 1);
+    assert_eq!(bytes[14] & 1, 1);
+    assert_eq!(bytes[16] & 1, 1);
+    assert_eq!(bytes[18] & 1, 1);
+    (
+        crate::transport_stream_buffer::decode_timestamp(&bytes[9..14]),
+        crate::transport_stream_buffer::decode_timestamp(&bytes[14..19]),
+    )
+}
+
+#[test]
+fn split_audio_pes_header_in_single_push_is_rebased() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), Some(8_996_400 * 300), &[&h264(5)]),
+            pes_with_pts_dts(AUDIO_PID, false, false, 8_998_200, None, None, &[]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let (audio_p1, audio_p2) = split_pes_two_packets(AUDIO_PID, &pes_pts_header(0xC0, 448_200), 11);
+    let input = [
+        pat(0),
+        video_pmt(0),
+        pes_with_pts_dts(VIDEO_PID, true, false, 450_000, Some(446_400), Some(446_400 * 300), &[&h264(5)]),
+        audio_p1,
+        audio_p2,
+    ];
+    let out = emitted(aligner.push(join(&input), now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 5);
+    assert_eq!(decode_pes_pts_dts(out[2]), Some((9_007_200, Some(9_003_600))));
+    assert_eq!(decode_pcr_of(out[2]), Some(9_003_600 * 300));
+    assert_eq!(decode_split_pts(out[3], out[4]), 9_005_400);
+    assert!(discontinuity(out[3]));
+    assert_eq!((cc_of(out[3]), cc_of(out[4])), (1, 2));
+}
+
+#[test]
+fn split_audio_pes_header_across_pushes_is_retained_and_rebased() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), Some(8_996_400 * 300), &[&h264(5)]),
+            pes_with_pts_dts(AUDIO_PID, false, false, 8_998_200, None, None, &[]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let (audio_p1, audio_p2) = split_pes_two_packets(AUDIO_PID, &pes_pts_header(0xC0, 448_200), 11);
+    let push1 = emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 450_000, Some(446_400), Some(446_400 * 300), &[&h264(5)]),
+            audio_p1,
+        ]),
+        now,
+    ));
+    let push1_packets = packets(&push1);
+    assert_eq!(push1_packets.len(), 3, "incomplete split audio packet is held back");
+    assert_eq!(decode_pes_pts_dts(push1_packets[2]), Some((9_007_200, Some(9_003_600))));
+    assert_eq!(decode_pcr_of(push1_packets[2]), Some(9_003_600 * 300));
+
+    let push2 = emitted(aligner.push(join(&[audio_p2]), now));
+    let push2_packets = packets(&push2);
+    assert_eq!(push2_packets.len(), 2, "held audio start emits together with its continuation");
+    assert_eq!(decode_split_pts(push2_packets[0], push2_packets[1]), 9_005_400);
+    assert!(discontinuity(push2_packets[0]));
+    assert_eq!((cc_of(push2_packets[0]), cc_of(push2_packets[1])), (1, 2));
+}
+
+#[test]
+fn split_pts_dts_pes_header_across_pushes_resolves_pending_rebase() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), None, &[&h264(5)]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    let (video_p1, video_p2) =
+        split_pes_two_packets_with_flags(VIDEO_PID, 0x40, &pes_pts_dts_header(0xE0, 450_000, 446_400), 16);
+    let push1 = emitted(aligner.push(join(&[pat(0), video_pmt(0), video_p1]), now));
+    assert_eq!(packets(&push1).len(), 2, "PAT and PMT emit while split video start is held");
+
+    let push2 = emitted(aligner.push(join(&[video_p2]), now));
+    let push2_packets = packets(&push2);
+    assert_eq!(push2_packets.len(), 2);
+    assert_eq!(decode_split_pts_dts(push2_packets[0], push2_packets[1]), (9_007_200, 9_003_600));
+    assert!(discontinuity(push2_packets[0]));
+    assert_eq!((cc_of(push2_packets[0]), cc_of(push2_packets[1])), (1, 2));
+}
+
+#[test]
+fn interleaved_split_pes_headers_across_pids_do_not_split_emitted_timestamp() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, Some(8_996_400), None, &[&h264(5)]),
+            pes_with_pts_dts(AUDIO_PID, false, false, 8_998_200, None, None, &[]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    emitted(aligner.push(join(&[pat(0), video_pmt(0), no_ts_video_rap()]), now));
+    let (video_p1, video_p2) = split_pes_two_packets(VIDEO_PID, &pes_pts_header(0xE0, 450_000), 11);
+    let (audio_p1, audio_p2) = split_pes_two_packets(AUDIO_PID, &pes_pts_header(0xC0, 448_200), 11);
+
+    let push1 = aligner.push(join(&[video_p1, audio_p1, video_p2]), now);
+    assert!(matches!(push1, SpliceOutput::Hold), "all three packets held so split audio does not bisect video");
+
+    let push2 = emitted(aligner.push(join(&[audio_p2]), now));
+    let out = packets(&push2);
+    assert_eq!(out.len(), 4);
+    assert_eq!(pid_of(out[0]), VIDEO_PID);
+    assert_eq!(pid_of(out[1]), AUDIO_PID);
+    assert_eq!(pid_of(out[2]), VIDEO_PID);
+    assert_eq!(pid_of(out[3]), AUDIO_PID);
+    assert_eq!(decode_split_pts(out[0], out[2]), 9_005_400);
+    assert_eq!(decode_split_pts(out[1], out[3]), 9_003_600);
+}
+
+#[test]
+fn split_pes_header_in_first_member_updates_rebase_frontier() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    let (audio_p1, audio_p2) = split_pes_two_packets(AUDIO_PID, &pes_pts_header(0xC0, 9_500_000), 11);
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, None, None, &[&h264(5)]),
+            audio_p1,
+        ]),
+        now,
+    ));
+    emitted(aligner.push(join(&[audio_p2]), now));
+
+    aligner.begin_member(now);
+    let out = emitted(aligner.push(
+        join(&[pat(0), video_pmt(0), pes_with_pts_dts(VIDEO_PID, true, false, 450_000, None, None, &[&h264(5)])]),
+        now,
+    ));
+    let out = packets(&out);
+    assert_eq!(decode_pes_pts_dts(out[2]), Some((9_503_600, None)));
+}
+
+#[test]
+fn incomplete_split_pes_header_flushes_on_finish_and_interrupted_pusi() {
+    let now = Instant::now();
+    let mut aligner = aligner();
+    emitted(aligner.push(
+        join(&[
+            pat(0),
+            video_pmt(0),
+            pes_with_pts_dts(VIDEO_PID, true, false, 9_000_000, None, None, &[&h264(5)]),
+            pes_with_pts_dts(AUDIO_PID, false, false, 8_998_200, None, None, &[]),
+        ]),
+        now,
+    ));
+    aligner.begin_member(now);
+    emitted(aligner.push(join(&[pat(0), video_pmt(0), no_ts_video_rap()]), now));
+
+    let (audio_p1, _) = split_pes_two_packets(AUDIO_PID, &pes_pts_header(0xC0, 448_200), 11);
+    assert!(matches!(aligner.push(join(std::slice::from_ref(&audio_p1)), now), SpliceOutput::Hold));
+    let interrupted =
+        emitted(aligner.push(
+            join(&[pat(0), video_pmt(0), pes_with_pts_dts(AUDIO_PID, false, false, 450_000, None, None, &[])]),
+            now,
+        ));
+    let interrupted_packets = packets(&interrupted);
+    assert_eq!(interrupted_packets.len(), 4, "interrupted audio start releases held packet");
+    assert_eq!(pid_of(interrupted_packets[0]), AUDIO_PID);
+    assert_eq!(decode_pes_pts_dts(interrupted_packets[3]), Some((9_003_600, None)));
+
+    assert!(matches!(aligner.push(join(&[audio_p1]), now), SpliceOutput::Hold));
+    let flushed = aligner.finish_at(now).expect("finish_at flushes remaining held packet");
+    let flushed_packets = packets(&flushed);
+    assert_eq!(flushed_packets.len(), 1);
+    assert_eq!(pid_of(flushed_packets[0]), AUDIO_PID);
+}

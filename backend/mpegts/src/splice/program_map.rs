@@ -6,7 +6,7 @@ pub(super) const PAT_TABLE_ID: u8 = 0x00;
 pub(super) const PMT_TABLE_ID: u8 = 0x02;
 
 /// Program structure of the MPEG-TS stream learned from its PAT and PMT.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ProgramMap {
     /// PMT PID → program number.
     pmt_pids: HashMap<u16, u16>,

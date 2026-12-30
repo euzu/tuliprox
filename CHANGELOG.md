@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Fixed: rejected path traversal, absolute paths, and symlink escapes on the Web UI root file route when `web_ui.path`
-  is configured (security issue reported by Ugur Celik (ucsurf).
+  is configured (security issue reported by Ugur Celik (ucsurf)).
 
 - Added a `stremio` target output: a target with an `xtream` or `m3u` output installs in Stremio as its own addon
   with a per-target manifest, token-in-path authentication, catalog search and paging, the current EPG programme
