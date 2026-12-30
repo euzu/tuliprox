@@ -541,9 +541,18 @@ impl TsSpliceAligner {
         self.complete_aligning(output, now, true)
     }
 
-    fn flush_pes_hold(&mut self, now: Instant) -> Option<Bytes> {
-        (!self.pes_hold.is_empty()).then(|| self.process_emitted(Bytes::new(), now, true)).flatten()
+    /// Flushes packets held after alignment for an incomplete split PES header without ending an
+    /// active pre-splice alignment hold.
+    pub fn flush_pes_hold(&mut self, now: Instant) -> Option<Bytes> {
+        if self.aligning.is_some() || self.pes_hold.is_empty() {
+            return None;
+        }
+        self.process_emitted(Bytes::new(), now, true)
     }
+
+    /// Number of post-alignment bytes currently held waiting for a split PES header.
+    #[must_use]
+    pub fn pes_hold_len(&self) -> usize { self.pes_hold.len() }
 
     pub fn push(&mut self, chunk: Bytes, now: Instant) -> SpliceOutput {
         let (head, body) = self.whole_packets(chunk);

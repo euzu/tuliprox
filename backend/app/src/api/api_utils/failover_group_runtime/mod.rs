@@ -32,6 +32,7 @@ use shared::model::{
     VideoCodec, VideoResolution,
 };
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::{atomic::AtomicU8, Arc},
     task::{Context, Poll},
@@ -121,8 +122,8 @@ pub(crate) struct GroupFailoverDriver {
     keepalive: Pin<Box<Sleep>>,
     pending_since: Option<Instant>,
     underrun: bool,
-    /// Second piece of a split chunk, sent before the provider body is polled again.
-    pending_output: Option<Bytes>,
+    /// Queued output pieces sent before the provider body is polled again.
+    pending_output: VecDeque<Bytes>,
     /// Provider allocation of the current member while a shared stream owns it.
     shared_allocation: Option<AllocationId>,
     /// Numeric stream uid for direct playbacks, used in switch diagnostics.
@@ -158,7 +159,7 @@ impl GroupFailoverDriver {
             keepalive: Box::pin(tokio::time::sleep(Duration::ZERO)),
             pending_since: None,
             underrun: false,
-            pending_output: None,
+            pending_output: VecDeque::new(),
             shared_allocation: None,
             stream_uid: None,
             has_switched: false,
@@ -192,18 +193,32 @@ impl GroupFailoverDriver {
     /// holds packets back.
     pub(crate) fn process_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         let now = clock_now();
+        let prev_pes_hold = self.aligner.pes_hold_len();
         let (first, second) = match self.aligner.push(chunk, now) {
-            SpliceOutput::Hold => return None,
+            SpliceOutput::Hold => {
+                if self.aligner.pes_hold_len() > prev_pes_hold {
+                    self.stall_armed = false;
+                }
+                return None;
+            }
             SpliceOutput::Emit(packets) => (packets, None),
             SpliceOutput::EmitTwo(first, second) => (first, Some(second)),
         };
         self.record_emit(&first, second.as_deref(), now);
-        self.pending_output = second;
+        if let Some(second) = second {
+            self.queue_pending_output(second);
+        }
         Some(first)
     }
 
-    /// The second piece of the last split chunk, to send before polling the provider again.
-    pub(crate) fn take_pending_output(&mut self) -> Option<Bytes> { self.pending_output.take() }
+    fn queue_pending_output(&mut self, bytes: Bytes) {
+        if !bytes.is_empty() {
+            self.pending_output.push_back(bytes);
+        }
+    }
+
+    /// Next queued output piece, to send before polling the provider again.
+    pub(crate) fn take_pending_output(&mut self) -> Option<Bytes> { self.pending_output.pop_front() }
 
     pub(crate) fn flush_held(&mut self) -> Option<Bytes> {
         self.hold_deadline = None;
@@ -312,23 +327,29 @@ impl GroupFailoverDriver {
         )))
     }
 
-    /// Queues the first member's held packets when a switch starts, so they go out before the
-    /// switch is polled. Later members keep their terminal policy in `flush_held`.
-    pub(crate) fn release_first_member_held(&mut self) {
-        if self.has_switched {
+    /// Queues packets held by the outgoing member before a switch is polled or the next member
+    /// is installed: the first member keeps its pre-RAP hold even without a PAT, while a later
+    /// member drains only its post-alignment split-PES hold and keeps its drop policy when still
+    /// aligning.
+    pub(crate) fn release_member_held(&mut self) {
+        let now = clock_now();
+        if !self.has_switched {
+            self.has_switched = true;
+            self.hold_deadline = None;
+            if let Some(held) = self.aligner.finish_first_rap_at(now) {
+                self.queue_pending_output(held);
+            }
             return;
         }
-        self.has_switched = true;
-        self.hold_deadline = None;
-        if let Some(held) = self.aligner.finish_first_rap_at(clock_now()) {
-            self.pending_output = Some(held);
+        if let Some(held) = self.aligner.flush_pes_hold(now) {
+            self.queue_pending_output(held);
         }
     }
 
     /// Continues on the member a switch opened.
     pub(crate) fn on_switched(&mut self, index: usize) {
         let now = clock_now();
-        self.release_first_member_held();
+        self.release_member_held();
         self.budget.on_switched(index, self.current, now);
         self.current = index;
         self.aligner.begin_member(now);
@@ -965,7 +986,7 @@ impl GroupSwitcher {
             return false;
         };
         debug_if_enabled!("Group stream {} lost its member ({reason:?}); switching", self.driver.group_vid());
-        self.driver.release_first_member_held();
+        self.driver.release_member_held();
         host.release_member();
         self.switch = Some((switch, reason));
         true
@@ -990,7 +1011,7 @@ impl GroupSwitcher {
         self.driver.keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE_INTERVAL);
 
         let shared_allocation = self.driver.shared_allocation;
-        self.driver.release_first_member_held();
+        self.driver.release_member_held();
         host.release_member();
 
         let ctx = Arc::clone(&self.driver.ctx);
