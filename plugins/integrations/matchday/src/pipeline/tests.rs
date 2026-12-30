@@ -262,7 +262,7 @@ fn reconcile_publishes_the_logos_of_the_kv_mapping() {
     mock::reset();
     mock::set_now(NOW);
     seed_event(NOW + 1800);
-    let settings = base_settings("");
+    let settings = base_settings(r#""templates":{"art_base_url":"https://art.example"}"#);
     on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
 
     let first = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
@@ -294,7 +294,7 @@ fn reconcile_publishes_the_logos_of_the_kv_mapping() {
     assert_eq!(partial.channels[0].value.logo, logo, "a logo missing from the map keeps its upstream URL");
 
     // The switch turns the rewrite off without touching the mapping.
-    let off = base_settings(r#""cache_logos":false"#);
+    let off = base_settings(r#""cache_logos":false,"templates":{"art_base_url":"https://art.example"}"#);
     let off = reconcile(&off, &request("Main TV")).expect("the reconcile succeeds");
     assert_eq!(off.channels[0].value.logo, logo);
     assert_eq!(off.programmes[0].icon.as_deref(), Some(icon.as_str()));
@@ -2177,6 +2177,151 @@ fn a_pinned_correction_outside_source_leagues_keeps_its_feed_side_across_loaded(
     let stored = state.channels.iter().find(|channel| channel.event_id == "evt-nba").expect("the corrected channel");
     assert_eq!(stored.feed_side, Some(FeedSide::Away));
     assert_eq!(stored.feed_team_id.as_deref(), Some("14"));
+}
+
+// --- art_base_url: starter fallback, configured base, absolute passthrough --
+
+/// Seeds one event whose teams carry `home_logo` / `away_logo`, plus two streams.
+fn seed_event_with_logos(start_unix: i64, home_logo: Option<&str>, away_logo: Option<&str>) {
+    let mut seeded = event("evt-1", start_unix);
+    seeded.home.logo_url = home_logo.map(str::to_string);
+    seeded.away.logo_url = away_logo.map(str::to_string);
+    cache::store("nfl", DAY, &[seeded], cache::TTL_TODAY_SECS).expect("the day is cached");
+}
+
+#[test]
+fn empty_art_base_url_omits_starter_art_and_event_logo_falls_back_to_provider_logos() {
+    mock::reset();
+    mock::set_now(NOW);
+    // Home logo is relative and must be skipped with an empty base URL; the
+    // league NFL logo is the next absolute fallback.
+    seed_event_with_logos(NOW + 1800, Some("logos/home.png"), Some("https://cdn.example/away.png"));
+    let settings = base_settings("");
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1);
+    // The relative home logo is skipped; the absolute away logo is next.
+    assert_eq!(result.channels[0].value.logo, "https://cdn.example/away.png");
+    assert!(!result.channels[0].value.logo.is_empty());
+    assert!(
+        !result.channels[0].value.logo.starts_with("nfl/") && !result.channels[0].value.logo.contains("logo.png?style"),
+        "relative starter path leaked into the channel logo: {}",
+        result.channels[0].value.logo
+    );
+    assert!(result.programmes[0].icon.is_none(), "event programme icon must be None: {:?}", result.programmes[0].icon);
+    assert!(result.programmes.len() > 1, "expected pregame/postgame filler programmes");
+    assert!(
+        result.programmes.iter().skip(1).all(|programme| programme.icon.is_none()),
+        "filler programme icons must be None"
+    );
+
+    // A relative away logo is skipped too; the league logo follows.
+    seed_event_with_logos(NOW + 1800, Some("logos/home.png"), Some("logos/away.png"));
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels[0].value.logo, crate::templates::league_info::league_logo("nfl"));
+    assert!(!result.channels[0].value.logo.is_empty());
+
+    // An absolute home logo wins ahead of the league logo.
+    seed_event_with_logos(NOW + 1800, Some("https://cdn.example/home.png"), Some("https://cdn.example/away.png"));
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels[0].value.logo, "https://cdn.example/home.png");
+
+    // With no team logos, an unknown league leaves the channel logo empty.
+    let settings = base_settings("");
+    let mut unknown = event("evt-unknown", NOW + 1800);
+    unknown.league = "nope-league".to_string();
+    unknown.home.logo_url = None;
+    unknown.away.logo_url = None;
+    let planned = feed_channel(unknown, None, None);
+    assert_eq!(
+        super::Renderer::new(&settings, &settings.lifecycle(), chrono_tz::Tz::UTC, NOW).channel_logo(&planned),
+        None
+    );
+
+    // An absolute feed-team logo wins ahead of the home logo.
+    let mut feed_absolute = event("evt-feed-absolute", NOW + 1800);
+    feed_absolute.home.logo_url = Some("https://cdn.example/home.png".to_string());
+    feed_absolute.away.logo_url = Some("https://cdn.example/away.png".to_string());
+    let planned = feed_channel(feed_absolute, None, Some("8"));
+    assert_eq!(
+        super::Renderer::new(&settings, &settings.lifecycle(), chrono_tz::Tz::UTC, NOW).channel_logo(&planned),
+        Some("https://cdn.example/away.png".to_string())
+    );
+
+    // A relative feed-team logo is skipped with an empty base URL; the home
+    // logo follows.
+    let mut feed_relative = event("evt-feed-relative", NOW + 1800);
+    feed_relative.home.logo_url = Some("https://cdn.example/home.png".to_string());
+    feed_relative.away.logo_url = Some("logos/away.png".to_string());
+    let planned = feed_channel(feed_relative, None, Some("8"));
+    assert_eq!(
+        super::Renderer::new(&settings, &settings.lifecycle(), chrono_tz::Tz::UTC, NOW).channel_logo(&planned),
+        Some("https://cdn.example/home.png".to_string())
+    );
+}
+
+#[test]
+fn configured_art_base_url_resolves_starter_channel_logo_and_programme_art() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings(r#""templates":{"art_base_url":"https://art.example"}"#);
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert!(result.channels[0].value.logo.starts_with("https://art.example/"), "{}", result.channels[0].value.logo);
+    assert!(result.programmes.len() > 1);
+    assert!(
+        result.programmes[0].icon.as_deref().is_some_and(|icon| icon.starts_with("https://art.example/")),
+        "{:?}",
+        result.programmes[0].icon
+    );
+    assert!(
+        result
+            .programmes
+            .iter()
+            .skip(1)
+            .all(|programme| programme.icon.as_ref().is_some_and(|icon| icon.starts_with("https://art.example/"))),
+        "filler programme icons must resolve under the base URL"
+    );
+}
+
+#[test]
+fn absolute_art_in_a_custom_template_passes_through_with_an_empty_art_base_url() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings(
+        r#""templates":{
+            "assignments":[{"template":"Custom","leagues":["nfl"]}],
+            "items":[{
+                "name":"Custom",
+                "template_type":"event",
+                "program_art_url":"https://cdn.example/cover.png",
+                "event_channel_logo_url":"https://cdn.example/logo.png",
+                "pregame_enabled":true,
+                "postgame_enabled":false,
+                "pregame_fallback":{"title":"Coming up","subtitle":"Pregame","description":"","art_url":"https://cdn.example/pregame.png"}
+            }]
+        }"#,
+    );
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+
+    let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels[0].value.logo, "https://cdn.example/logo.png");
+    assert_eq!(result.programmes[0].icon.as_deref(), Some("https://cdn.example/cover.png"));
+    assert!(result.programmes.len() > 1);
+    assert!(
+        result
+            .programmes
+            .iter()
+            .skip(1)
+            .all(|programme| programme.icon.as_deref() == Some("https://cdn.example/pregame.png")),
+        "filler programme icons must stay absolute"
+    );
 }
 
 /// A provider slot: its stream id stays while the event in its name changes.

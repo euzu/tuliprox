@@ -6,7 +6,7 @@ pub(super) const PAT_TABLE_ID: u8 = 0x00;
 pub(super) const PMT_TABLE_ID: u8 = 0x02;
 
 /// Program structure of the MPEG-TS stream learned from its PAT and PMT.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ProgramMap {
     /// PMT PID → program number.
     pmt_pids: HashMap<u16, u16>,
@@ -38,6 +38,9 @@ impl ProgramMap {
 
     #[must_use]
     pub(crate) fn program_of_pmt(&self, pmt_pid: u16) -> Option<u16> { self.pmt_pids.get(&pmt_pid).copied() }
+
+    #[must_use]
+    pub(crate) fn is_pmt_pid(&self, pid: u16) -> bool { self.pmt_pids.contains_key(&pid) }
 
     /// Learns PAT/PMT structure from `view`; returns true when it was a PMT of a known program.
     pub(crate) fn observe(&mut self, view: TsPacket<'_>) -> bool {

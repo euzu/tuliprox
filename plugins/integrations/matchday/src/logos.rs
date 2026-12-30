@@ -16,7 +16,12 @@ use crate::{
     pipeline,
     settings::PluginTemplates,
     team::{self, TeamCatalog},
-    templates::{context::RenderSettings, league_info, model::Template, resolver::TemplateResolver},
+    templates::{
+        context::RenderSettings,
+        league_info,
+        model::Template,
+        resolver::{apply_art_base_url, TemplateResolver},
+    },
     Settings,
 };
 use serde::{Deserialize, Serialize};
@@ -107,12 +112,6 @@ fn insert(urls: &mut BTreeSet<String>, url: &str) {
     let url = url.trim();
     if is_cacheable(url) {
         urls.insert(url.to_string());
-    }
-}
-
-fn insert_opt(urls: &mut BTreeSet<String>, url: Option<&str>) {
-    if let Some(url) = url {
-        insert(urls, url);
     }
 }
 
@@ -237,22 +236,31 @@ pub fn candidates(settings: &Settings) -> Vec<String> {
     let resolver = TemplateResolver::new(render.clone());
     let mut urls: BTreeSet<String> = BTreeSet::new();
 
+    let insert_art = |urls: &mut BTreeSet<String>, url: &str| {
+        insert(urls, &apply_art_base_url(url, &render.art_base_url));
+    };
+    let insert_art_opt = |urls: &mut BTreeSet<String>, url: Option<&str>| {
+        if let Some(url) = url {
+            insert_art(urls, url);
+        }
+    };
+
     let codes = settings.all_league_codes();
     for code in &codes {
-        insert(&mut urls, &league_info::league_logo(code));
+        insert_art(&mut urls, &league_info::league_logo(code));
     }
 
     let events = pipeline::cached_events(settings, &codes, &tz, now);
     for event in events.values() {
-        insert_opt(&mut urls, event.home.logo_url.as_deref());
-        insert_opt(&mut urls, event.away.logo_url.as_deref());
+        insert_art_opt(&mut urls, event.home.logo_url.as_deref());
+        insert_art_opt(&mut urls, event.away.logo_url.as_deref());
         event_art_urls(&templates, &resolver, event, &mut urls);
     }
 
     let team_lists = cached_team_lists(settings);
     for teams in team_lists.values() {
         for team in teams {
-            insert_opt(&mut urls, team.logo_url.as_deref());
+            insert_art_opt(&mut urls, team.logo_url.as_deref());
         }
     }
 
@@ -497,5 +505,52 @@ mod tests {
         };
         apply_guide_channel(&map, &mut guide);
         assert_eq!(guide.icon.as_deref(), Some("/cache/logo.png"));
+    }
+
+    #[test]
+    fn candidates_normalize_relative_league_and_team_fallback_logos() {
+        mock::reset();
+        // 2026-11-29T12:00Z
+        const NOW: i64 = 1_795_953_600;
+        mock::set_now(NOW);
+        let event = Event {
+            id: "evt-olympics".to_string(),
+            league: "olympics-mens-ice-hockey".to_string(),
+            sport: "hockey".to_string(),
+            name: "Team A vs Team B".to_string(),
+            start_unix: NOW + 3600,
+            home: Team { id: "1".to_string(), logo_url: Some("logos/home.png".to_string()), ..Team::default() },
+            away: Team { id: "2".to_string(), logo_url: Some("logos/away.png".to_string()), ..Team::default() },
+            ..Event::default()
+        };
+        cache::store("olympics-mens-ice-hockey", 20261129, &[event], cache::TTL_TODAY_SECS)
+            .expect("the event day caches");
+
+        let with_base = Settings::parse(
+            r#"{
+                "leagues":["olympics-mens-ice-hockey"],
+                "timezone":"UTC",
+                "days_ahead":1,
+                "templates":{"art_base_url":"https://art.example"}
+            }"#,
+        )
+        .expect("settings parse");
+        let urls = candidates(&with_base);
+        assert!(urls.iter().any(|url| url == "https://art.example/olympics-2026.png"), "{urls:?}");
+        assert!(urls.iter().any(|url| url == "https://art.example/logos/home.png"), "{urls:?}");
+        assert!(urls.iter().any(|url| url == "https://art.example/logos/away.png"), "{urls:?}");
+
+        let empty_base = Settings::parse(
+            r#"{
+                "leagues":["olympics-mens-ice-hockey"],
+                "timezone":"UTC",
+                "days_ahead":1
+            }"#,
+        )
+        .expect("settings parse");
+        let urls = candidates(&empty_base);
+        assert!(!urls.iter().any(|url| url.contains("olympics-2026.png")), "{urls:?}");
+        assert!(!urls.iter().any(|url| url.contains("logos/home.png")), "{urls:?}");
+        assert!(!urls.iter().any(|url| url.contains("logos/away.png")), "{urls:?}");
     }
 }

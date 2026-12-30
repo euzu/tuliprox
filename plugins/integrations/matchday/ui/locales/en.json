@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "Show timezone",
   "settings.templates.matchup_order.title": "Matchup order",
   "settings.templates.art_base_url.title": "Art base URL",
-  "settings.templates.art_base_url.description": "Prefix for relative logo and artwork paths.",
+  "settings.templates.art_base_url.description": "Base URL for the relative game-thumbs-layout logo and artwork paths used by built-in starter templates (e.g. https://art.example.com). Leave empty to omit relative programme and filler artwork (event channels fall back to provider team or league logos; team channels fall back to provider team logos). Absolute URLs are not prefixed.",
   "settings.filler.title": "Filler",
   "settings.filler.description": "Pregame and postgame programmes around an event, and idle content for team channels.",
   "settings.filler.pregame.title": "Pregame filler",

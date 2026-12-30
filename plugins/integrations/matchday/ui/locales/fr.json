@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "Afficher le fuseau horaire",
   "settings.templates.matchup_order.title": "Ordre de l'affiche",
   "settings.templates.art_base_url.title": "URL de base des visuels",
-  "settings.templates.art_base_url.description": "Préfixe des chemins relatifs de logos et de visuels.",
+  "settings.templates.art_base_url.description": "URL de base des chemins relatifs de logos et de visuels au format game-thumbs utilisés par les modèles de départ intégrés (p. ex. https://art.example.com). Laissez-la vide pour omettre les visuels relatifs des programmes et du remplissage (les chaînes d'événement utilisent les logos d'équipe ou de ligue du fournisseur ; les chaînes d'équipe uniquement le logo d'équipe du fournisseur). Les URL absolues ne sont pas préfixées.",
   "settings.filler.title": "Remplissage",
   "settings.filler.description": "Programmes d'avant et d'après-match autour d'un événement, et contenus d'inactivité pour les chaînes d'équipe.",
   "settings.filler.pregame.title": "Remplissage d'avant-match",

@@ -1,6 +1,6 @@
 use crate::{
     packet::{TsPacket, TS_PACKET_SIZE},
-    transport_stream_buffer::decode_pcr,
+    transport_stream_buffer::decode_valid_pcr,
 };
 use std::time::Duration;
 
@@ -54,18 +54,13 @@ impl PcrClock {
         if !packet.has_pcr() {
             return PcrProgress::None;
         }
-        let Some(pcr_bytes) = packet.0.get(6..12) else {
+        let Some(pcr) = packet.0.get(6..12).and_then(decode_valid_pcr) else {
             return PcrProgress::None;
         };
-        let pcr_ext = (u16::from(pcr_bytes[4] & 1) << 8) | u16::from(pcr_bytes[5]);
-        if pcr_ext > 299 {
-            return PcrProgress::None;
-        }
         let pid = packet.pid();
         if *self.pcr_pid.get_or_insert(pid) != pid {
             return PcrProgress::None;
         }
-        let pcr = decode_pcr(pcr_bytes);
         let Some(last) = self.last_pcr.replace(pcr) else {
             return PcrProgress::First { pcr };
         };

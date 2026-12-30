@@ -247,7 +247,7 @@
   "settings.templates.show_timezone.title": "Показывать часовой пояс",
   "settings.templates.matchup_order.title": "Порядок пар",
   "settings.templates.art_base_url.title": "Базовый URL графики",
-  "settings.templates.art_base_url.description": "Префикс для относительных путей логотипов и графики.",
+  "settings.templates.art_base_url.description": "Базовый URL для относительных путей логотипов и графики в формате game-thumbs, используемых встроенными стартовыми шаблонами (например, https://art.example.com). Оставьте пустым, чтобы пропускать относительную графику программ и заполнения (каналы событий используют логотипы команды или лиги провайдера, каналы команд — только логотип команды провайдера). К абсолютным URL префикс не добавляется.",
   "settings.filler.title": "Заполнение",
   "settings.filler.description": "Программы до и после события и контент простоя для каналов команд.",
   "settings.filler.pregame.title": "Заполнение до матча",
