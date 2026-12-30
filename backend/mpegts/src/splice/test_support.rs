@@ -1,6 +1,9 @@
 #![allow(clippy::cast_possible_truncation, reason = "test builders write PIDs and lengths into single bytes")]
 
-use crate::packet::{mpeg2_crc32, TS_PACKET_SIZE};
+use crate::{
+    packet::{mpeg2_crc32, TS_PACKET_SIZE},
+    transport_stream_buffer::{decode_timestamp, decode_valid_pcr, encode_pcr, encode_timestamp},
+};
 use bytes::Bytes;
 
 pub(crate) const PMT_PID: u16 = 0x1000;
@@ -182,6 +185,114 @@ pub(crate) fn pes_with_pcr(pid: u16, rai: bool, pcr_27mhz: u64, nal_headers: &[&
     packet.extend_from_slice(&payload);
     assert_eq!(packet.len(), TS_PACKET_SIZE);
     packet
+}
+
+pub(crate) fn pes_with_pts_dts(
+    pid: u16,
+    rai: bool,
+    af: bool,
+    pts_90khz: u64,
+    dts_90khz: Option<u64>,
+    pcr_27mhz: Option<u64>,
+    nal_headers: &[&[u8]],
+) -> Vec<u8> {
+    let mut pts_bytes = encode_timestamp(pts_90khz);
+    pts_bytes[0] = (pts_bytes[0] & 0x0F) | if dts_90khz.is_some() { 0x30 } else { 0x20 };
+    let mut payload = vec![
+        0x00,
+        0x00,
+        0x01,
+        0xE0,
+        0x00,
+        0x00,
+        0x80,
+        if dts_90khz.is_some() { 0xC0 } else { 0x80 },
+        if dts_90khz.is_some() { 10 } else { 5 },
+    ];
+    payload.extend_from_slice(&pts_bytes);
+    if let Some(dts) = dts_90khz {
+        let mut dts_bytes = encode_timestamp(dts);
+        dts_bytes[0] = (dts_bytes[0] & 0x0F) | 0x10;
+        payload.extend_from_slice(&dts_bytes);
+    }
+    for header in nal_headers {
+        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        payload.extend_from_slice(header);
+        payload.extend_from_slice(&[0x88, 0x84]);
+    }
+    if let Some(pcr) = pcr_27mhz {
+        let mut packet = vec![0x47, 0x40 | ((pid >> 8) as u8 & 0x1F), pid as u8, 0x30];
+        let af_len = 184 - 1 - payload.len();
+        assert!(af_len >= 7, "room for PCR in adaptation field");
+        packet.push(af_len as u8);
+        packet.push(if rai { 0x50 } else { 0x10 });
+        packet.extend_from_slice(&encode_pcr(pcr));
+        packet.extend(std::iter::repeat_n(0xFF, af_len - 7));
+        packet.extend_from_slice(&payload);
+        assert_eq!(packet.len(), TS_PACKET_SIZE);
+        packet
+    } else {
+        let flags = if rai {
+            Some(0x40)
+        } else if af {
+            Some(0x00)
+        } else {
+            None
+        };
+        ts(pid, true, flags, &payload)
+    }
+}
+
+/// Packet with `AFC = 0b11` and a zero-length adaptation field, carrying payload.
+pub(crate) fn ts_with_zero_adaptation_len(pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x47, (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F), pid as u8, 0x30, 0x00];
+    packet.extend_from_slice(payload);
+    packet.resize(TS_PACKET_SIZE, 0xFF);
+    assert_eq!(packet.len(), TS_PACKET_SIZE);
+    packet
+}
+
+pub(crate) fn cc_of(packet: &[u8]) -> u8 { packet[3] & 0x0F }
+
+pub(crate) fn decode_pcr_of(packet: &[u8]) -> Option<u64> {
+    if packet.len() < 12 || packet[3] & 0x20 == 0 || usize::from(packet[4]) < 7 || packet[5] & 0x10 == 0 {
+        return None;
+    }
+    decode_valid_pcr(&packet[6..12])
+}
+
+pub(crate) fn decode_pes_pts_dts(packet: &[u8]) -> Option<(u64, Option<u64>)> {
+    let afc = (packet[3] >> 4) & 0b11;
+    let payload_offset = match afc {
+        0b01 => 4,
+        0b11 => 5 + usize::from(packet[4]),
+        _ => return None,
+    };
+    if packet[1] & 0x40 == 0 {
+        return None;
+    }
+    let payload = packet.get(payload_offset..)?;
+    if payload.len() < 14 || !payload.starts_with(&[0x00, 0x00, 0x01]) || (payload[6] & 0xC0) != 0x80 {
+        return None;
+    }
+    let check = |bytes: &[u8], prefix: u8| {
+        bytes.len() >= 5 && bytes[0] >> 4 == prefix && bytes[0] & 1 == 1 && bytes[2] & 1 == 1 && bytes[4] & 1 == 1
+    };
+    match (payload[7] >> 6) & 0b11 {
+        0b10 if usize::from(payload[8]) >= 5 => {
+            let bytes = payload.get(9..14)?;
+            check(bytes, 0x02).then(|| (decode_timestamp(bytes), None))
+        }
+        0b11 if usize::from(payload[8]) >= 10 && payload.len() >= 19 => {
+            let pts_bytes = payload.get(9..14)?;
+            let dts_bytes = payload.get(14..19)?;
+            if !check(pts_bytes, 0x03) || !check(dts_bytes, 0x01) {
+                return None;
+            }
+            Some((decode_timestamp(pts_bytes), Some(decode_timestamp(dts_bytes))))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn h264(nal_type: u8) -> Vec<u8> { vec![0x60 | nal_type] }

@@ -2081,7 +2081,7 @@ paths:
 
         **Event frames**:
         - `{"type":"stream_ended","uid":104,"virtual_id":1042,"reason":"kicked"}` (`kicked`, `preempted`, or `stopped`)
-        - `{"type":"failover_member_switched","group_virtual_id":9001,"from_member_vid":2001,"to_member_vid":2002}` (requires `source_switch`)
+        - `{"type":"failover_member_switched","group_virtual_id":9001,"from_member_vid":2001,"to_member_vid":2002,"reason":"manual"}` (requires `source_switch`)
         - `{"type":"recording_finished","id":"<recording-id>","state":"completed"}` (`completed` or `failed`; requires recording level `read` or higher)
         - `{"type":"connection_denied","max_connections":2}`
         - `{"type":"resync_required"}` when the client fell behind; refetch REST state
@@ -5061,9 +5061,15 @@ components:
             - kicked
             - preempted
             - stopped
+            - upstream_error
+            - upstream_eof
+            - stall
+            - underrun
+            - manual
           description: |
-            Why the stream ended (`stream_ended` only): `kicked` (replaced by another device), `preempted` (higher
-            priority or capacity), or `stopped` (the caller ended it with `DELETE /api/v1/me/streams/{uid}`).
+            Why the stream ended (`stream_ended`: `kicked`, `preempted`, or `stopped`) or why a failover group moved to
+            another member (`failover_member_switched`: `upstream_error`, `upstream_eof`, `stall`, `underrun`, or
+            `manual`).
           example: kicked
         group_virtual_id:
           type: integer

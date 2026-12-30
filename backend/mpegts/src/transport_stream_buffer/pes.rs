@@ -116,7 +116,7 @@ pub(super) fn inspect_hls_ts_packet(
     })
 }
 
-fn pes_stream_id_has_optional_header(stream_id: u8) -> bool {
+pub(crate) fn pes_stream_id_has_optional_header(stream_id: u8) -> bool {
     !matches!(
         stream_id,
         0xBC | // program_stream_map

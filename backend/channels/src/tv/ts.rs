@@ -560,7 +560,7 @@ async fn run_reader(
         return;
     };
     let mut aligner = TsSpliceAligner::new(ALIGNER_BUDGET_BYTES, FIRST_RAP_BUDGET, FIRST_RAP_BUDGET, Duration::ZERO);
-    aligner.begin_member(std::time::Instant::now());
+    aligner.begin_first_rap();
     let mut cutter = TsChunkCutter::new(settings.max_chunk_bytes);
     let mut buffer = vec![0u8; READ_BUF];
     loop {
@@ -964,7 +964,7 @@ mod tests {
         stream.extend(audio_packet());
         let mut aligner =
             TsSpliceAligner::new(1024 * 1024, Duration::from_secs(5), Duration::from_secs(5), Duration::ZERO);
-        aligner.begin_member(std::time::Instant::now());
+        aligner.begin_first_rap();
         let mut cutter = TsChunkCutter::new(8 * 1024 * 1024);
         let mut chunks = Vec::new();
         for piece in stream.chunks(500) {
@@ -1252,7 +1252,7 @@ mod tests {
         }
         let mut aligner =
             TsSpliceAligner::new(1024 * 1024, Duration::from_secs(5), Duration::from_secs(5), Duration::ZERO);
-        aligner.begin_member(std::time::Instant::now());
+        aligner.begin_first_rap();
         let mut cutter = TsChunkCutter::new(8 * 1024 * 1024);
         let fanout: RingFanout<Bytes> = RingFanout::new(12);
         for piece in stream.chunks(250) {
