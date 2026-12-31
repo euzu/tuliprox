@@ -688,6 +688,7 @@ async fn restore_previous_member(
     adopt_member(ctx, shared_allocation, stream_uid, previous, SwitchReason::Manual, opened, stream).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -> Option<RuntimeMember> {
     let SwitchRequest { previous, mut exclude, mut prefer, deadline, reason, shared_allocation, stream_uid } = request;
     let app_state = &ctx.app_state;
@@ -708,7 +709,8 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
     };
     // A slow member still plays: it may be opened again once no other member can take over.
     let slow = reason == SwitchReason::Underrun;
-    let slow_return_at = tokio::time::Instant::now() + SLOW_MEMBER_RETURN_DELAY;
+    let now = tokio::time::Instant::now();
+    let mut slow_return_at = now + SLOW_MEMBER_RETURN_DELAY.min(deadline.saturating_duration_since(now) / 2);
     if slow && only == Some(previous) {
         exclude.retain(|index| *index != previous);
     }
@@ -737,11 +739,32 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                 // asynchronously; the slot this stream just gave back is worth waiting for.
                 prefer = wanted;
                 let now = tokio::time::Instant::now();
-                if slow && now >= slow_return_at {
-                    exclude.retain(|index| *index != previous || hard_exclude.contains(index));
-                }
-                tokio::time::sleep_until(deadline.min(now + EXHAUSTED_RETRY_INTERVAL)).await;
-                continue;
+                // No other member has a free slot: the slow member may return. It is asked for alone, so
+                // it never wins against another member and its own paused circuit does not hold it back.
+                let returned = if slow && only.is_none() && now >= slow_return_at {
+                    let excluded = excluded_members(app_state, &ctx.group, &ctx.user, priority, &hard_exclude);
+                    let req = make_selection_request(
+                        &ctx,
+                        mode.clone(),
+                        priority,
+                        &excluded,
+                        &demoted_inputs,
+                        None,
+                        Some(previous),
+                    );
+                    tokio::time::timeout_at(deadline, acquire_group_member(app_state, req))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                } else {
+                    None
+                };
+                let Some(acquired) = returned else {
+                    tokio::time::sleep_until(deadline.min(now + EXHAUSTED_RETRY_INTERVAL)).await;
+                    continue;
+                };
+                slow_return_at = now + NO_CANDIDATE_RETRY_INTERVAL;
+                acquired
             }
             Ok(Err(failure @ (GroupSelectionFailure::NoCandidate | GroupSelectionFailure::Maintenance))) => {
                 if reason == SwitchReason::Manual || only.is_some() {

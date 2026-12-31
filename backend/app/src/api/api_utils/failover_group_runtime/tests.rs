@@ -253,6 +253,26 @@ mod switcher {
     }
 
     #[tokio::test]
+    async fn slow_member_returns_within_a_short_outage_budget() {
+        let env = slow_member_env(FakeOriginMode::TsStream(member_ts(0x200, 40))).await;
+        let _held = env.hold("korath", -100);
+        let failover = FailoverGroupRuntimeConfig { max_outage_secs: 2, ..FailoverGroupRuntimeConfig::default() };
+        let (_env, mut switcher) = switcher_in(env, failover);
+        switch_from_slow_member(&mut switcher).await;
+        assert_eq!(switcher.driver.current, 0);
+    }
+
+    #[tokio::test]
+    async fn slow_member_returns_although_its_own_circuit_is_open() {
+        let env = slow_member_env(FakeOriginMode::TsStream(member_ts(0x200, 40))).await;
+        let _held = env.hold("korath", -100);
+        env.open_circuit("solis");
+        let (_env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        switch_from_slow_member(&mut switcher).await;
+        assert_eq!(switcher.driver.current, 0);
+    }
+
+    #[tokio::test]
     async fn slot_that_frees_soon_goes_to_the_other_member_not_the_slow_one() {
         let env = slow_member_env(FakeOriginMode::TsStream(member_ts(0x200, 40))).await;
         let held = env.hold("korath", -100);
