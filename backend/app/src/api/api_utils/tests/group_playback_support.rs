@@ -354,10 +354,8 @@ async fn spawn_tracked_origin(mode: FakeOriginMode) -> TrackedOrigin {
                     let _ = socket.shutdown().await;
                 }
                 FakeOriginMode::FixedBytes(bytes) => {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        bytes.len()
-                    );
+                    // A live stream that ends: without a length, which would mark a clip file.
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
                     let _ = socket.write_all(head.as_bytes()).await;
                     let _ = socket.write_all(bytes).await;
                     let _ = socket.shutdown().await;

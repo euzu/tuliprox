@@ -1,6 +1,9 @@
 use crate::stream::{ProviderContentRepresentationMode, ProviderStreamHeader};
 use reqwest::{
-    header::{HeaderMap, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING},
+    header::{
+        HeaderMap, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED,
+        TRANSFER_ENCODING,
+    },
     StatusCode,
 };
 use shared::utils::filter_response_header;
@@ -105,6 +108,14 @@ fn validated_content_range(headers: &HeaderMap) -> Result<Option<String>, Provid
     Ok(Some(value.to_owned()))
 }
 
+/// Removes the headers that describe one fixed provider body. A shared stream or a failover group
+/// goes on with other data than the first body, so a client given its length would stop there.
+pub fn remove_fixed_body_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(key, _)| {
+        ![CONTENT_LENGTH, ACCEPT_RANGES, ETAG, LAST_MODIFIED].iter().any(|name| key.eq_ignore_ascii_case(name.as_str()))
+    });
+}
+
 pub fn get_stream_response_with_headers(
     custom: Option<(Vec<(String, String)>, StatusCode)>,
 ) -> (axum::http::StatusCode, axum::http::HeaderMap) {
@@ -150,13 +161,22 @@ pub fn get_stream_response_with_headers(
 mod tests {
     use super::*;
     use reqwest::header::{
-        ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, PROXY_AUTHENTICATE, SET_COOKIE,
-        WWW_AUTHENTICATE,
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PROXY_AUTHENTICATE, SET_COOKIE, WWW_AUTHENTICATE,
     };
     use tuliprox_core::utils::content_coding::normalize_headers_after_content_decoding;
 
     fn selected_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         headers.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.as_str()))
+    }
+
+    #[test]
+    fn fixed_body_headers_are_removed_and_the_rest_stays() {
+        let mut headers: Vec<(String, String)> =
+            ["content-type", "Content-Length", "accept-ranges", "etag", "last-modified", "x-other"]
+                .map(|name| (name.to_string(), "1".to_string()))
+                .into();
+        remove_fixed_body_headers(&mut headers);
+        assert_eq!(headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["content-type", "x-other"]);
     }
 
     #[test]

@@ -1002,6 +1002,21 @@ fn is_adaptive_content_type(details: &StreamDetails) -> bool {
     })
 }
 
+/// A live channel has no length. Providers answer a dead channel with a clip file instead of an error
+/// (e.g. ten minutes of black in 14 MB), which would play to its end before the next member.
+const MAX_CLIP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// True when a live member is answered with a short file. Larger lengths are ignored: some servers
+/// announce an arbitrary huge one for a live stream.
+fn is_clip_instead_of_live(item_type: PlaylistItemType, headers: &[(String, String)]) -> bool {
+    item_type == PlaylistItemType::Live
+        && headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length <= MAX_CLIP_BYTES)
+}
+
 /// A group member reads its URLs from the input's own playlist. A Stalker link belongs to one account,
 /// so an empty link or a link owned by another account must be resolved for `allocated`.
 pub(crate) fn member_needs_stalker_resolution(input: &ConfigInput, stored_url: &str, allocated: &str) -> bool {
@@ -1217,6 +1232,13 @@ pub(crate) async fn open_group_member(
         release(details);
         return Err(fail(FailureClass::Stream, half_open));
     };
+    let is_clip = payload == ProbedPayload::Ts
+        && details.stream_info.as_ref().is_some_and(|(headers, ..)| is_clip_instead_of_live(member.item_type, headers));
+    if is_clip {
+        drop(provider_stream);
+        release(details);
+        return Err(fail(FailureClass::Stream, half_open));
+    }
     details.stream = Some(provider_stream);
     record_member_success(&app_state.member_health, &member, half_open);
     Ok(OpenedGroupMember { index, tier, member, input, url, channel, details, payload })

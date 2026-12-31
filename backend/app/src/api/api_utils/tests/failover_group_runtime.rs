@@ -53,6 +53,25 @@ async fn switches_member_on_upstream_eof_without_client_reconnect() {
     assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
 }
 
+#[tokio::test]
+async fn a_live_member_answered_with_a_clip_file_is_skipped_before_the_client_gets_data() {
+    for shared in [false, true] {
+        let clip = FakeOriginMode::Body { content_type: "video/mp2t".to_string(), bytes: member_ts(SOLIS_PID, 40) };
+        let builder = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .with_qos("solis", 1, 95)
+            .origin_mode("solis", clip)
+            .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)));
+        let env = if shared { builder.share_ts() } else { builder }.build().await;
+        disable_burst(&env);
+        let response = env.get_xtream_live(env.group_vid).await;
+        assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key(axum::http::header::CONTENT_LENGTH));
+        let (body, ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, KORATH_PID)).await;
+        assert!(!ended && !has_pid(&body, SOLIS_PID));
+        assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
+    }
+}
+
 /// Opens the group channel the way the recording worker does: with a slot reserved on `input`.
 /// Returns the response and the worker's own handle of that slot.
 async fn record_group(
