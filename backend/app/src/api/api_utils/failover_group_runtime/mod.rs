@@ -68,6 +68,8 @@ const NO_CANDIDATE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const NO_CANDIDATE_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(4);
 /// Upper bound for the first bytes of a member opened at runtime.
 const RUNTIME_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a switch away from a slow member waits for a free slot before that member may play on.
+const SLOW_MEMBER_RETURN_DELAY: Duration = Duration::from_secs(3);
 
 /// Everything a running group stream needs to open another member for its client.
 pub(crate) struct GroupFailoverContext {
@@ -704,6 +706,12 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
     } else {
         fixed_member_index_for(app_state, &ctx.group, Some(&ctx.fingerprint), Some(&ctx.session_token))
     };
+    // A slow member still plays: it may be opened again once no other member can take over.
+    let slow = reason == SwitchReason::Underrun;
+    let slow_return_at = tokio::time::Instant::now() + SLOW_MEMBER_RETURN_DELAY;
+    if slow && only == Some(previous) {
+        exclude.retain(|index| *index != previous);
+    }
     if let Some(key) = &ctx.shared_key {
         // Subscribers stay while the failed member's slot is given back. Without the expected
         // allocation the shared stream is no longer this one's and nothing may be switched.
@@ -728,23 +736,30 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                 // A released slot frees once its provider body has ended, which happens
                 // asynchronously; the slot this stream just gave back is worth waiting for.
                 prefer = wanted;
-                tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + EXHAUSTED_RETRY_INTERVAL)).await;
+                let now = tokio::time::Instant::now();
+                if slow && now >= slow_return_at {
+                    exclude.retain(|index| *index != previous || hard_exclude.contains(index));
+                }
+                tokio::time::sleep_until(deadline.min(now + EXHAUSTED_RETRY_INTERVAL)).await;
                 continue;
             }
-            Ok(Err(GroupSelectionFailure::NoCandidate)) => {
+            Ok(Err(failure @ (GroupSelectionFailure::NoCandidate | GroupSelectionFailure::Maintenance))) => {
                 if reason == SwitchReason::Manual || only.is_some() {
+                    break;
+                }
+                let slow_may_return = slow && exclude.contains(&previous) && !hard_exclude.contains(&previous);
+                if failure == GroupSelectionFailure::Maintenance && !slow_may_return {
                     break;
                 }
                 // Every other member failed in this switch: start a new round over them after a
                 // pause, still bounded by the budget. The replaced member stays out, unless it was only
                 // slow: a stuttering picture is better than none.
-                let slow = reason == SwitchReason::Underrun;
                 exclude.retain(|index| (*index == previous && !slow) || hard_exclude.contains(index));
                 tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + round_pause)).await;
                 round_pause = (round_pause * 2).min(NO_CANDIDATE_RETRY_MAX_INTERVAL);
                 continue;
             }
-            Ok(Err(_)) | Err(_) => break,
+            Err(_) => break,
         };
         let open_deadline = deadline.min(tokio::time::Instant::now() + RUNTIME_OPEN_TIMEOUT);
         let open_req = make_open_request(&ctx, &stream_options, priority, open_deadline);

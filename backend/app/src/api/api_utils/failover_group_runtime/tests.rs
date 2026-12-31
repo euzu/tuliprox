@@ -210,25 +210,78 @@ mod switcher {
         assert!(underrun_switch.is_ok(), "the underrun starts a switch");
     }
 
-    #[tokio::test]
-    async fn slow_member_is_taken_again_when_no_other_member_opens() {
-        let env = GroupPlaybackEnv::builder(&["solis", "korath"])
-            .origin_mode("solis", FakeOriginMode::TsStream(member_ts(0x100, 40)))
-            .origin_mode("korath", FakeOriginMode::Status(503))
-            .build()
-            .await;
-        let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+    /// Starts a switch away from the slow first member and waits until a member plays again.
+    async fn switch_from_slow_member(switcher: &mut GroupSwitcher) {
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
         assert!(switcher.start_switch(&mut host, SwitchReason::Underrun, None));
-        let installed = tokio::time::timeout(Duration::from_secs(8), async {
+        let installed = tokio::time::timeout(Duration::from_secs(10), async {
             while host.installed == 0 {
-                assert!(!matches!(poll(&mut switcher, &mut host).await, GroupPoll::Ended(_)));
+                let polled = poll(switcher, &mut host).await;
+                assert!(!matches!(polled, GroupPoll::Ended(_)), "playback ended: {polled:?}");
             }
         })
         .await;
-        assert!(installed.is_ok(), "the slow member plays on");
+        assert!(installed.is_ok(), "a member plays on");
+    }
+
+    async fn slow_member_env(korath: FakeOriginMode) -> GroupPlaybackEnv {
+        GroupPlaybackEnv::builder(&["solis", "korath"])
+            .max_connections("korath", 1)
+            .origin_mode("solis", FakeOriginMode::TsStream(member_ts(0x100, 40)))
+            .origin_mode("korath", korath)
+            .build()
+            .await
+    }
+
+    #[tokio::test]
+    async fn slow_member_is_taken_again_when_no_other_member_opens() {
+        let env = slow_member_env(FakeOriginMode::Status(503)).await;
+        let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        switch_from_slow_member(&mut switcher).await;
         assert_eq!(switcher.driver.current, 0);
         assert!(env.origin_hits("korath") > 0, "the other member was tried first");
+    }
+
+    #[tokio::test]
+    async fn slow_member_is_taken_again_when_the_other_provider_is_full() {
+        let env = slow_member_env(FakeOriginMode::TsStream(member_ts(0x200, 40))).await;
+        let held = env.hold("korath", -100);
+        assert!(!held.is_empty());
+        let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        switch_from_slow_member(&mut switcher).await;
+        assert_eq!((switcher.driver.current, env.origin_hits("korath")), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn slot_that_frees_soon_goes_to_the_other_member_not_the_slow_one() {
+        let env = slow_member_env(FakeOriginMode::TsStream(member_ts(0x200, 40))).await;
+        let held = env.hold("korath", -100);
+        let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        let app_state = Arc::clone(&env.app_state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for handle in held {
+                app_state.connection_manager.release_provider_handle(Some(handle));
+            }
+        });
+        switch_from_slow_member(&mut switcher).await;
+        assert_eq!(switcher.driver.current, 1);
+    }
+
+    #[tokio::test]
+    async fn slow_member_is_taken_again_when_the_other_provider_is_in_maintenance() {
+        let env = slow_member_env(FakeOriginMode::TsStream(member_ts(0x200, 40))).await;
+        env.app_state.maintenance.add("korath", None, 1).await.expect("maintenance");
+        let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        switch_from_slow_member(&mut switcher).await;
+        assert_eq!((switcher.driver.current, env.origin_hits("korath")), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn slow_member_a_session_is_fixed_to_is_opened_again() {
+        let (env, mut switcher) = fixed_switcher().await;
+        switch_from_slow_member(&mut switcher).await;
+        assert_eq!((switcher.driver.current, env.origin_hits("korath")), (0, 0));
     }
 
     #[tokio::test]
@@ -1223,6 +1276,7 @@ mod switcher {
     /// A switcher whose fingerprint and session token carry a web player session fixed to solis.
     async fn fixed_switcher() -> (GroupPlaybackEnv, GroupSwitcher) {
         let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .origin_mode("solis", FakeOriginMode::TsStream(member_ts(0x100, 40)))
             .origin_mode("korath", FakeOriginMode::TsStream(member_ts(0x200, 4)))
             .build()
             .await;

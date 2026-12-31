@@ -4,7 +4,7 @@
 
 - Fixed: `failover_groups.failover.slow_source_pct` now also catches a source that keeps stopping for a moment. One
   second at full speed reset the check, so such a source was never replaced; now it is reset once the source has
-  caught up. When no other member opens, playback goes on with the slow member instead of ending.
+  caught up. When no other member can take over, playback goes on with the slow member instead of ending.
 - Fixed: human-readable byte sizes and kbps rates now promote to the next unit when two-decimal rounding reaches the unit
   boundary (for example `1.00 MB` instead of `1024.00 KB`, `1.00 Gbps` instead of `1000.00 Mbps`).
 - Fixed: rejected path traversal, absolute paths, and symlink escapes on the Web UI root file route when `web_ui.path`
