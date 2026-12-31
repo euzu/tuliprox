@@ -141,6 +141,8 @@ running member when
 - it is too slow (`underrun`): it delivers less than `failover.slow_source_pct` percent of real-time speed for
   `failover.slow_source_secs`. With 90 % a source must deliver at least 9 seconds of video every 10 seconds;
   a slower source drains the player's buffer and the picture stutters. The speed is measured from the stream's PCR.
+  A source that keeps stopping for a moment counts as slow until it has caught up. If no other member opens, the slow
+  member is opened again, because a stuttering picture is better than none.
 
 With `failover.enabled: false` a group still starts on the best source, but the stream ends with its member.
 

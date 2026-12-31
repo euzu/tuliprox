@@ -736,8 +736,10 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                     break;
                 }
                 // Every other member failed in this switch: start a new round over them after a
-                // pause, still bounded by the budget. The replaced member stays out.
-                exclude.retain(|index| *index == previous || hard_exclude.contains(index));
+                // pause, still bounded by the budget. The replaced member stays out, unless it was only
+                // slow: a stuttering picture is better than none.
+                let slow = reason == SwitchReason::Underrun;
+                exclude.retain(|index| (*index == previous && !slow) || hard_exclude.contains(index));
                 tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + round_pause)).await;
                 round_pause = (round_pause * 2).min(NO_CANDIDATE_RETRY_MAX_INTERVAL);
                 continue;

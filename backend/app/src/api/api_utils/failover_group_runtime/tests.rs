@@ -69,7 +69,10 @@ mod switcher {
     }
 
     async fn switcher(failover: FailoverGroupRuntimeConfig) -> (GroupPlaybackEnv, GroupSwitcher) {
-        let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+        switcher_in(GroupPlaybackEnv::builder(&["solis", "korath"]).build().await, failover)
+    }
+
+    fn switcher_in(env: GroupPlaybackEnv, failover: FailoverGroupRuntimeConfig) -> (GroupPlaybackEnv, GroupSwitcher) {
         disable_burst(&env);
         let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer");
         let ctx = GroupFailoverContext {
@@ -205,6 +208,27 @@ mod switcher {
         })
         .await;
         assert!(underrun_switch.is_ok(), "the underrun starts a switch");
+    }
+
+    #[tokio::test]
+    async fn slow_member_is_taken_again_when_no_other_member_opens() {
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .origin_mode("solis", FakeOriginMode::TsStream(member_ts(0x100, 40)))
+            .origin_mode("korath", FakeOriginMode::Status(503))
+            .build()
+            .await;
+        let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
+        assert!(switcher.start_switch(&mut host, SwitchReason::Underrun, None));
+        let installed = tokio::time::timeout(Duration::from_secs(8), async {
+            while host.installed == 0 {
+                assert!(!matches!(poll(&mut switcher, &mut host).await, GroupPoll::Ended(_)));
+            }
+        })
+        .await;
+        assert!(installed.is_ok(), "the slow member plays on");
+        assert_eq!(switcher.driver.current, 0);
+        assert!(env.origin_hits("korath") > 0, "the other member was tried first");
     }
 
     #[tokio::test]

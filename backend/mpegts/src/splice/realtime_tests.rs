@@ -113,3 +113,48 @@ fn realtime_meter_follows_the_pcr_pid_of_a_new_member() {
     }
     assert_eq!(detected, None, "a real-time member is no underrun");
 }
+
+/// Plays `cycles` times `good` in real time and then waits `stall` for the next 100 ms of media, or for
+/// all the media of the wait when the source `catches_up`. Returns the time of the first underrun.
+fn run_stalls(cycles: u32, good: Duration, stall: Duration, catches_up: bool) -> Option<Duration> {
+    let mut meter = RealtimeMeter::new(90, Duration::from_secs(15));
+    let start = Instant::now();
+    let mut now = start;
+    let mut pcr = 27_000_000_u64;
+    let good_steps = u32::try_from(good.as_millis() / STEP.as_millis()).expect("steps");
+    for _ in 0..cycles {
+        for step in 0..=good_steps {
+            let waited = if step == good_steps { stall } else { STEP };
+            let media = if catches_up { waited } else { STEP };
+            now += waited;
+            let mut packets = Vec::new();
+            for _ in 0..media.as_millis() / STEP.as_millis() {
+                pcr += u64::try_from(STEP.as_micros()).expect("micros") * 27;
+                packets.extend(pcr_packet(PCR_PID, pcr));
+            }
+            if meter.observe(&packets, waited, now) {
+                return Some(now - start);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn realtime_meter_detects_repeated_short_stalls() {
+    // 1.2 s lost every 5 s is 78 % of real time, although most seconds are fine.
+    let detected = run_stalls(20, Duration::from_millis(3_800), Duration::from_millis(1_200), false);
+    assert!(detected.is_some_and(|after| after < Duration::from_secs(26)), "{detected:?}");
+}
+
+#[test]
+fn realtime_meter_ignores_stalls_the_source_makes_up_for() {
+    assert_eq!(run_stalls(30, Duration::ZERO, Duration::from_secs(10), true), None);
+    assert_eq!(run_stalls(30, Duration::from_secs(4), Duration::from_millis(1_200), true), None);
+}
+
+#[test]
+fn realtime_meter_ignores_a_single_stall_and_rare_ones() {
+    assert_eq!(run_stalls(1, Duration::from_secs(10), Duration::from_secs(7), false), None);
+    assert_eq!(run_stalls(10, Duration::from_secs(40), Duration::from_secs(2), false), None);
+}
