@@ -67,7 +67,7 @@ async fn a_live_member_answered_with_a_clip_file_is_skipped_before_the_client_ge
         assert_eq!(response.status(), 200);
         assert!(!response.headers().contains_key(axum::http::header::CONTENT_LENGTH));
         let (body, ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, KORATH_PID)).await;
-        assert!(!ended && !has_pid(&body, SOLIS_PID));
+        assert!(!ended && has_pid(&body, KORATH_PID) && !has_pid(&body, SOLIS_PID));
         assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
     }
 }
