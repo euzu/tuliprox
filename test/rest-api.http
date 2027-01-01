@@ -15,7 +15,7 @@ Content-Type: application/json
 POST {{local}}/auth/token
 Content-Type: application/json
 
-{"username": "test", "password": "test"}
+{"username": "{{web_username}}", "password": "{{web_password}}"}
 
 ### m3u playlist
 GET {{local}}/m3u?username={{username}}&password={{password}}

@@ -228,7 +228,7 @@ pub(in crate::utils::network::request::tests) fn test_retry_config(max_attempts:
     let mut config = Config { connect_timeout_secs: 1, ..Config::default() };
     config.reverse_proxy = Some(ReverseProxyConfig {
         resource_rewrite_disabled: false,
-        rewrite_secret: [0; 16],
+        rewrite_secret: None,
         resource_retry: ResourceRetryConfig {
             max_attempts,
             backoff_millis: 1,

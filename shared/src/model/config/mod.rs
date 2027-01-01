@@ -126,3 +126,15 @@ pub use watch::*;
 pub use web_auth::*;
 pub use web_player::*;
 pub use web_ui::*;
+
+pub(super) fn redact_secret_value(value: &mut String) {
+    if !value.trim().is_empty() {
+        *value = REDACTED_SECRET.to_string();
+    }
+}
+
+pub(super) fn restore_redacted_secret_value(incoming: &mut String, stored: &str) {
+    if incoming.trim() == REDACTED_SECRET && !stored.trim().is_empty() {
+        *incoming = stored.to_string();
+    }
+}

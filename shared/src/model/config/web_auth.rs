@@ -44,4 +44,12 @@ impl WebAuthConfigDto {
             && is_blank_or_default_user_file_path(&self.userfile)
             && is_blank_or_default_user_group_file_path(&self.groupfile)
     }
+
+    /// Replace a non-empty signing secret with [`super::REDACTED_SECRET`].
+    pub fn redact_secrets(&mut self) { super::redact_secret_value(&mut self.secret); }
+
+    /// Put back the stored signing secret when the client returned [`super::REDACTED_SECRET`].
+    pub fn restore_redacted_secrets(&mut self, current: &Self) {
+        super::restore_redacted_secret_value(&mut self.secret, &current.secret);
+    }
 }

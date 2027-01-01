@@ -384,7 +384,7 @@ impl AppConfig {
 
     pub fn get_reverse_proxy_rewrite_secret(&self) -> Option<[u8; 16]> {
         let config = self.config.load();
-        config.reverse_proxy.as_ref().map(|r| r.rewrite_secret)
+        config.reverse_proxy.as_ref().and_then(|r| r.rewrite_secret)
     }
 
     fn intern_get_target_for_user(
@@ -1549,5 +1549,34 @@ mod tests {
         let err = app_config.set_api_proxy(joined).expect_err("a new member joining the group must fail");
         assert!(err.to_string().contains("duplicate value for user 'dave'"), "the joining user is named, got: {err}");
         assert_eq!(live_usernames(&app_config), vec!["alice", "bob"]);
+    }
+
+    #[test]
+    fn rewrite_secret_disabled_and_empty_never_yields_zero_key() {
+        let mut app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let process_secret = shared::defaults::generate_default_encrypt_secret().expect("random secret");
+        app_config.encrypt_secret = process_secret;
+
+        for raw_secret in ["", "not-valid-hex"] {
+            let dto = shared::model::ConfigDto {
+                reverse_proxy: Some(shared::model::ReverseProxyConfigDto {
+                    resource_rewrite_disabled: true,
+                    rewrite_secret: raw_secret.to_string(),
+                    ..Default::default()
+                }),
+                ..shared::model::ConfigDto::default()
+            };
+            app_config.config.store(Arc::new(Config::from(&dto)));
+
+            let derived = app_config.get_encrypt_secret();
+            assert_ne!(derived, [0u8; 16], "derived key must never be all zero for '{raw_secret}'");
+            assert_eq!(derived, process_secret);
+
+            let forged = shared::utils::seal_web_ui_resource_url(&[0u8; 16], "http://127.0.0.1/secret");
+            assert!(
+                shared::utils::open_web_ui_resource_url(&derived, &forged).is_err(),
+                "token signed with zero key must be rejected"
+            );
+        }
     }
 }

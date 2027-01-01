@@ -392,7 +392,7 @@ impl From<&HlsCacheConfig> for HlsCacheConfigDto {
 #[derive(Debug, Clone)]
 pub struct ReverseProxyConfig {
     pub resource_rewrite_disabled: bool,
-    pub rewrite_secret: [u8; 16],
+    pub rewrite_secret: Option<[u8; 16]>,
     pub resource_retry: ResourceRetryConfig,
     pub disabled_header: Option<ReverseProxyDisabledHeaderConfig>,
     pub stream: Option<StreamConfig>,
@@ -412,7 +412,7 @@ impl From<&ReverseProxyConfigDto> for ReverseProxyConfig {
     fn from(dto: &ReverseProxyConfigDto) -> Self {
         Self {
             resource_rewrite_disabled: dto.resource_rewrite_disabled,
-            rewrite_secret: hex_to_u8_16(&dto.rewrite_secret).unwrap_or_default(),
+            rewrite_secret: hex_to_u8_16(dto.rewrite_secret.trim()).ok(),
             resource_retry: dto.resource_retry.as_ref().map_or_else(ResourceRetryConfig::default, Into::into),
             disabled_header: dto.disabled_header.as_ref().map(|d| ReverseProxyDisabledHeaderConfig {
                 referer_header: d.referer_header,
@@ -451,7 +451,7 @@ impl From<&ReverseProxyConfig> for ReverseProxyConfigDto {
     fn from(instance: &ReverseProxyConfig) -> Self {
         Self {
             resource_rewrite_disabled: instance.resource_rewrite_disabled,
-            rewrite_secret: u8_16_to_hex(&instance.rewrite_secret),
+            rewrite_secret: instance.rewrite_secret.as_ref().map_or_else(String::new, u8_16_to_hex),
             resource_retry: Some(ResourceRetryConfigDto::from(&instance.resource_retry)),
             disabled_header: instance.disabled_header.as_ref().map(|d| ReverseProxyDisabledHeaderConfigDto {
                 referer_header: d.referer_header,

@@ -174,13 +174,13 @@ groups the user defaults to `admin`.
 
 `user.txt` is environment-injectable only in the sense that the *path* may come from a CLI/`${env:...}` path; the
 hashes themselves are generated on the machine and are never committed. The `config/user.txt` shipped in this
-repository contains sample hashes for the demo accounts `test` / `nobody` documented in `config/README.md` — replace
-them before going live.
+repository contains comments only and no default accounts — generate your own accounts with `tuliprox --genpwd`.
 
 ## JWT secret (`web_ui.auth.secret`)
 
-If `web_ui.auth.secret` is omitted, Tuliprox generates one in-memory and **all active logins are invalidated on every
-restart**. For production, pin a static 64-character hexadecimal string and keep it stable:
+If `web_ui.auth.secret` is empty or shorter than 32 bytes, Tuliprox logs an error and generates a random secret
+in-memory for the running process, so **all active logins are invalidated on every restart**. For production, pin a
+static secret of at least 32 random characters (for example a 64-character hex string) and keep it stable:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"

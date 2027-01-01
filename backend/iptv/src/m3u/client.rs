@@ -176,7 +176,7 @@ mod tests {
             connect_timeout_secs: 1,
             reverse_proxy: Some(ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: ResourceRetryConfig {
                     max_attempts: 1,
                     backoff_millis: 1,

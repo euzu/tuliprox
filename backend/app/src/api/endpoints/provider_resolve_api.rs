@@ -186,7 +186,7 @@ async fn provider_resolve(
     let Some((user, target)) = app_state.app_config.get_target_for_username(&decoded.username) else {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     };
-    if target.id != decoded.target_id {
+    if target.id != decoded.target_id || !decoded.matches_credentials(&secret, &user.username, &user.password) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let user = match app_state.check_network_access(&user, &fingerprint) {
@@ -452,5 +452,118 @@ mod tests {
 
         assert!(location.starts_with("http://proxy.example.com/"), "{location}");
         assert!(!location.contains("provider.example.com"), "{location}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn provider_resolve_token_rejects_after_password_change() {
+        use crate::{
+            model::{
+                ApiProxyConfig, Config, ConfigSource, ConfigTarget, SourcesConfig, TargetOutput, XtreamTargetOutput,
+            },
+            utils::PROVIDER_RESOLVE_ROUTE_PREFIX,
+        };
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use shared::model::{ApiProxyConfigDto, ProxyUserCredentialsDto, TargetUserDto};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let app_state = crate::api::model::create_test_app_state(Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".to_string(),
+            options: None,
+            sort: None,
+            filter: shared::foundation::Filter::default().into(),
+            output: vec![TargetOutput::Xtream(XtreamTargetOutput::default())],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::new(arc_swap::ArcSwapOption::new(None)),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: crate::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: Vec::new(),
+            sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let set_users = |alice_password: &str| {
+            let dto = ApiProxyConfigDto {
+                server: vec![shared::model::ApiProxyServerInfoDto {
+                    name: "default".to_string(),
+                    protocol: "http".to_string(),
+                    host: "proxy.example.com".to_string(),
+                    ..Default::default()
+                }],
+                user: vec![TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![
+                        ProxyUserCredentialsDto {
+                            username: "alice".to_string(),
+                            password: alice_password.to_string(),
+                            ..Default::default()
+                        },
+                        ProxyUserCredentialsDto {
+                            username: "bob".to_string(),
+                            password: "bob-password".to_string(),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+                ..Default::default()
+            };
+            app_state.app_config.set_api_proxy(ApiProxyConfig::from(&dto)).expect("api proxy");
+        };
+        set_users("old-password");
+
+        let secret = app_state.get_encrypt_secret();
+        let payload = crate::utils::ProviderResolvePlaylistItemToken::new(
+            &secret,
+            "alice",
+            "old-password",
+            1,
+            81_356,
+            XtreamCluster::Video,
+        );
+        assert!(payload.matches_credentials(&secret, "alice", "old-password"));
+        assert!(!payload.matches_credentials(&secret, "bob", "bob-password"));
+        assert!(!payload.matches_credentials(&secret, "bob", "old-password"));
+        let token = crate::utils::encode_provider_resolve_playlist_item_token(&secret, &payload).expect("token");
+
+        let router = super::provider_resolve_api_register()
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(Arc::clone(&app_state));
+
+        let before = router
+            .clone()
+            .oneshot(
+                Request::builder().uri(format!("{PROVIDER_RESOLVE_ROUTE_PREFIX}/{token}")).body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::NOT_FOUND, "valid token passes auth before password change");
+
+        set_users("new-password");
+        let after = router
+            .oneshot(
+                Request::builder().uri(format!("{PROVIDER_RESOLVE_ROUTE_PREFIX}/{token}")).body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::FORBIDDEN, "token must be rejected after password change");
     }
 }

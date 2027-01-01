@@ -1581,14 +1581,13 @@ async fn m3u_api_catchup(
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         }
     };
-    let M3uCatchupToken { username, target_id, virtual_id } = decoded;
-
-    let Some((user, target)) = app_state.app_config.get_target_for_username(&username) else {
+    let Some((user, target)) = app_state.app_config.get_target_for_username(&decoded.username) else {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     };
-    if target.id != target_id {
+    if target.id != decoded.target_id || !decoded.matches_credentials(&secret, &user.username, &user.password) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
+    let M3uCatchupToken { virtual_id, .. } = decoded;
     let user = match app_state.check_network_access(&user, &fingerprint) {
         Ok(user) => user,
         Err(err) => return err.into_player_response(app_state.app_config.get_auth_error_status()),
@@ -3437,5 +3436,105 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(!body.contains("http://provider.example/live.ts"), "{body}");
         assert!(body.contains("alice/pass/100"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn m3u_catchup_token_rejects_after_password_change() {
+        use crate::model::{ApiProxyConfig, ConfigSource, ConfigTarget, M3uTargetOutput, SourcesConfig, TargetOutput};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use shared::model::{ApiProxyConfigDto, ProxyUserCredentialsDto, TargetUserDto};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let app_state = crate::api::model::create_test_app_state(crate::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".to_string(),
+            options: None,
+            sort: None,
+            filter: shared::foundation::Filter::default().into(),
+            output: vec![TargetOutput::M3u(M3uTargetOutput {
+                filename: None,
+                include_type_in_url: false,
+                mask_redirect_url: false,
+                filter: None,
+            })],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::new(arc_swap::ArcSwapOption::new(None)),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: crate::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: Vec::new(),
+            sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let set_users = |alice_password: &str| {
+            let dto = ApiProxyConfigDto {
+                user: vec![TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![
+                        ProxyUserCredentialsDto {
+                            username: "alice".to_string(),
+                            password: alice_password.to_string(),
+                            ..Default::default()
+                        },
+                        ProxyUserCredentialsDto {
+                            username: "bob".to_string(),
+                            password: "bob-password".to_string(),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+                ..Default::default()
+            };
+            app_state.app_config.set_api_proxy(ApiProxyConfig::from(&dto)).expect("api proxy");
+        };
+        set_users("old-password");
+
+        let secret = app_state.get_encrypt_secret();
+        let token = crate::iptv::m3u::encode_m3u_catchup_token(
+            &secret,
+            &crate::iptv::m3u::M3uCatchupToken::new(&secret, "alice", "old-password", 1, 100),
+        )
+        .expect("token");
+
+        let decoded = crate::iptv::m3u::decode_m3u_catchup_token(&secret, &token).expect("decode");
+        assert!(decoded.matches_credentials(&secret, "alice", "old-password"));
+        assert!(!decoded.matches_credentials(&secret, "bob", "bob-password"));
+        assert!(!decoded.matches_credentials(&secret, "bob", "old-password"));
+
+        let router = super::m3u_api_register()
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(Arc::clone(&app_state));
+
+        let before = router
+            .clone()
+            .oneshot(Request::builder().uri(format!("/m3u-catchup/{token}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::NOT_FOUND, "valid token passes auth before password change");
+
+        set_users("new-password");
+        let after = router
+            .oneshot(Request::builder().uri(format!("/m3u-catchup/{token}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::FORBIDDEN, "token must be rejected after password change");
     }
 }

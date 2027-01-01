@@ -849,7 +849,7 @@ async fn test_provider_request_chain_starts_from_last_successful_url() {
     cfg.accept_insecure_ssl_certificates = true;
     cfg.reverse_proxy = Some(ReverseProxyConfig {
         resource_rewrite_disabled: false,
-        rewrite_secret: [0; 16],
+        rewrite_secret: None,
         resource_retry: ResourceRetryConfig { max_attempts: 1, ..ResourceRetryConfig::default() },
         disabled_header: None,
         stream: None,
@@ -919,7 +919,7 @@ async fn test_provider_request_chain_restarts_from_first_url_when_policy_request
     cfg.accept_insecure_ssl_certificates = true;
     cfg.reverse_proxy = Some(ReverseProxyConfig {
         resource_rewrite_disabled: false,
-        rewrite_secret: [0; 16],
+        rewrite_secret: None,
         resource_retry: ResourceRetryConfig { max_attempts: 1, ..ResourceRetryConfig::default() },
         disabled_header: None,
         stream: None,
@@ -999,7 +999,7 @@ async fn test_on_connect_error_try_next_ip_before_provider_rotation() {
     cfg.accept_insecure_ssl_certificates = true;
     cfg.reverse_proxy = Some(ReverseProxyConfig {
         resource_rewrite_disabled: false,
-        rewrite_secret: [0; 16],
+        rewrite_secret: None,
         resource_retry: ResourceRetryConfig { max_attempts: 1, ..ResourceRetryConfig::default() },
         disabled_header: None,
         stream: None,

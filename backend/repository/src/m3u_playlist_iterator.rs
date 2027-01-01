@@ -232,6 +232,7 @@ fn apply_rewrite_with_signed(
                     encrypt_secret,
                     ctx.base_url,
                     ctx.username,
+                    ctx.password,
                     target_id,
                     m3u_pli.virtual_id.get(),
                     effective_source_url.as_ref(),

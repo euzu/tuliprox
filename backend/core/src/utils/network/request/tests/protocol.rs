@@ -578,7 +578,7 @@ async fn manual_redirect_provider_failover_restarts_from_provider_entry() {
     let mut cfg = Config { connect_timeout_secs: 1, ..Config::default() };
     cfg.reverse_proxy = Some(ReverseProxyConfig {
         resource_rewrite_disabled: false,
-        rewrite_secret: [0; 16],
+        rewrite_secret: None,
         resource_retry: ResourceRetryConfig { max_attempts: 1, ..ResourceRetryConfig::default() },
         disabled_header: None,
         stream: None,

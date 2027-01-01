@@ -1125,7 +1125,7 @@ async fn shared_start_abort_does_not_leak_meter_registration() {
     config.config = Arc::new(ArcSwap::from_pointee(Config {
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(crate::model::StreamConfig { metrics_enabled: true, ..crate::model::StreamConfig::default() }),

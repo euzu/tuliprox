@@ -514,7 +514,7 @@ mod tests {
             user_access_control: true,
             reverse_proxy: Some(ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: crate::model::ResourceRetryConfig::default(),
                 disabled_header: None,
                 stream: Some(StreamConfig {
@@ -665,7 +665,7 @@ mod tests {
             user_access_control: true,
             reverse_proxy: Some(ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: crate::model::ResourceRetryConfig::default(),
                 disabled_header: None,
                 stream: Some(StreamConfig {
@@ -851,7 +851,7 @@ mod tests {
             user_access_control: true,
             reverse_proxy: Some(ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: crate::model::ResourceRetryConfig::default(),
                 disabled_header: None,
                 stream: Some(StreamConfig {

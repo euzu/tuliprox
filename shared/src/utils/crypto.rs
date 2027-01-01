@@ -9,6 +9,27 @@ const AUTH_TOKEN_IV_LEN: usize = 16;
 const AUTH_TOKEN_MAC_LEN: usize = 32;
 const WEB_UI_RESOURCE_DOMAIN: &[u8] = b"tuliprox.web-ui.resource.v1";
 const HLS_RESOURCE_DOMAIN: &[u8] = b"tuliprox.hls.resource.v1";
+const CREDENTIAL_FINGERPRINT_CONTEXT: &str = "tuliprox.credential-fingerprint.v1";
+pub const CREDENTIAL_FINGERPRINT_LEN: usize = 8;
+
+/// Length-checked, branch-free byte comparison.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[must_use]
+pub fn credential_fingerprint(secret: &[u8; 16], username: &str, password: &str) -> [u8; CREDENTIAL_FINGERPRINT_LEN] {
+    let key = blake3::derive_key(CREDENTIAL_FINGERPRINT_CONTEXT, secret);
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    hasher.update(&(username.len() as u64).to_be_bytes());
+    hasher.update(username.as_bytes());
+    hasher.update(&(password.len() as u64).to_be_bytes());
+    hasher.update(password.as_bytes());
+    let mut fingerprint = [0u8; CREDENTIAL_FINGERPRINT_LEN];
+    fingerprint.copy_from_slice(&hasher.finalize().as_bytes()[..CREDENTIAL_FINGERPRINT_LEN]);
+    fingerprint
+}
 
 fn token_mac_key(secret: &[u8; 16], domain: &[u8]) -> [u8; AUTH_TOKEN_MAC_LEN] {
     let mut hasher = blake3::Hasher::new();

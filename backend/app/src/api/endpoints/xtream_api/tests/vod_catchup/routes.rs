@@ -760,7 +760,7 @@ async fn switched_off_live_channel_stays_off_with_epg_replay_configured() {
     let secret = fix.app.get_encrypt_secret();
     let token = crate::iptv::m3u::encode_m3u_catchup_token(
         &secret,
-        &crate::iptv::m3u::M3uCatchupToken { username: "alice".into(), target_id: fix.target.id, virtual_id: vid },
+        &crate::iptv::m3u::M3uCatchupToken::new(&secret, "alice", "pass", fix.target.id, vid),
     )
     .expect("catchup token");
     let res = fix.response(&format!("/m3u-catchup/{token}?v0={t}&v1=1800")).await;

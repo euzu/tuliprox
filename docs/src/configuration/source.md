@@ -3145,6 +3145,9 @@ Generates local `.strm` files for Emby, Jellyfin, or Kodi-based library ingestio
 > `emby`, or `jellyfin`, for example `style: plex` -> `style: jellyfin`. For Plex use cases, use the
 > `hdhomerun` integration instead. Leaving `style: plex` in the configuration will fail validation.
 
+STRM resolve links are bound to the credentials of the configured user. They stop working after a password change or a
+user rename; run the STRM update again. This also applies once to all links written by a version without this binding.
+
 #### `strm` Parameters
 
 | Parameter                 | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                                             |

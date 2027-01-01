@@ -938,7 +938,7 @@ mod tests {
             storage_dir: storage_dir.to_string_lossy().into_owned(),
             reverse_proxy: Some(ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: ResourceRetryConfig { max_attempts: 1, ..ResourceRetryConfig::default() },
                 disabled_header: None,
                 stream: None,
