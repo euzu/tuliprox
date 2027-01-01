@@ -345,6 +345,33 @@ mod switcher {
     }
 
     #[tokio::test]
+    async fn failed_slow_reopen_while_others_are_full_starts_a_new_round() {
+        let env = GroupPlaybackEnv::builder(&["solis", "korath", "maris"])
+            .max_connections("maris", 1)
+            .origin_mode("solis", FakeOriginMode::Status(503))
+            .origin_mode("korath", FakeOriginMode::Status(503))
+            .origin_mode("maris", FakeOriginMode::TsStream(member_ts(0x300, 40)))
+            .build()
+            .await;
+        let _held = env.hold("maris", -100);
+        let (env, switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        let request = SwitchRequest {
+            shared_allocation: None,
+            stream_uid: None,
+            previous: 0,
+            exclude: vec![0],
+            prefer: None,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+            reason: SwitchReason::Underrun,
+        };
+        assert!(switch_member(Arc::clone(&switcher.driver.ctx), request).await.is_none());
+        // The other member is tried again before each further reopen of the slow member.
+        let (solis, korath) = (env.origin_hits("solis"), env.origin_hits("korath"));
+        assert!(korath >= 2 && korath >= solis, "slow member {solis} times, other member {korath} times");
+        assert_eq!(env.origin_hits("maris"), 0);
+    }
+
+    #[tokio::test]
     async fn slow_member_a_session_is_fixed_to_is_opened_again() {
         let (env, mut switcher) = fixed_switcher().await;
         switch_from_slow_member(&mut switcher).await;

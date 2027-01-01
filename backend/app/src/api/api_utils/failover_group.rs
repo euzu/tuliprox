@@ -1046,6 +1046,20 @@ pub(crate) async fn member_playback_url(
     .map(|(_, url)| Arc::<str>::from(url))
 }
 
+/// A fresh Stalker link for `member` after the portal rejected the cached one. The refresh waits on
+/// the account lock and the portal, so it must not outlive the open budget.
+async fn fresh_stalker_link(
+    app_state: &Arc<AppState>,
+    input: &ConfigInput,
+    member: &GroupMember,
+    allocated: &Arc<str>,
+    deadline: tokio::time::Instant,
+) -> Option<(Arc<str>, String)> {
+    let kind = stalker_stream_kind(member.cluster, member.item_type);
+    let refresh = resolve_stalker_stream_for_account(app_state, input, allocated, member.provider_id, kind, true);
+    tokio::time::timeout_at(deadline, refresh).await.ok().flatten()
+}
+
 /// Why an open produced no usable provider body, `None` when it did. A custom video in place of
 /// the body counts as a failure.
 pub(crate) fn open_failure_class(details: &StreamDetails) -> Option<FailureClass> {
@@ -1191,15 +1205,7 @@ pub(crate) async fn open_group_member(
     if input.input_type.is_stalker() {
         let status = details.stream_info.as_ref().map(|(_, status, _, _)| *status);
         if should_refresh_stalker_playback(input.input_type, true, status) {
-            let fresh = resolve_stalker_stream_for_account(
-                app_state,
-                &input,
-                &allocated,
-                member.provider_id,
-                stalker_stream_kind(member.cluster, member.item_type),
-                true,
-            )
-            .await;
+            let fresh = fresh_stalker_link(app_state, &input, &member, &allocated, open_deadline).await;
             if let Some((_, fresh)) = fresh.filter(|(_, fresh)| fresh.as_str() != url.as_ref()) {
                 match open_member_details(req, &input, &member, &open_channel, &fresh, &allocated, None, open_deadline)
                     .await

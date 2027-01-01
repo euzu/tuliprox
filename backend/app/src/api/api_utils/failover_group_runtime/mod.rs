@@ -750,6 +750,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
         let wanted = prefer.take();
         let excluded = excluded_members(app_state, &ctx.group, &ctx.user, priority, &exclude);
         let req = make_selection_request(&ctx, mode.clone(), priority, &excluded, &demoted_inputs, wanted, only);
+        let mut slow_returned = false;
         let acquired = match tokio::time::timeout_at(deadline, acquire_group_member(app_state, req)).await {
             Ok(Ok(acquired)) => acquired,
             Ok(Err(GroupSelectionFailure::Exhausted)) => {
@@ -777,6 +778,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                     continue;
                 };
                 slow_return_at = now + NO_CANDIDATE_RETRY_INTERVAL;
+                slow_returned = true;
                 acquired
             }
             Ok(Err(failure @ (GroupSelectionFailure::NoCandidate | GroupSelectionFailure::Maintenance))) => {
@@ -815,6 +817,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                     continue;
                 };
                 retried_others = false;
+                slow_returned = true;
                 acquired
             }
             Err(_) => break,
@@ -847,6 +850,12 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                     hard_exclude.push(failure.index);
                 }
                 exclude.push(failure.index);
+                if slow_returned {
+                    // The slow member failed to open again: the others get a new round first, after a pause.
+                    exclude.retain(|index| *index == previous || hard_exclude.contains(index));
+                    tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + round_pause)).await;
+                    round_pause = (round_pause * 2).min(NO_CANDIDATE_RETRY_MAX_INTERVAL);
+                }
             }
         }
     }
