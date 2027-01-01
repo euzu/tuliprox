@@ -15,8 +15,8 @@ fn upstream_error_class_follows_http_status() {
 
 mod switcher {
     use super::super::{
-        clock_now, GroupEnd, GroupFailoverContext, GroupFailoverDriver, GroupPoll, GroupSwitcher, ManualSwitchCommand,
-        MemberHost, RuntimeMember, SwitchError,
+        clock_now, switch_member, GroupEnd, GroupFailoverContext, GroupFailoverDriver, GroupPoll, GroupSwitcher,
+        ManualSwitchCommand, MemberHost, RuntimeMember, SwitchError, SwitchRequest,
     };
     use crate::api::{
         api_utils::tests::group_playback_support::{
@@ -295,6 +295,29 @@ mod switcher {
         let (env, mut switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
         switch_from_slow_member(&mut switcher).await;
         assert_eq!((switcher.driver.current, env.origin_hits("korath")), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn new_round_tries_an_excluded_member_before_the_slow_one() {
+        let env = GroupPlaybackEnv::builder(&["solis", "korath", "maris"])
+            .origin_mode("solis", FakeOriginMode::TsStream(member_ts(0x100, 40)))
+            .origin_mode("korath", FakeOriginMode::TsStream(member_ts(0x200, 40)))
+            .origin_mode("maris", FakeOriginMode::Status(503))
+            .build()
+            .await;
+        let (env, switcher) = switcher_in(env, FailoverGroupRuntimeConfig::default());
+        let request = SwitchRequest {
+            shared_allocation: None,
+            stream_uid: None,
+            previous: 0,
+            exclude: vec![0, 1],
+            prefer: None,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            reason: SwitchReason::Underrun,
+        };
+        let member = switch_member(Arc::clone(&switcher.driver.ctx), request).await;
+        assert_eq!(member.map(|member| member.index), Some(1));
+        assert_eq!((env.origin_hits("solis"), env.origin_hits("maris")), (0, 1));
     }
 
     #[tokio::test]

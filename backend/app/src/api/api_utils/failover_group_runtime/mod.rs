@@ -9,8 +9,8 @@ use super::{
     connection_priority_for_kind,
     failover_group::{
         acquire_group_member, effective_client_ip, end_fixed_member_streams, excluded_members, fix_switched_member,
-        fix_switched_viewers, fixed_member_index_for, open_group_member, record_member_failure, GroupOpenRequest,
-        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
+        fix_switched_viewers, fixed_member_index_for, open_group_member, record_member_failure, AcquiredMember,
+        GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
     },
     get_stream_options, StreamResponseMode,
 };
@@ -688,6 +688,23 @@ async fn restore_previous_member(
     adopt_member(ctx, shared_allocation, stream_uid, previous, SwitchReason::Manual, opened, stream).await
 }
 
+/// Asks for the slow member alone, so it never wins against another member and its own paused circuit
+/// does not hold it back.
+async fn acquire_slow_member(
+    ctx: &GroupFailoverContext,
+    mode: SelectionMode,
+    priority: i8,
+    hard_exclude: &[usize],
+    demoted_inputs: &[Arc<str>],
+    previous: usize,
+    deadline: tokio::time::Instant,
+) -> Option<AcquiredMember> {
+    let app_state = &ctx.app_state;
+    let excluded = excluded_members(app_state, &ctx.group, &ctx.user, priority, hard_exclude);
+    let req = make_selection_request(ctx, mode, priority, &excluded, demoted_inputs, None, Some(previous));
+    tokio::time::timeout_at(deadline, acquire_group_member(app_state, req)).await.ok().and_then(Result::ok)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -> Option<RuntimeMember> {
     let SwitchRequest { previous, mut exclude, mut prefer, deadline, reason, shared_allocation, stream_uid } = request;
@@ -700,6 +717,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
     // account (auth, capacity) or delivers nothing that can be spliced.
     let mut hard_exclude: Vec<usize> = Vec::new();
     let mut round_pause = NO_CANDIDATE_RETRY_INTERVAL;
+    let mut retried_others = false;
     // A shared producer keeps its failover for every viewer. A direct stream of a web player
     // session fixed to one member only ever reopens that member, and a manual switch is exempt.
     let only = if reason == SwitchReason::Manual || ctx.shared_key.is_some() {
@@ -739,23 +757,18 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                 // asynchronously; the slot this stream just gave back is worth waiting for.
                 prefer = wanted;
                 let now = tokio::time::Instant::now();
-                // No other member has a free slot: the slow member may return. It is asked for alone, so
-                // it never wins against another member and its own paused circuit does not hold it back.
+                // No other member has a free slot: the slow member may return.
                 let returned = if slow && only.is_none() && now >= slow_return_at {
-                    let excluded = excluded_members(app_state, &ctx.group, &ctx.user, priority, &hard_exclude);
-                    let req = make_selection_request(
+                    acquire_slow_member(
                         &ctx,
                         mode.clone(),
                         priority,
-                        &excluded,
+                        &hard_exclude,
                         &demoted_inputs,
-                        None,
-                        Some(previous),
-                    );
-                    tokio::time::timeout_at(deadline, acquire_group_member(app_state, req))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
+                        previous,
+                        deadline,
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -770,17 +783,37 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                 if reason == SwitchReason::Manual || only.is_some() {
                     break;
                 }
-                let slow_may_return = slow && exclude.contains(&previous) && !hard_exclude.contains(&previous);
-                if failure == GroupSelectionFailure::Maintenance && !slow_may_return {
+                let maintenance = failure == GroupSelectionFailure::Maintenance;
+                let slow_may_return = slow && !hard_exclude.contains(&previous);
+                if maintenance && !slow_may_return {
                     break;
                 }
-                // Every other member failed in this switch: start a new round over them after a
-                // pause, still bounded by the budget. The replaced member stays out, unless it was only
-                // slow: a stuttering picture is better than none.
-                exclude.retain(|index| (*index == previous && !slow) || hard_exclude.contains(index));
-                tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + round_pause)).await;
-                round_pause = (round_pause * 2).min(NO_CANDIDATE_RETRY_MAX_INTERVAL);
-                continue;
+                // The slow member returns only after a new round over the others found none or all of
+                // them are in maintenance: a stuttering picture is better than none.
+                let returned = if slow_may_return && (maintenance || retried_others) {
+                    acquire_slow_member(
+                        &ctx,
+                        mode.clone(),
+                        priority,
+                        &hard_exclude,
+                        &demoted_inputs,
+                        previous,
+                        deadline,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                let Some(acquired) = returned else {
+                    // Every other member failed in this switch: start a new round over them after a
+                    // pause, still bounded by the budget. The replaced member stays out.
+                    exclude.retain(|index| *index == previous || hard_exclude.contains(index));
+                    retried_others = true;
+                    tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + round_pause)).await;
+                    round_pause = (round_pause * 2).min(NO_CANDIDATE_RETRY_MAX_INTERVAL);
+                    continue;
+                };
+                acquired
             }
             Err(_) => break,
         };
