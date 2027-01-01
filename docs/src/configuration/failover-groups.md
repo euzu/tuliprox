@@ -91,8 +91,8 @@ When a client starts a group, Tuliprox ranks the members and opens the best one 
 - **Capacity.** A member with a free provider connection wins over a better member that would need the grace slot
   (`allow_provider_grace`) or the preemption of a lower-priority stream. Inputs in maintenance are skipped.
 - **Start attempts.** If a member cannot be opened (HTTP error, provider refuses the account, no MPEG-TS/playlist in
-  the first bytes, no answer), the next member is tried, up to `start.max_attempts` and bounded by
-  `start.timeout_secs`. A provider that does not answer at all is given up after 4 seconds per member.
+  the first bytes, a short clip file instead of a live stream, no answer), the next member is tried, up to
+  `start.max_attempts` and bounded by `start.timeout_secs`. A provider that does not answer at all is given up after 4 seconds per member.
 - **Pausing failing sources.** `circuit.source_failures` consecutive failures of one member pause it for
   `circuit.cooldown_secs`, doubling up to `circuit.cooldown_max_secs` while it keeps failing. Failures of at least two
   different members of one input within `circuit.input_window_secs` (`circuit.input_failures` in total) put the whole

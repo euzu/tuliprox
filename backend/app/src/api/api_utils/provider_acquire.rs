@@ -1571,7 +1571,7 @@ async fn build_open_stream_response<'a>(
     mut opened: OpenedStream,
 ) -> StreamPlaybackOutcome {
     // let content_length = get_stream_content_length(provider_response.as_ref());
-    let provider_response = opened
+    let mut provider_response = opened
         .stream_details
         .stream_info
         .as_ref()
@@ -1617,6 +1617,11 @@ async fn build_open_stream_response<'a>(
     prepared.user_agent_stream_index = user_agent_stream_index;
     ensure_media_session(request, derived, &mut prepared, provider_name.as_deref(), &actual_request_url).await;
     let has_group_runtime = opened.group_runtime.is_some();
+    if prepared.is_stream_shared || has_group_runtime {
+        if let Some((headers, ..)) = provider_response.as_mut() {
+            tuliprox_session::response_headers::remove_fixed_body_headers(headers);
+        }
+    }
     build_group_failover(request, derived, &mut prepared, &mut opened);
 
     let OpenedStream { stream_details, input, stream_channel, .. } = opened;

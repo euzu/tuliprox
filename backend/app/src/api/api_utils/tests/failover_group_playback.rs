@@ -88,7 +88,10 @@ async fn non_ts_first_chunk_fails_over() {
 async fn ts_with_leading_garbage_is_accepted() {
     let mut body = vec![0u8; 17];
     body.extend(ts_fixture());
-    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).origin_body("solis", "video/mp2t", body).build().await;
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .origin_mode("solis", FakeOriginMode::FixedBytes(body))
+        .build()
+        .await;
     assert_eq!(env.get_xtream_live(env.group_vid).await.status(), 200);
     assert_eq!(env.origin_hits("korath"), 0);
 }
@@ -753,12 +756,18 @@ async fn group_member_bind_rejects_stale_binding_generation_and_releases_member_
 
 /// One user connection, one provider connection and an archive of seven days.
 async fn single_slot_archive_env(archive_type: &str, archive: &[u8]) -> GroupPlaybackEnv {
+    // The same origin answers live requests, where a body with a length is a clip file.
+    let origin = if archive_type == "video/mp2t" {
+        FakeOriginMode::FixedBytes(archive.to_vec())
+    } else {
+        FakeOriginMode::Body { content_type: archive_type.to_string(), bytes: archive.to_vec() }
+    };
     GroupPlaybackEnv::builder(&["korath"])
         .max_connections("korath", 1)
         .user_limit(1)
         .admission(vec![])
         .with_member_archives(&[Some(7)])
-        .origin_body("korath", archive_type, archive.to_vec())
+        .origin_mode("korath", origin)
         .build()
         .await
 }
