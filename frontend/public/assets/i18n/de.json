@@ -855,7 +855,7 @@
       "MAX_CONNECTIONS": "Simultaneous stream limit inherited by plan members whose own value is 0/unset. 0 = unlimited. Enforcement requires user_access_control.",
       "SOFT_CONNECTIONS": "Additional preemptible provider slots inherited by plan members whose own value is 0/unset.",
       "FILTER": "Filter DSL expression restricting the content visible to plan members. Combined with a member's own filter using AND, so it can only narrow, never widen.",
-      "TRIAL": "Optional trial window with a unit, e.g. 24h, 7d, 30d. When set, users newly created on this plan without their own expiry get an automatic trial expiry and Trial status. Applied only at user creation; enforcement requires user_access_control. Leave empty for no trial.",
+      "TRIAL": "Optionale Dauer in der Reihenfolge y/M/w/d/h/m (M = Monate, m = Minuten; Leerzeichen zwischen Teilen erlaubt, z. B. 6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m) oder unlimited. Zeitlich begrenzte Tarife setzen bei neuen Benutzern ohne eigenes Ablaufdatum automatisch ein UTC-Ablaufdatum und den Status Trial; unlimited lässt neue Benutzer ohne Ablaufdatum. Gilt nur bei Benutzererstellung; die Durchsetzung erfordert user_access_control. Leer lassen für keine Vorgabe.",
       "PLAYER_API_ENABLED": "Aktiviert oder deaktiviert den Player-API-Zugriff (/api/v1/me/*, MCP-Player-Tools) für Plan-Mitglieder. Falls nicht gesetzt, folgt der Wert dem Web-UI-Zugriff (ui_enabled).",
       "COMMENT": "Optional free-form description of this plan.",
       "SOURCE_SWITCH": "Erlaubt dem Player, die Failover-Quellen eines laufenden Streams anzuzeigen und manuell auf eine andere Quelle zu wechseln oder abzuspalten.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
@@ -2277,6 +2277,7 @@
     "RECORDING": "Recording",
     "PLAYER_FEATURES": "Player-Funktionen",
     "PLAYER_FEATURES_HINT": "Funktionen gelten für Playlist-Benutzer mit Player-API-Zugriff (player_features.api_enabled, ungesetzt folgt ui_enabled).",
+    "PLAN_TRIAL_HINT": "Beispiele: 6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m oder unlimited (M = Monate, m = Minuten)",
     "SOURCE_SWITCH": "Quellenwahl",
     "JOINABLE_STREAMS": "Geteilte Streams beitreten",
     "FREE_SHARED_JOINS": "Kostenlose geteilte Verbindungen",
@@ -4158,7 +4159,8 @@
       "PROXY_NAME_DUPLICATE": "Proxy \"{name}\" existiert bereits.",
       "PROXY_URL_REQUIRED": "Eine Proxy-URL ist erforderlich, sofern Direkt nicht aktiviert ist.",
       "PROXY_CREDENTIALS_INCOMPLETE": "Benutzername und Passwort muessen zusammen angegeben werden.",
-      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" ist bereits Proxy \"{proxy}\" zugewiesen."
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" ist bereits Proxy \"{proxy}\" zugewiesen.",
+      "PLAN_TRIAL_DURATION_INVALID": "Verwenden Sie y, M (Monate), w, d, h, m (Minuten) in dieser Reihenfolge mit Zahlen von 1 bis 10000 und optionalen Leerzeichen zwischen Teilen (z. B. 1y 6M 10d, 1y6M10d6h30m) oder unlimited."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",

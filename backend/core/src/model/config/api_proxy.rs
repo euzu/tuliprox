@@ -6,6 +6,7 @@ use shared::{
         ApiProxyConfigDto, ApiProxyServerInfoDto, ClusterFlags, PlayerFeaturesDto, ProxyType, TargetUserDto,
         UserPlanDto, UserPlanTrialDto,
     },
+    utils::PlanDuration,
 };
 use std::{cmp::PartialEq, collections::HashMap, sync::Arc};
 
@@ -79,7 +80,7 @@ pub struct UserPlan {
     pub comment: Option<String>,
     pub player_features: Option<PlayerFeaturesDto>,
     pub t_filter: Option<Arc<Filter>>,
-    pub t_trial_duration_secs: Option<u64>,
+    pub t_trial_duration: Option<PlanDuration>,
 }
 
 macros::from_impl!(UserPlan);
@@ -94,6 +95,13 @@ impl From<&UserPlanDto> for UserPlan {
                 None
             }
         });
+        let t_trial_duration = dto.trial.as_ref().and_then(|trial| match trial.parsed() {
+            Ok(duration) => Some(duration),
+            Err(err) => {
+                error!("Invalid trial duration '{}' in user plan {}: {err}", trial.duration, dto.name);
+                None
+            }
+        });
         Self {
             name: dto.name.clone(),
             output_clusters: dto.output_clusters,
@@ -105,7 +113,7 @@ impl From<&UserPlanDto> for UserPlan {
             comment: dto.comment.clone(),
             player_features: dto.player_features.clone(),
             t_filter,
-            t_trial_duration_secs: dto.trial.as_ref().and_then(UserPlanTrialDto::duration_secs),
+            t_trial_duration,
         }
     }
 }
@@ -261,8 +269,14 @@ impl ApiProxyConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::ApiProxyConfig;
-    use shared::model::{ApiProxyConfigDto, PatternTemplate, ProxyUserCredentialsDto, TargetUserDto, TemplateValue};
+    use super::{ApiProxyConfig, UserPlan};
+    use shared::{
+        model::{
+            ApiProxyConfigDto, PatternTemplate, ProxyUserCredentialsDto, TargetUserDto, TemplateValue, UserPlanDto,
+            UserPlanTrialDto,
+        },
+        utils::PlanDuration,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -299,5 +313,32 @@ mod tests {
             reloaded.user[0].credentials[0].t_filter.as_ref().map(ToString::to_string).as_deref(),
             Some(r#"Group = "News""#)
         );
+    }
+
+    #[test]
+    fn user_plan_parses_trial_duration_variants() {
+        let timed = UserPlan::from(&UserPlanDto {
+            name: "timed".to_owned(),
+            trial: Some(UserPlanTrialDto { duration: "1y 2M 30m".to_owned() }),
+            ..Default::default()
+        });
+        assert_eq!(
+            timed.t_trial_duration,
+            Some(PlanDuration::Span { years: 1, months: 2, weeks: 0, days: 0, hours: 0, minutes: 30 })
+        );
+
+        let unlimited = UserPlan::from(&UserPlanDto {
+            name: "unlimited".to_owned(),
+            trial: Some(UserPlanTrialDto { duration: "UNLIMITED".to_owned() }),
+            ..Default::default()
+        });
+        assert_eq!(unlimited.t_trial_duration, Some(PlanDuration::Unlimited));
+
+        let invalid = UserPlan::from(&UserPlanDto {
+            name: "invalid".to_owned(),
+            trial: Some(UserPlanTrialDto { duration: "60s".to_owned() }),
+            ..Default::default()
+        });
+        assert_eq!(invalid.t_trial_duration, None);
     }
 }

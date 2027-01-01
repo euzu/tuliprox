@@ -862,7 +862,7 @@
       "MAX_CONNECTIONS": "Limite de flux simultanés héritée par les membres du forfait dont la propre valeur est 0 ou non définie. 0 = illimité. L'application nécessite user_access_control.",
       "SOFT_CONNECTIONS": "Emplacements fournisseur préemptibles supplémentaires hérités par les membres du forfait dont la propre valeur est 0 ou non définie.",
       "FILTER": "Expression DSL de filtre restreignant le contenu visible par les membres du forfait. Combinée avec le filtre propre à un membre via AND, de sorte qu'elle ne peut que restreindre et jamais élargir.",
-      "TRIAL": "Fenêtre d'essai facultative avec une unité, par ex. 24h, 7d, 30d. Lorsqu'elle est définie, les utilisateurs nouvellement créés sur ce forfait sans leur propre date d'expiration reçoivent automatiquement une expiration d'essai et le statut Essai. Appliqué uniquement à la création de l'utilisateur ; l'application nécessite user_access_control. Laissez vide pour aucun essai.",
+      "TRIAL": "Durée facultative dans l'ordre y/M/w/d/h/m (M = mois, m = minutes ; espaces autorisés entre les parties, par ex. 6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m) ou unlimited. Les forfaits limités attribuent aux nouveaux utilisateurs sans date d'expiration propre une expiration UTC automatique et le statut Essai ; unlimited laisse les nouveaux utilisateurs sans date d'expiration. Appliqué uniquement à la création de l'utilisateur ; l'application nécessite user_access_control. Laissez vide pour aucun.",
       "PLAYER_API_ENABLED": "Active ou désactive l'accès à l'API du lecteur (/api/v1/me/*, outils lecteur MCP) pour les membres du forfait. Si non défini, suit l'accès à l'interface utilisateur (ui_enabled).",
       "COMMENT": "Description libre facultative de ce forfait.",
       "SOURCE_SWITCH": "Permet au lecteur de lister les sources de basculement d'un flux en cours et de basculer ou diviser manuellement vers une autre source.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
@@ -2284,6 +2284,7 @@
     "RECORDING": "Enregistrement",
     "PLAYER_FEATURES": "Fonctionnalités du lecteur",
     "PLAYER_FEATURES_HINT": "Les fonctionnalités s'appliquent aux utilisateurs de playlist disposant d'un accès API lecteur (player_features.api_enabled, non défini suit ui_enabled).",
+    "PLAN_TRIAL_HINT": "Exemples : 6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m ou unlimited (M = mois, m = minutes)",
     "SOURCE_SWITCH": "Changement de source",
     "JOINABLE_STREAMS": "Flux joignables",
     "FREE_SHARED_JOINS": "Jonctions partagées gratuites",
@@ -4158,7 +4159,8 @@
       "PROXY_NAME_DUPLICATE": "Le proxy \"{name}\" existe déjà.",
       "PROXY_URL_REQUIRED": "L'URL du proxy est requise sauf si Direct est activé.",
       "PROXY_CREDENTIALS_INCOMPLETE": "Le nom d'utilisateur et le mot de passe doivent être fournis ensemble.",
-      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" est déjà attribué au proxy \"{proxy}\"."
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" est déjà attribué au proxy \"{proxy}\".",
+      "PLAN_TRIAL_DURATION_INVALID": "Utilisez y, M (mois), w, d, h, m (minutes) dans l'ordre avec des nombres de 1 à 10000 et des espaces facultatifs entre les parties (par ex. 1y 6M 10d, 1y6M10d6h30m) ou unlimited."
     },
     "GEOIP": {
       "FAIL": "Échec du téléchargement de la base Geo-IP !",

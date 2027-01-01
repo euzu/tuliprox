@@ -35,6 +35,44 @@ use yew::prelude::*;
 const DEFAULT_EXPIRATION_DAYS: i64 = 365;
 const DEFAULT_MAX_CONNECTIONS: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NewUserPlanSelectionUpdate {
+    exp_date: Option<i64>,
+    status: ProxyUserStatus,
+}
+
+fn resolve_new_user_plan_selection(
+    current: &ProxyUserCredentialsDto,
+    plans: &[UserPlanDto],
+    selected_plan: Option<&UserPlanDto>,
+    now_ts: i64,
+) -> Option<NewUserPlanSelectionUpdate> {
+    let default_exp = now_ts.saturating_add(DEFAULT_EXPIRATION_DAYS * 86_400);
+    if let Some(duration) = selected_plan.and_then(|p| p.trial.as_ref()).and_then(|t| t.parsed().ok()) {
+        return match duration {
+            shared::utils::PlanDuration::Unlimited => {
+                Some(NewUserPlanSelectionUpdate { exp_date: None, status: ProxyUserStatus::Active })
+            }
+            shared::utils::PlanDuration::Span { .. } => duration
+                .expiry_from(now_ts)
+                .map(|exp| NewUserPlanSelectionUpdate { exp_date: Some(exp), status: ProxyUserStatus::Trial }),
+        };
+    }
+    let prev_was_unlimited = current.plan.as_deref().is_some_and(|prev_name| {
+        plans
+            .iter()
+            .find(|p| p.name == prev_name)
+            .and_then(|p| p.trial.as_ref())
+            .and_then(|t| t.parsed().ok())
+            .is_some_and(shared::utils::PlanDuration::is_unlimited)
+    });
+    if current.status == Some(ProxyUserStatus::Trial) || (prev_was_unlimited && current.exp_date.is_none()) {
+        Some(NewUserPlanSelectionUpdate { exp_date: Some(default_exp), status: ProxyUserStatus::Active })
+    } else {
+        None
+    }
+}
+
 /// A connection limit of the user. With a plan the field is empty while the limit comes from there, `0` would read
 /// as no connection at all.
 fn connection_limit_html<T>(
@@ -1271,38 +1309,26 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                         // Snapshot state once to avoid reading stale pre-dispatch values later.
                         let current = instance_plan.data().clone();
                         let is_new = !*plan_is_update;
-                        if let Some(plan_name) = &plan {
-                            if let Some(p) = plan_list.iter().find(|p| &p.name == plan_name) {
-                                if is_new && current.max_connections == DEFAULT_MAX_CONNECTIONS {
+                        let selected_plan =
+                            plan.as_ref().and_then(|plan_name| plan_list.iter().find(|p| &p.name == plan_name));
+                        // Trial window is computed only when creating a new user - never
+                        // overwrite an existing user's expiry or status automatically.
+                        if is_new {
+                            if selected_plan.is_some() {
+                                if current.max_connections == DEFAULT_MAX_CONNECTIONS {
                                     instance_plan.dispatch(UserFormAction::MaxConnections(0));
                                 }
-                                // Trial window is computed only when creating a new user — never
-                                // overwrite an existing user's expiry or status automatically.
-                                if is_new {
-                                    let trial_secs = p.trial.as_ref().and_then(shared::model::UserPlanTrialDto::duration_secs);
-                                    if let Some(trial_secs) = trial_secs {
-                                        let expires = Utc::now().timestamp().saturating_add(i64::try_from(trial_secs).unwrap_or(i64::MAX));
-                                        instance_plan.dispatch(UserFormAction::ExpDate(Some(expires)));
-                                        instance_plan.dispatch(UserFormAction::Status(Some(ProxyUserStatus::Trial)));
-                                    } else if current.status == Some(ProxyUserStatus::Trial) {
-                                        // Switched from a trial-plan to a non-trial plan: restore the
-                                        // default one-year expiry and active status.
-                                        let default_exp = Utc::now().timestamp().saturating_add(DEFAULT_EXPIRATION_DAYS * 86_400);
-                                        instance_plan.dispatch(UserFormAction::ExpDate(Some(default_exp)));
-                                        instance_plan.dispatch(UserFormAction::Status(Some(ProxyUserStatus::Active)));
-                                    }
-                                }
-                            }
-                        } else {
-                            if is_new && current.max_connections == 0 {
+                            } else if current.max_connections == 0 {
                                 instance_plan.dispatch(UserFormAction::MaxConnections(DEFAULT_MAX_CONNECTIONS));
                             }
-                            // Plan cleared: if status was Trial (set by previous plan selection),
-                            // restore default state.
-                            if is_new && current.status == Some(ProxyUserStatus::Trial) {
-                                let default_exp = Utc::now().timestamp().saturating_add(DEFAULT_EXPIRATION_DAYS * 86_400);
-                                instance_plan.dispatch(UserFormAction::ExpDate(Some(default_exp)));
-                                instance_plan.dispatch(UserFormAction::Status(Some(ProxyUserStatus::Active)));
+                            if let Some(update) = resolve_new_user_plan_selection(
+                                &current,
+                                &plan_list,
+                                selected_plan,
+                                Utc::now().timestamp(),
+                            ) {
+                                instance_plan.dispatch(UserFormAction::ExpDate(update.exp_date));
+                                instance_plan.dispatch(UserFormAction::Status(Some(update.status)));
                             }
                         }
                         instance_plan.dispatch(UserFormAction::Plan(plan));
@@ -2014,5 +2040,55 @@ mod tests {
             Some(("enabled".to_string(), false))
         );
         assert_eq!(plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.web_player), to_label), None);
+    }
+
+    #[test]
+    fn resolve_new_user_plan_selection_handles_timed_unlimited_and_revert() {
+        let now = 1_798_761_600; // 2027-01-01 00:00:00 UTC
+        let default_exp = now + DEFAULT_EXPIRATION_DAYS * 86_400;
+        let timed_plan = UserPlanDto {
+            name: "trial".to_string(),
+            trial: Some(shared::model::UserPlanTrialDto { duration: "7d".to_string() }),
+            ..Default::default()
+        };
+        let unlimited_plan = UserPlanDto {
+            name: "forever".to_string(),
+            trial: Some(shared::model::UserPlanTrialDto { duration: "unlimited".to_string() }),
+            ..Default::default()
+        };
+        let regular_plan = UserPlanDto { name: "regular".to_string(), ..Default::default() };
+        let plans = vec![timed_plan.clone(), unlimited_plan.clone(), regular_plan.clone()];
+
+        let mut user = ProxyUserCredentialsDto {
+            exp_date: Some(default_exp),
+            status: Some(ProxyUserStatus::Active),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_new_user_plan_selection(&user, &plans, Some(&timed_plan), now),
+            Some(NewUserPlanSelectionUpdate { exp_date: Some(now + 7 * 86_400), status: ProxyUserStatus::Trial })
+        );
+
+        assert_eq!(
+            resolve_new_user_plan_selection(&user, &plans, Some(&unlimited_plan), now),
+            Some(NewUserPlanSelectionUpdate { exp_date: None, status: ProxyUserStatus::Active })
+        );
+
+        user.plan = Some("trial".to_string());
+        user.status = Some(ProxyUserStatus::Trial);
+        user.exp_date = Some(now + 7 * 86_400);
+        assert_eq!(
+            resolve_new_user_plan_selection(&user, &plans, Some(&regular_plan), now),
+            Some(NewUserPlanSelectionUpdate { exp_date: Some(default_exp), status: ProxyUserStatus::Active })
+        );
+
+        user.plan = Some("forever".to_string());
+        user.status = Some(ProxyUserStatus::Active);
+        user.exp_date = None;
+        assert_eq!(
+            resolve_new_user_plan_selection(&user, &plans, None, now),
+            Some(NewUserPlanSelectionUpdate { exp_date: Some(default_exp), status: ProxyUserStatus::Active })
+        );
     }
 }

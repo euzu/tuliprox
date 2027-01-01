@@ -3,7 +3,10 @@ use crate::{
     error::TuliproxError,
     foundation::get_filter,
     model::{ByteSize, ClusterFlags, ProxyType, ProxyUserCredentialsDto},
-    utils::{build_charset, generate_random_string_from, is_blank_optional_string, parse_duration_seconds},
+    utils::{
+        build_charset, generate_random_string_from, is_blank_optional_string, parse_plan_duration, PlanDuration,
+        PlanDurationError,
+    },
 };
 use std::collections::HashSet;
 
@@ -14,16 +17,24 @@ pub struct TargetUserDto {
 }
 
 /// Trial settings for a plan: users created on the plan get an automatic
-/// expiry when they don't bring their own `exp_date`.
+/// expiry when they don't bring their own `exp_date`, or no expiry for `unlimited`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UserPlanTrialDto {
-    /// Duration with unit, e.g. `24h`, `7d`.
+    /// Compound duration (`y`, `M`, `w`, `d`, `h`, `m`, e.g. `6h`, `30m`, `1w`, `14d`, `2M`, `1y6M10d6h30m`) or `unlimited`.
     pub duration: String,
 }
 
 impl UserPlanTrialDto {
-    pub fn duration_secs(&self) -> Option<u64> { parse_duration_seconds(&self.duration, true).filter(|secs| *secs > 0) }
+    pub fn parsed(&self) -> Result<PlanDuration, PlanDurationError> { parse_plan_duration(&self.duration) }
+
+    pub fn expiry_from(&self, now_ts: i64) -> Option<Option<i64>> {
+        let parsed = self.parsed().ok()?;
+        match parsed {
+            PlanDuration::Unlimited => Some(None),
+            PlanDuration::Span { .. } => Some(Some(parsed.expiry_from(now_ts)?)),
+        }
+    }
 }
 
 /// What a proxy API user may do with recordings. Each level includes the previous one:
@@ -183,12 +194,16 @@ impl UserPlanDto {
                 self.filter = Some(trimmed.to_string());
             }
         }
-        if let Some(trial) = &self.trial {
-            if trial.duration_secs().is_none() {
+        if let Some(trial) = &mut self.trial {
+            let trimmed = trial.duration.trim();
+            if let Err(err) = parse_plan_duration(trimmed) {
                 return Err(TuliproxError::ConfigApiProxy(format!(
-                    "Invalid trial duration '{}' in user plan {} (expected e.g. 24h, 7d)",
+                    "Invalid trial duration '{}' in user plan {}: {err} (expected e.g. 6h, 30m, 1w, 14d, 2M, 1y, 1y6M10d6h30m, or unlimited)",
                     trial.duration, self.name
                 )));
+            }
+            if trimmed.len() != trial.duration.len() {
+                trial.duration = trimmed.to_string();
             }
         }
         if let Some(features) = &mut self.player_features {
@@ -928,5 +943,59 @@ mod tests {
         assert!(dto.prepare().is_ok(), "blank music passwords count as unset");
         assert_eq!(dto.user[0].credentials[0].subsonic_password, None);
         assert_eq!(dto.user[0].credentials[1].subsonic_password, None);
+    }
+
+    #[test]
+    fn user_plan_prepare_validates_trial_duration() {
+        for raw in [
+            "6h",
+            "30m",
+            "1w",
+            "14d",
+            "2M",
+            "1y",
+            "1y1M",
+            "1y6M10d6h30m",
+            "1y 6M 10d 6h 30m",
+            "unlimited",
+            "UNLIMITED",
+            "  7d  ",
+        ] {
+            let mut plan = UserPlanDto {
+                name: "starter".to_string(),
+                trial: Some(UserPlanTrialDto { duration: raw.to_string() }),
+                ..Default::default()
+            };
+            assert!(plan.prepare().is_ok(), "expected {raw:?} to be accepted");
+            assert_eq!(plan.trial.as_ref().map(|t| t.duration.as_str()), Some(raw.trim()));
+        }
+
+        for invalid in ["", "0d", "60s", "1m1M", "1d1y", "1d1d", "1 y", "1D", "10001d"] {
+            let mut plan = UserPlanDto {
+                name: "starter".to_string(),
+                trial: Some(UserPlanTrialDto { duration: invalid.to_string() }),
+                ..Default::default()
+            };
+            let err = plan.prepare().expect_err("invalid trial duration must fail");
+            let msg = err.to_string();
+            assert!(msg.contains(invalid), "missing invalid value in error: {msg}");
+            assert!(msg.contains("1y6M10d6h30m"), "missing example in error: {msg}");
+        }
+    }
+
+    #[test]
+    fn user_plan_trial_dto_expiry_from_distinguishes_timed_unlimited_and_invalid() {
+        let now = 1_798_761_600; // 2027-01-01 00:00:00 UTC
+        let mins = UserPlanTrialDto { duration: "30m".to_string() };
+        assert_eq!(mins.expiry_from(now), Some(Some(now + 30 * 60)));
+
+        let months = UserPlanTrialDto { duration: "2M".to_string() };
+        assert_eq!(months.expiry_from(now), Some(Some(1_803_859_200))); // 2027-03-01 00:00:00 UTC
+
+        let unlimited = UserPlanTrialDto { duration: "UNLIMITED".to_string() };
+        assert_eq!(unlimited.expiry_from(now), Some(None));
+
+        let invalid = UserPlanTrialDto { duration: "60s".to_string() };
+        assert_eq!(invalid.expiry_from(now), None);
     }
 }

@@ -862,7 +862,7 @@
       "MAX_CONNECTIONS": "Simultaneous stream limit inherited by plan members whose own value is 0/unset. 0 = unlimited. Enforcement requires user_access_control.",
       "SOFT_CONNECTIONS": "Additional preemptible provider slots inherited by plan members whose own value is 0/unset.",
       "FILTER": "Filter DSL expression restricting the content visible to plan members. Combined with a member's own filter using AND, so it can only narrow, never widen.",
-      "TRIAL": "Optional trial window with a unit, e.g. 24h, 7d, 30d. When set, users newly created on this plan without their own expiry get an automatic trial expiry and Trial status. Applied only at user creation; enforcement requires user_access_control. Leave empty for no trial.",
+      "TRIAL": "Optional duration in y/M/w/d/h/m order (M = months, m = minutes; spaces allowed between parts, e.g. 6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m) or unlimited. Timed plans give new users without an expiry an automatic UTC expiry and Trial status; unlimited leaves new users without an expiry date. Applied only at user creation; enforcement requires user_access_control. Leave empty for none.",
       "PLAYER_API_ENABLED": "Enables or disables Player API access (/api/v1/me/*, MCP player tools) for plan members. If unset, follows User-UI access (ui_enabled).",
       "COMMENT": "Optional free-form description of this plan.",
       "SOURCE_SWITCH": "Allows the player to list the failover sources of a running stream and to switch or split to another source manually.\n\nUsers of this plan without an own value inherit this setting.",
@@ -2284,6 +2284,7 @@
     "RECORDING": "Recording",
     "PLAYER_FEATURES": "Player features",
     "PLAYER_FEATURES_HINT": "Features apply to playlist users with Player API access (player_features.api_enabled, unset follows ui_enabled).",
+    "PLAN_TRIAL_HINT": "Examples: 6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m, or unlimited (M = months, m = minutes)",
     "SOURCE_SWITCH": "Source switch",
     "JOINABLE_STREAMS": "Joinable streams",
     "FREE_SHARED_JOINS": "Free shared joins",
@@ -4158,7 +4159,8 @@
       "PROXY_NAME_DUPLICATE": "Proxy \"{name}\" already exists.",
       "PROXY_URL_REQUIRED": "Proxy URL is required unless Direct is enabled.",
       "PROXY_CREDENTIALS_INCOMPLETE": "Both username and password must be provided together.",
-      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" is already assigned to proxy \"{proxy}\"."
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" is already assigned to proxy \"{proxy}\".",
+      "PLAN_TRIAL_DURATION_INVALID": "Use y, M (months), w, d, h, m (minutes) in order with numbers from 1 to 10000 and optional spaces between parts (e.g. 1y 6M 10d, 1y6M10d6h30m), or unlimited."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",

@@ -10,6 +10,7 @@ mod json_utils;
 mod m3u_url;
 mod net_utils;
 mod number_utils;
+mod plan_duration;
 mod plugin_schema;
 mod recording_filename;
 mod request;
@@ -35,6 +36,7 @@ pub use self::{
     m3u_url::*,
     net_utils::*,
     number_utils::*,
+    plan_duration::*,
     plugin_schema::*,
     recording_filename::*,
     request::*,

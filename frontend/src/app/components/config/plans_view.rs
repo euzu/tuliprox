@@ -42,6 +42,11 @@ crate::app::components::define_table_columns! {
 }
 
 const MSG_NON_UNIQUE_PLAN_NAME: &str = "MESSAGES.SAVE.API_PROXY_CONFIG.NON_UNIQUE_PLAN_NAME";
+const MSG_PLAN_TRIAL_DURATION_INVALID: &str = "MESSAGES.VALIDATION.PLAN_TRIAL_DURATION_INVALID";
+
+fn validate_plan_trial_input(trial: Option<&UserPlanTrialDto>) -> Option<&'static str> {
+    trial.and_then(|t| t.parsed().err().map(|_| MSG_PLAN_TRIAL_DURATION_INVALID))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum PlanDialogMode {
@@ -281,8 +286,7 @@ pub fn PlansView() -> Html {
         form.filter = if value.trim().is_empty() { None } else { Some(value) };
     });
     let handle_trial_change = make_field_handler(&dialog_form, |form, value| {
-        form.trial =
-            if value.trim().is_empty() { None } else { Some(UserPlanTrialDto { duration: value.trim().to_string() }) };
+        form.trial = if value.trim().is_empty() { None } else { Some(UserPlanTrialDto { duration: value }) };
     });
     let handle_comment_change = make_field_handler(&dialog_form, |form, value| {
         form.comment = if value.trim().is_empty() { None } else { Some(value) };
@@ -420,6 +424,10 @@ pub fn PlansView() -> Html {
                     return;
                 }
             }
+            if let Some(err_key) = validate_plan_trial_input(plan.trial.as_ref()) {
+                dialog_error.set(Some(translate.t(err_key)));
+                return;
+            }
             if let Err(err) = plan.prepare() {
                 dialog_error.set(Some(err.to_string()));
                 return;
@@ -511,6 +519,7 @@ pub fn PlansView() -> Html {
     };
 
     let dialog_html = if let Some(mode) = *dialog_mode {
+        let trial_error = validate_plan_trial_input(dialog_form.trial.as_ref()).map(|key| translate.t(key));
         let title = match mode {
             PlanDialogMode::Add => translate.t("LABEL.ADD_PLAN"),
             PlanDialogMode::Edit(_) => format!("{} {}", translate.t("LABEL.EDIT"), translate.t("LABEL.PLAN")),
@@ -556,13 +565,18 @@ pub fn PlansView() -> Html {
                             value={dialog_form.soft_connections.to_string()}
                             on_change={Some(handle_soft_connections_change.clone())}
                         />
-                        <Input
-                            name="plan_trial"
-                            field_id={Some("USER_PLAN.TRIAL".to_string())}
-                            label={Some(translate.t("LABEL.TRIAL"))}
-                            value={dialog_form.trial.as_ref().map(|t| t.duration.clone()).unwrap_or_default()}
-                            on_change={Some(handle_trial_change.clone())}
-                        />
+                        <div class="tp__form-field tp__form-field__text">
+                            <Input
+                                name="plan_trial"
+                                field_id={Some("USER_PLAN.TRIAL".to_string())}
+                                label={Some(translate.t("LABEL.TRIAL"))}
+                                placeholder={Some("6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m, unlimited".to_string())}
+                                error={trial_error.clone()}
+                                value={dialog_form.trial.as_ref().map(|t| t.duration.clone()).unwrap_or_default()}
+                                on_change={Some(handle_trial_change.clone())}
+                            />
+                            <div class="tp__api-server-dialog__section-hint">{translate.t("LABEL.PLAN_TRIAL_HINT")}</div>
+                        </div>
                         <Input
                             name="plan_comment"
                             field_id={Some("USER_PLAN.COMMENT".to_string())}
@@ -737,6 +751,7 @@ pub fn PlansView() -> Html {
                         name="save_plan_dialog"
                         icon="Save"
                         title={translate.t("LABEL.SAVE")}
+                        disabled={trial_error.is_some()}
                         onclick={handle_dialog_save.clone()}
                     />
                 </div>
@@ -895,5 +910,20 @@ mod tests {
         assert_eq!(resolve_plan_feature_toggle(false, false), None);
         assert_eq!(resolve_plan_feature_toggle(false, true), Some(false));
         assert_eq!(resolve_plan_feature_toggle(true, true), None);
+    }
+
+    #[test]
+    fn validate_plan_trial_input_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_plan_trial_input(None), None);
+        for valid in
+            ["6h", "30m", "1w", "14d", "2M", "1y", "1y1M", "1y6M10d6h30m", "1y 6M 10d 6h 30m", "unlimited", "UNLIMITED"]
+        {
+            let dto = UserPlanTrialDto { duration: valid.to_string() };
+            assert_eq!(validate_plan_trial_input(Some(&dto)), None, "{valid}");
+        }
+        for invalid in ["", "0d", "60s", "1m1M", "1d1y", "1d1d", "1 y", "1 d", "-1d", "+1d", "1D", "10001d"] {
+            let dto = UserPlanTrialDto { duration: invalid.to_string() };
+            assert_eq!(validate_plan_trial_input(Some(&dto)), Some(MSG_PLAN_TRIAL_DURATION_INVALID), "{invalid}");
+        }
     }
 }
