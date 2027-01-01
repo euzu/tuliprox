@@ -1385,6 +1385,13 @@
       "INPUT": "Affiche uniquement les éléments de l'entrée choisie.",
       "TMDB_ONLY": "Affiche uniquement les entrées en attente d'une recherche TMDB.",
       "TYPE": "Type d'entrées à afficher."
+    },
+    "CLIP_DETECTION": {
+      "FILTER": "Expression DSL de filtre facultative évaluée sur la chaîne du membre. Laisser vide pour correspondre à toutes les chaînes.",
+      "CONDITIONS": "Toutes les conditions d'une règle doivent correspondre (ET). Toute règle correspondante considère la réponse Live du membre comme un clip.",
+      "CONTENT_LENGTH": "Compare la taille Content-Length de la réponse en octets (ex. 64MB ou 500KB). Un Content-Length absent ne correspond jamais.",
+      "HEADER": "Compare un en-tête HTTP de la réponse par valeur exacte (insensible à la casse), expression régulière ou présence.",
+      "PAYLOAD": "Compare le type de flux détecté (ts, hls ou other)."
     }
   },
   "HINT": {
@@ -3807,7 +3814,31 @@
     "STREMIO": "Stremio",
     "DESCRIPTION": "Description",
     "LIVE_STREAM_FORMAT": "Format du flux en direct",
-    "STREMIO_MANIFEST_URL": "URL du manifeste"
+    "STREMIO_MANIFEST_URL": "URL du manifeste",
+    "CLIP_DETECTION": "Détection de clips",
+    "CLIP_DETECTION_RULE": "Règle",
+    "ADD_CLIP_RULE": "Ajouter une règle",
+    "REMOVE_CLIP_RULE": "Supprimer la règle",
+    "NO_CLIP_RULES": "Aucune règle de détection de clips configurée (désactivé)",
+    "CONDITIONS": "Conditions",
+    "ADD_CONDITION": "Ajouter une condition",
+    "REMOVE_CONDITION": "Supprimer la condition",
+    "CONDITION_TYPE": "Type de condition",
+    "CLIP_CONTENT_LENGTH": "Content-Length",
+    "CLIP_HEADER": "En-tête",
+    "CLIP_PAYLOAD": "Payload",
+    "MIN_SIZE": "Taille min",
+    "MAX_SIZE": "Taille max",
+    "HEADER_MATCH_MODE": "Mode de correspondance",
+    "HEADER_MATCH_VALUE": "Valeur exacte",
+    "HEADER_MATCH_REGEX": "Regex",
+    "HEADER_MATCH_PRESENT": "Présent / Absent",
+    "REGEX": "Regex",
+    "PRESENT": "Présent",
+    "ABSENT": "Absent",
+    "CLIP_PAYLOAD_TS": "MPEG-TS (ts)",
+    "CLIP_PAYLOAD_HLS": "HLS (hls)",
+    "CLIP_PAYLOAD_OTHER": "Autre (other)"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Choisissez l'utilisateur avec lequel regarder. Le lecteur montre ce que cet utilisateur peut voir. Les favoris et les positions sont enregistrés pour cet utilisateur.",

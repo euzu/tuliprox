@@ -1385,6 +1385,13 @@
       "INPUT": "Yalnızca seçilen girişin kayıtlarını gösterir.",
       "TMDB_ONLY": "Yalnızca TMDB sorgusu bekleyen kayıtları gösterir.",
       "TYPE": "Gösterilecek kayıt türü."
+    },
+    "CLIP_DETECTION": {
+      "FILTER": "Üye kanalı üzerinde değerlendirilen isteğe bağlı filtre DSL ifadesi. Tüm kanallarla eşleşmek için boş bırakın.",
+      "CONDITIONS": "Bir kuraldaki tüm koşullar eşleşmelidir (VE). Eşleşen herhangi bir kural canlı yük devretme üyesi yanıtını klip sayar.",
+      "CONTENT_LENGTH": "Yanıtın Content-Length değerini bayt cinsinden eşleştirir (64MB veya 500KB gibi birimler). Eksik Content-Length hiç eşleşmez.",
+      "HEADER": "Yanıt HTTP başlığını büyük/küçük harf duyarsız tam değer, düzenli ifade veya varlık durumuna göre eşleştirir.",
+      "PAYLOAD": "İncelenen akış yük türünü eşleştirir (ts, hls veya other)."
     }
   },
   "HINT": {
@@ -3807,7 +3814,31 @@
     "STREMIO": "Stremio",
     "DESCRIPTION": "Açıklama",
     "LIVE_STREAM_FORMAT": "Canlı yayın formatı",
-    "STREMIO_MANIFEST_URL": "Manifest URL'si"
+    "STREMIO_MANIFEST_URL": "Manifest URL'si",
+    "CLIP_DETECTION": "Klip algılama",
+    "CLIP_DETECTION_RULE": "Kural",
+    "ADD_CLIP_RULE": "Kural ekle",
+    "REMOVE_CLIP_RULE": "Kuralı kaldır",
+    "NO_CLIP_RULES": "Yapılandırılmış klip algılama kuralı yok (devre dışı)",
+    "CONDITIONS": "Koşullar",
+    "ADD_CONDITION": "Koşul ekle",
+    "REMOVE_CONDITION": "Koşulu kaldır",
+    "CONDITION_TYPE": "Koşul türü",
+    "CLIP_CONTENT_LENGTH": "Content-Length",
+    "CLIP_HEADER": "Başlık",
+    "CLIP_PAYLOAD": "Yük türü",
+    "MIN_SIZE": "En az boyut",
+    "MAX_SIZE": "En fazla boyut",
+    "HEADER_MATCH_MODE": "Eşleşme modu",
+    "HEADER_MATCH_VALUE": "Tam değer",
+    "HEADER_MATCH_REGEX": "Regex",
+    "HEADER_MATCH_PRESENT": "Mevcut / Yok",
+    "REGEX": "Regex",
+    "PRESENT": "Mevcut",
+    "ABSENT": "Yok",
+    "CLIP_PAYLOAD_TS": "MPEG-TS (ts)",
+    "CLIP_PAYLOAD_HLS": "HLS (hls)",
+    "CLIP_PAYLOAD_OTHER": "Diğer (other)"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Hangi kullanıcı olarak izleyeceğini seç. Oynatıcı bu kullanıcının görebildiklerini gösterir. Favoriler ve konumlar bu kullanıcı için kaydedilir.",

@@ -54,18 +54,29 @@ pub(super) fn create_unmapped_provider_stream(app_config: &AppConfig) -> Provide
     }
 }
 
-/// Splits a provider open into stream, response info and session headers. An upstream error
-/// of a finite HLS resource carries no stream, only its status and forwarded headers.
-pub(super) fn split_provider_stream_open(
-    open: crate::api::model::ProviderStreamOpen,
-) -> (Option<BoxedProviderStream>, ProviderStreamInfo, ProviderSessionHeaders) {
+pub(super) struct SplitProviderStreamOpen {
+    pub stream: Option<BoxedProviderStream>,
+    pub info: ProviderStreamInfo,
+    pub provider_session_headers: ProviderSessionHeaders,
+    pub raw_response_headers: Option<tuliprox_session::ProviderStreamHeader>,
+}
+
+/// Splits a provider open into stream, response info, session headers, and optional raw headers.
+/// An upstream error of a finite HLS resource carries no stream, only its status and forwarded headers.
+pub(super) fn split_provider_stream_open(open: crate::api::model::ProviderStreamOpen) -> SplitProviderStreamOpen {
     match open {
-        crate::api::model::ProviderStreamOpen::Stream(response) => {
-            (Some(response.stream), response.info, response.provider_session_headers)
-        }
-        crate::api::model::ProviderStreamOpen::UpstreamStatus { status, headers } => {
-            (None, Some((headers, status, None, None)), ProviderSessionHeaders::default())
-        }
+        crate::api::model::ProviderStreamOpen::Stream(response) => SplitProviderStreamOpen {
+            stream: Some(response.stream),
+            info: response.info,
+            provider_session_headers: response.provider_session_headers,
+            raw_response_headers: response.raw_response_headers,
+        },
+        crate::api::model::ProviderStreamOpen::UpstreamStatus { status, headers } => SplitProviderStreamOpen {
+            stream: None,
+            info: Some((headers, status, None, None)),
+            provider_session_headers: ProviderSessionHeaders::default(),
+            raw_response_headers: None,
+        },
     }
 }
 

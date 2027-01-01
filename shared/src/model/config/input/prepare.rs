@@ -492,6 +492,9 @@ impl ConfigInputDto {
         if let Some(options) = self.options.as_mut() {
             options.prepare(templates)?;
         }
+        if let Some(clip_detection) = self.clip_detection.as_mut() {
+            clip_detection.prepare(&self.name, templates)?;
+        }
 
         Ok(current_index)
     }

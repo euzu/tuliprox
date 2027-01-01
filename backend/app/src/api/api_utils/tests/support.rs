@@ -115,6 +115,11 @@ pub(crate) enum FakeOriginMode {
         content_type: String,
         bytes: Vec<u8>,
     },
+    BodyWithHeaders {
+        content_type: String,
+        headers: Vec<(String, String)>,
+        bytes: Vec<u8>,
+    },
     Hls,
     /// Live HLS media playlist whose media sequence advances on every manifest request.
     HlsAdvancing,
@@ -260,6 +265,22 @@ pub(in crate::api::api_utils::tests) async fn spawn_controlled_fake_origin(
                 FakeOriginMode::Body { content_type, bytes } => {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(bytes).await;
+                    let _ = socket.shutdown().await;
+                }
+                FakeOriginMode::BodyWithHeaders { content_type, headers, bytes } => {
+                    let mut extra = String::new();
+                    for (name, value) in headers {
+                        extra.push_str(name);
+                        extra.push_str(": ");
+                        extra.push_str(value);
+                        extra.push_str("\r\n");
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         bytes.len()
                     );
                     let _ = socket.write_all(head.as_bytes()).await;

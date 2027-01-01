@@ -23,6 +23,7 @@ pub struct ProviderStreamFactoryResponse {
     pub stream: BoxedProviderStream,
     pub info: ProviderStreamInfo,
     pub provider_session_headers: crate::ProviderSessionHeaders,
+    pub raw_response_headers: Option<ProviderStreamHeader>,
     pub has_upstream_owner: bool,
 }
 
@@ -97,6 +98,8 @@ pub struct StreamDetails {
     pub custom_reason: Option<ProviderStreamCustomReason>,
     pub response_mode: StreamResponseMode,
     pub session_registration: Option<PlaybackSessionRegistration>,
+    /// Unfiltered upstream headers carried only until failover clip detection consumes them.
+    pub raw_response_headers: Option<ProviderStreamHeader>,
 }
 
 /// Manual Clone: stream and `provider_handle` cannot be duplicated so we set them to None on the clone.
@@ -122,6 +125,7 @@ impl Clone for StreamDetails {
             custom_reason: self.custom_reason,
             response_mode: self.response_mode,
             session_registration: self.session_registration,
+            raw_response_headers: None,
         }
     }
 }
@@ -147,6 +151,7 @@ impl StreamDetails {
             custom_reason: None,
             response_mode: crate::stream_options::StreamResponseMode::default(),
             session_registration: None,
+            raw_response_headers: None,
         }
     }
     #[inline]

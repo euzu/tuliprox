@@ -12,13 +12,13 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures::StreamExt;
 use shared::model::{
-    DisconnectReason, FailoverGroupOrigin, FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig,
-    M3uPlaylistItem, MemberSelectorDto, PlaylistItemType, StreamChannel, UserConnectionPermission, VirtualId,
-    XtreamCluster, XtreamPlaylistItem,
+    ClipPayload, DisconnectReason, FailoverGroupOrigin, FailoverGroupPlayback, FailoverGroupPolicy,
+    FailoverGroupStartConfig, M3uPlaylistItem, MemberSelectorDto, PlaylistItemType, StreamChannel,
+    UserConnectionPermission, VirtualId, XtreamCluster, XtreamPlaylistItem,
 };
 use std::{borrow::Cow, collections::VecDeque, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Notify;
-use tuliprox_core::model::AppConfig;
+use tuliprox_core::model::{is_clip, AppConfig};
 use tuliprox_repository::{
     failover_group_repository::{FailoverGroupRecord, GroupMember},
     target_stream_item::ResolvedStreamTarget,
@@ -830,6 +830,14 @@ pub(crate) fn member_open_channel(channel: &StreamChannel, member: &GroupMember)
     open_channel
 }
 
+fn member_clip_channel(channel: &StreamChannel, member: &GroupMember) -> StreamChannel {
+    let mut clip_channel = member_open_channel(channel, member);
+    clip_channel.group = member.group.as_ref().map_or_else(|| Arc::from(""), Arc::clone);
+    clip_channel.epg_channel_id.clone_from(&member.epg_channel_id);
+    clip_channel.upstream_user_agent.clone_from(&member.upstream_user_agent);
+    clip_channel
+}
+
 pub(crate) const PROBE_MIN_BYTES: usize = 3 * tuliprox_mpegts::packet::TS_PACKET_SIZE;
 const PROBE_MAX_EMPTY_CHUNKS: u32 = 32;
 /// Upper bound for the provider response of one member; the start budget can only shorten it.
@@ -1002,19 +1010,29 @@ fn is_adaptive_content_type(details: &StreamDetails) -> bool {
     })
 }
 
-/// A live channel has no length. Providers answer a dead channel with a clip file instead of an error
-/// (e.g. ten minutes of black in 14 MB), which would play to its end before the next member.
-const MAX_CLIP_BYTES: u64 = 64 * 1024 * 1024;
-
-/// True when a live member is answered with a short file. Larger lengths are ignored: some servers
-/// announce an arbitrary huge one for a live stream.
-fn is_clip_instead_of_live(item_type: PlaylistItemType, headers: &[(String, String)]) -> bool {
-    item_type == PlaylistItemType::Live
-        && headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
-            .is_some_and(|length| length <= MAX_CLIP_BYTES)
+fn clip_payload_for_member(
+    item_type: PlaylistItemType,
+    payload: ProbedPayload,
+    headers: &[(String, String)],
+) -> ClipPayload {
+    match payload {
+        ProbedPayload::Ts => ClipPayload::Ts,
+        ProbedPayload::Playlist => {
+            let is_dash = item_type == PlaylistItemType::LiveDash
+                || (item_type != PlaylistItemType::LiveHls
+                    && headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case("content-type") && {
+                            let lower = value.to_ascii_lowercase();
+                            lower.contains("dash+xml") && !lower.contains("mpegurl")
+                        }
+                    }));
+            if is_dash {
+                ClipPayload::Other
+            } else {
+                ClipPayload::Hls
+            }
+        }
+    }
 }
 
 /// A group member reads its URLs from the input's own playlist. A Stalker link belongs to one account,
@@ -1238,9 +1256,17 @@ pub(crate) async fn open_group_member(
         release(details);
         return Err(fail(FailureClass::Stream, half_open));
     };
-    let is_clip = payload == ProbedPayload::Ts
-        && details.stream_info.as_ref().is_some_and(|(headers, ..)| is_clip_instead_of_live(member.item_type, headers));
-    if is_clip {
+    // Consume unfiltered headers here so they never persist on StreamDetails or reach clients.
+    let raw_headers = details.raw_response_headers.take();
+    let matched_clip = member.item_type == PlaylistItemType::Live
+        && input.clip_detection.as_ref().is_some_and(|cfg| {
+            let filtered_headers = details.stream_info.as_ref().map_or(&[][..], |(headers, ..)| headers.as_slice());
+            let eval_headers = raw_headers.as_deref().unwrap_or(filtered_headers);
+            let clip_channel = member_clip_channel(&open_channel, &member);
+            let clip_payload = clip_payload_for_member(member.item_type, payload, eval_headers);
+            is_clip(&cfg.rules, &clip_channel, eval_headers, clip_payload)
+        });
+    if matched_clip {
         drop(provider_stream);
         release(details);
         return Err(fail(FailureClass::Stream, half_open));

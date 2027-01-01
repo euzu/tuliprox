@@ -1385,6 +1385,13 @@
       "INPUT": "Shows only entries of the selected input.",
       "TMDB_ONLY": "Shows only entries that wait for a TMDB lookup.",
       "TYPE": "Kind of entry to show."
+    },
+    "CLIP_DETECTION": {
+      "FILTER": "Optional filter DSL expression evaluated against the member channel. Leave empty to match all channels.",
+      "CONDITIONS": "All conditions in a rule must match (AND). Any matching rule treats the Live failover member response as a clip.",
+      "CONTENT_LENGTH": "Matches the response Content-Length in bytes (units like 64MB or 500KB). Missing Content-Length never matches.",
+      "HEADER": "Matches a response HTTP header by case-insensitive exact value, regular expression, or presence.",
+      "PAYLOAD": "Matches the probed stream payload type (ts, hls, or other)."
     }
   },
   "HINT": {
@@ -3807,7 +3814,31 @@
     "STREMIO": "Stremio",
     "DESCRIPTION": "Description",
     "LIVE_STREAM_FORMAT": "Live stream format",
-    "STREMIO_MANIFEST_URL": "Manifest URL"
+    "STREMIO_MANIFEST_URL": "Manifest URL",
+    "CLIP_DETECTION": "Clip detection",
+    "CLIP_DETECTION_RULE": "Rule",
+    "ADD_CLIP_RULE": "Add rule",
+    "REMOVE_CLIP_RULE": "Remove rule",
+    "NO_CLIP_RULES": "No clip detection rules configured (disabled)",
+    "CONDITIONS": "Conditions",
+    "ADD_CONDITION": "Add condition",
+    "REMOVE_CONDITION": "Remove condition",
+    "CONDITION_TYPE": "Condition type",
+    "CLIP_CONTENT_LENGTH": "Content length",
+    "CLIP_HEADER": "Header",
+    "CLIP_PAYLOAD": "Payload",
+    "MIN_SIZE": "Min size",
+    "MAX_SIZE": "Max size",
+    "HEADER_MATCH_MODE": "Match mode",
+    "HEADER_MATCH_VALUE": "Exact value",
+    "HEADER_MATCH_REGEX": "Regex",
+    "HEADER_MATCH_PRESENT": "Present / Absent",
+    "REGEX": "Regex",
+    "PRESENT": "Present",
+    "ABSENT": "Absent",
+    "CLIP_PAYLOAD_TS": "MPEG-TS (ts)",
+    "CLIP_PAYLOAD_HLS": "HLS (hls)",
+    "CLIP_PAYLOAD_OTHER": "Other (other)"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Choose the user to watch as. The player shows what this user may see. Favourites and positions are stored for this user.",

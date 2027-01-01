@@ -1631,6 +1631,7 @@ mod tests {
             directories: Vec::new(),
             radio: None,
             channels: None,
+            clip_detection: None,
             origin: tuliprox_core::model::InputOrigin::Configured,
             account_disabled_reason: None,
             disabled_by_expiry: false,

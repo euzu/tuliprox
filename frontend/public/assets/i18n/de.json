@@ -1385,6 +1385,13 @@
       "INPUT": "Zeigt nur Einträge des gewählten Inputs.",
       "TMDB_ONLY": "Zeigt nur Einträge, die auf eine TMDB-Abfrage warten.",
       "TYPE": "Art der angezeigten Einträge."
+    },
+    "CLIP_DETECTION": {
+      "FILTER": "Optionaler Filter-DSL-Ausdruck, der auf den Mitgliedskanal angewendet wird. Leer lassen, um alle Kanäle zu prüfen.",
+      "CONDITIONS": "Alle Bedingungen einer Regel müssen zutreffen (UND). Jede zutreffende Regel wertet die Antwort des Live-Failover-Mitglieds als Clip.",
+      "CONTENT_LENGTH": "Prüft die Content-Length der Antwort in Bytes (Einheiten wie 64MB oder 500KB). Fehlende Content-Length trifft nie zu.",
+      "HEADER": "Prüft einen HTTP-Antwort-Header nach exaktem Wert (ohne Groß-/Kleinschreibung), regulärem Ausdruck oder Vorhandensein.",
+      "PAYLOAD": "Prüft den erkannten Stream-Payload-Typ (ts, hls oder other)."
     }
   },
   "HINT": {
@@ -3807,7 +3814,31 @@
     "STREMIO": "Stremio",
     "DESCRIPTION": "Beschreibung",
     "LIVE_STREAM_FORMAT": "Live-Streamformat",
-    "STREMIO_MANIFEST_URL": "Manifest-URL"
+    "STREMIO_MANIFEST_URL": "Manifest-URL",
+    "CLIP_DETECTION": "Clip-Erkennung",
+    "CLIP_DETECTION_RULE": "Regel",
+    "ADD_CLIP_RULE": "Regel hinzufügen",
+    "REMOVE_CLIP_RULE": "Regel entfernen",
+    "NO_CLIP_RULES": "Keine Clip-Erkennungsregeln konfiguriert (deaktiviert)",
+    "CONDITIONS": "Bedingungen",
+    "ADD_CONDITION": "Bedingung hinzufügen",
+    "REMOVE_CONDITION": "Bedingung entfernen",
+    "CONDITION_TYPE": "Bedingungstyp",
+    "CLIP_CONTENT_LENGTH": "Content-Length",
+    "CLIP_HEADER": "Header",
+    "CLIP_PAYLOAD": "Payload",
+    "MIN_SIZE": "Mindestgröße",
+    "MAX_SIZE": "Maximalgröße",
+    "HEADER_MATCH_MODE": "Vergleichsmodus",
+    "HEADER_MATCH_VALUE": "Exakter Wert",
+    "HEADER_MATCH_REGEX": "Regex",
+    "HEADER_MATCH_PRESENT": "Vorhanden / Fehlend",
+    "REGEX": "Regex",
+    "PRESENT": "Vorhanden",
+    "ABSENT": "Fehlend",
+    "CLIP_PAYLOAD_TS": "MPEG-TS (ts)",
+    "CLIP_PAYLOAD_HLS": "HLS (hls)",
+    "CLIP_PAYLOAD_OTHER": "Sonstiges (other)"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Wähle den Benutzer, als der du schaust. Der Player zeigt, was dieser Benutzer sehen darf. Favoriten und Positionen werden bei diesem Benutzer gespeichert.",

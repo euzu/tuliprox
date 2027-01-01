@@ -217,6 +217,7 @@ inputs:
 | `staged`                  | Object | No       |         | Staged overlay settings. Only valid when `type: staged` (see [below](#input-subsections-object-keys)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `panel_api`               | Object | No       |         | Automated reseller account generation (see [below](#input-subsections-object-keys)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `media_server`            | Object | Yes*     |         | Settings of `plex`, `emby`, `jellyfin` and `silo` inputs: library selection, credentials and catalog options. *Mandatory for these input types only; see [Media server inputs](#27-media-server-inputs-plex-emby-jellyfin-silo).                                                                                                                                                                                                                                                                                                                                                                                             |
+| `clip_detection`          | Object | No       |         | Opt-in rules to reject clip answers on Live failover group members (see [below](#28-clip-detection-clip_detection)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `directories`             | List   | No       |         | Scan directory names this input reads. Only valid for `library` and `music_library` inputs; empty means every enabled scan directory. Unknown names fail validation.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 #### Minimal Stalker Input Example
@@ -290,15 +291,16 @@ logic.
 
 ### Input Subsections (Object Keys)
 
-| Block          | Description                                                                                 | Link                                                                       |
-|:---------------|:--------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------|
-| `headers`      | Custom HTTP request headers for playlist and EPG downloads.                                 | [See Headers](#21-headers-headers)                                         |
-| `options`      | Behavior controls for metadata resolution, stream probing, and skip logic.                  | [See Options](#22-input-options-options)                                   |
-| `epg`          | XMLTV source management and Smart Match fuzzy logic settings.                               | [See EPG](#23-epg-assignment--smart-match-epg)                             |
-| `aliases`      | Connection pooling for multiple subscriptions from the same provider.                       | [See Aliases](#24-provider-aliases-aliases--batch)                         |
-| `staged`       | Overlay settings for first-class staged inputs.                                             | [See Staged](#25-staged-sources-staged)                                    |
-| `panel_api`    | Automated reseller panel integration (provisioning/renewal).                                | [See Panel API](#26-provider-panel-api-panel_api)                          |
-| `media_server` | Library selection, credentials and catalog options of Plex, Emby, Jellyfin and Silo inputs. | [See Media server inputs](#27-media-server-inputs-plex-emby-jellyfin-silo) |
+| Block            | Description                                                                                 | Link                                                                       |
+|:-----------------|:--------------------------------------------------------------------------------------------|:---------------------------------------------------------------------------|
+| `headers`        | Custom HTTP request headers for playlist and EPG downloads.                                 | [See Headers](#21-headers-headers)                                         |
+| `options`        | Behavior controls for metadata resolution, stream probing, and skip logic.                  | [See Options](#22-input-options-options)                                   |
+| `epg`            | XMLTV source management and Smart Match fuzzy logic settings.                               | [See EPG](#23-epg-assignment--smart-match-epg)                             |
+| `aliases`        | Connection pooling for multiple subscriptions from the same provider.                       | [See Aliases](#24-provider-aliases-aliases--batch)                         |
+| `staged`         | Overlay settings for first-class staged inputs.                                             | [See Staged](#25-staged-sources-staged)                                    |
+| `panel_api`      | Automated reseller panel integration (provisioning/renewal).                                | [See Panel API](#26-provider-panel-api-panel_api)                          |
+| `media_server`   | Library selection, credentials and catalog options of Plex, Emby, Jellyfin and Silo inputs. | [See Media server inputs](#27-media-server-inputs-plex-emby-jellyfin-silo) |
+| `clip_detection` | Opt-in rules to reject clip answers on Live failover group members.                         | [See Clip detection](#28-clip-detection-clip_detection)                    |
 
 ---
 
@@ -1992,6 +1994,51 @@ inputs:
         - Movies
         - Series
 ```
+
+---
+
+### 2.8 Clip Detection (`clip_detection`)
+
+Providers sometimes answer an offline live channel with a short placeholder clip instead of an HTTP error. Because
+a live stream has no fixed end, clip detection lets an input opt into rules that reject such responses when opening
+a Live failover group member so failover can try the next member.
+
+Without `clip_detection` (or with an empty `rules` list), no clip detection runs for that input's channels.
+
+```yaml
+inputs:
+  - name: provider_a
+    clip_detection:
+      rules:
+        - filter: 'Group ~ "Sports"'      # optional
+          conditions:
+            - content_length: { max: 64MB } # min and/or max, byte size units
+            - header: { name: content-type, value: 'video/mp2t' }        # exact, case-insensitive
+            - header: { name: server, regex: '^nginx' }                   # regex
+            - header: { name: accept-ranges, present: true }              # present / absent
+            - payload: ts                                                 # ts | hls | other
+```
+
+#### Scope and evaluation rules
+
+* **Failover group open only:** Clip detection runs only when opening a member of a failover group. Single
+  (non-group) streams are not affected.
+* **Live members only:** Only `PlaylistItemType::Live` members (standard MPEG-TS live streams) are checked.
+  Adaptive (`LiveHls`, `LiveDash`, `LiveUnknown`), catch-up, timeshift, VOD, and series streams are skipped.
+* **Per-input rules:** In a mixed-input failover group, the rules of the active member's own input (or its parent
+  input for aliases) apply.
+* **Rule logic:** Each rule requires at least one condition. A rule matches when its optional `filter` (standard
+  filter DSL, templates allowed, evaluated against the member channel) matches and **all** of its `conditions` match
+  (`AND`). If **any** rule matches (`OR`), the member fails at start (`Stream` failure) and failover tries the next
+  candidate.
+* **Condition types:**
+  * `content_length`: Parses `Content-Length` as an unsigned integer and checks `min <= length <= max` (bytes, or
+    base-2 size units such as `KB`, `MB`, `GB`). At least one of `min` or `max` must be set and `min <= max`. A
+    missing or non-numeric `Content-Length` header never matches.
+  * `header`: Matches a response header name case-insensitively with exactly one of `value` (exact match,
+    case-insensitive), `regex` (compiled at config load), or `present` (`true` or `false`).
+  * `payload`: Matches the probed stream payload (`ts`, `hls`, or `other`, where `other` covers DASH manifests;
+    unrecognized bodies already fail the probe).
 
 ---
 

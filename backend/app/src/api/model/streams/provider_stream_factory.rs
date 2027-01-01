@@ -31,6 +31,7 @@ struct ProviderStreamPreparationContext {
     response_head_availability: ProviderResponseHeadAvailability,
     range_requested: bool,
     hls_content_coding_object_kind: Option<HlsOriginContentCodingObjectKind>,
+    collect_raw_headers: bool,
 }
 
 create_bitset!(

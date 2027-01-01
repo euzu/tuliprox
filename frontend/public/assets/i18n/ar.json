@@ -1377,6 +1377,13 @@
       "INPUT": "يعرض فقط إدخالات المصدر المحدد.",
       "TMDB_ONLY": "يعرض فقط الإدخالات التي تنتظر استعلام TMDB.",
       "TYPE": "نوع الإدخالات المعروضة."
+    },
+    "CLIP_DETECTION": {
+      "FILTER": "تعبير مرشح DSL اختياري يُقيَّم على قناة العضو. اتركه فارغا لمطابقة جميع القنوات.",
+      "CONDITIONS": "يجب أن تتطابق جميع الشروط في القاعدة (AND). أي قاعدة مطابقة تعامل استجابة العضو المباشر كمقطع قصير.",
+      "CONTENT_LENGTH": "يطابق قيمة Content-Length للاستجابة بالبايت (وحدات مثل 64MB أو 500KB). غياب Content-Length لا يطابق أبدا.",
+      "HEADER": "يطابق ترويسة HTTP في الاستجابة حسب القيمة المطابقة أو التعبير النمطي أو الوجود.",
+      "PAYLOAD": "يطابق نوع الحمولة المكتشف للبث (ts أو hls أو other)."
     }
   },
   "HINT": {
@@ -3799,7 +3806,31 @@
     "STREMIO": "Stremio",
     "DESCRIPTION": "الوصف",
     "LIVE_STREAM_FORMAT": "تنسيق البث المباشر",
-    "STREMIO_MANIFEST_URL": "رابط ملف البيان"
+    "STREMIO_MANIFEST_URL": "رابط ملف البيان",
+    "CLIP_DETECTION": "اكتشاف المقاطع",
+    "CLIP_DETECTION_RULE": "قاعدة",
+    "ADD_CLIP_RULE": "إضافة قاعدة",
+    "REMOVE_CLIP_RULE": "إزالة القاعدة",
+    "NO_CLIP_RULES": "لا توجد قواعد لاكتشاف المقاطع (معطل)",
+    "CONDITIONS": "الشروط",
+    "ADD_CONDITION": "إضافة شرط",
+    "REMOVE_CONDITION": "إزالة الشرط",
+    "CONDITION_TYPE": "نوع الشرط",
+    "CLIP_CONTENT_LENGTH": "طول المحتوى",
+    "CLIP_HEADER": "الترويسة",
+    "CLIP_PAYLOAD": "نوع البث",
+    "MIN_SIZE": "الحد الأدنى للحجم",
+    "MAX_SIZE": "الحد الأقصى للحجم",
+    "HEADER_MATCH_MODE": "وضع المطابقة",
+    "HEADER_MATCH_VALUE": "قيمة مطابقة",
+    "HEADER_MATCH_REGEX": "تعبير نمطي",
+    "HEADER_MATCH_PRESENT": "موجود / غائب",
+    "REGEX": "تعبير نمطي",
+    "PRESENT": "موجود",
+    "ABSENT": "غائب",
+    "CLIP_PAYLOAD_TS": "MPEG-TS (ts)",
+    "CLIP_PAYLOAD_HLS": "HLS (hls)",
+    "CLIP_PAYLOAD_OTHER": "أخرى (other)"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "اختر المستخدم الذي تشاهد باسمه. يعرض المشغل ما يحق لهذا المستخدم رؤيته. تُحفظ المفضلة ومواضع المشاهدة لهذا المستخدم.",

@@ -96,6 +96,26 @@ impl StreamChannel {
         self.epg_reference_ts = epg_reference_ts;
         self
     }
+
+    /// Converts this stream channel into a `PlaylistItem` for filter evaluation.
+    #[must_use]
+    pub fn to_playlist_item(&self) -> crate::model::PlaylistItem {
+        crate::model::PlaylistItem {
+            header: crate::model::PlaylistItemHeader {
+                virtual_id: crate::model::VirtualId::new(self.virtual_id),
+                name: Arc::clone(&self.title),
+                group: Arc::clone(&self.group),
+                title: Arc::clone(&self.title),
+                url: Arc::clone(&self.url),
+                epg_channel_id: self.epg_channel_id.clone(),
+                input_name: Arc::clone(&self.input_name),
+                xtream_cluster: self.cluster,
+                item_type: self.item_type,
+                upstream_user_agent: self.upstream_user_agent.clone(),
+                ..crate::model::PlaylistItemHeader::default()
+            },
+        }
+    }
 }
 
 pub fn create_stream_channel_with_type(

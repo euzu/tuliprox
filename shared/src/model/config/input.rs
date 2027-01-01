@@ -190,6 +190,9 @@ pub struct ConfigInputDto {
     /// `input_type` is `TvChannel` (checked in `prepare`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<TvChannelDto>>,
+    /// Opt-in clip detection rules evaluated when opening Live failover group members.
+    #[serde(default, skip_serializing_if = "ClipDetectionDto::is_none_or_empty")]
+    pub clip_detection: Option<ClipDetectionDto>,
 }
 
 /// `true` when `map` has no entries; a `skip_serializing_if` helper.
@@ -232,6 +235,7 @@ impl Default for ConfigInputDto {
             directories: Vec::new(),
             radio: None,
             channels: None,
+            clip_detection: None,
         }
     }
 }
@@ -276,6 +280,7 @@ mod tests;
 
 mod account_slot;
 mod aliases;
+mod clip_detection;
 mod kind;
 mod options;
 mod prepare;
@@ -324,6 +329,9 @@ pub(super) fn decode_id_part(value: &str) -> Option<String> {
 }
 pub use account_slot::InputAccountSlotDto;
 pub use aliases::ConfigInputAliasDto;
+pub use clip_detection::{
+    ClipConditionDto, ClipContentLengthDto, ClipDetectionDto, ClipDetectionRuleDto, ClipHeaderConditionDto, ClipPayload,
+};
 pub use kind::{
     ConfigInputStagedDto, InputCapabilities, InputFetchMethod, InputPersistence, InputType, StagedInputType,
 };

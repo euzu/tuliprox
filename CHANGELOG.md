@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Changed: clip detection on Live failover group members is now opt-in per input via `clip_detection.rules`
+  (with optional channel filter and `content_length`, `header`, and `payload` conditions) and a Web UI tab in the
+  input editor; before, every live failover member with a TS payload and a `Content-Length` up to 64 MiB was treated as
+  a clip.
 - Changed (breaking): renamed `plans[].trial.duration` to `plans[].expiry` (old `trial.duration` entries are still
   read and are written as `expiry` on the next save), added optional `plans[].status` for new users created on a plan without an
   explicit status, and removed automatic `Trial` status assignment from duration-based plans. `plans[].expiry` takes

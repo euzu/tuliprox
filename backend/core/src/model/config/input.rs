@@ -9,16 +9,17 @@ use shared::{
     error::TuliproxError,
     foundation::Filter,
     model::{
-        AccountDisableReason, ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto,
-        ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, FlussonicHlsCatchup, InputFetchMethod,
-        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerCollectionGroupDto,
-        MediaServerCommonsValidation, MediaServerInputConfigDto, MediaServerLibrarySelector,
-        MediaServerSpecificValidation, NamedEpgSourceDto, PluginHook, PluginHost, ProviderAccountIdentity,
-        ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto,
-        RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, TvChannelDto,
-        TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto,
-        TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
+        AccountDisableReason, ClipConditionDto, ClipDetectionDto, ClipDetectionRuleDto, ClipPayload, ClusterFlags,
+        ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
+        ContainerExtensionSamplingDto, EpgConfigDto, FlussonicHlsCatchup, InputFetchMethod, InputPersistence,
+        InputType, MediaServerCatalogConfigDto, MediaServerCollectionGroupDto, MediaServerCommonsValidation,
+        MediaServerInputConfigDto, MediaServerLibrarySelector, MediaServerSpecificValidation, NamedEpgSourceDto,
+        PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy, RadioFormat, RadioIdle,
+        RadioInputConfigDto, RadioOrder, RadioStationDto, RedirectSigningDto, RedirectSigningScheme,
+        RedirectSigningSubject, StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference,
+        StalkerInputConfigDto, StalkerMagPreset, TvChannelDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto,
+        TvResolution, TvScheduleItemDto, TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto,
+        TvScheduleStartSimple, TvSlate, REGEX_CACHE,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -884,8 +885,159 @@ pub struct ConfigInput {
     /// TV channels of a `tv_channel` input; `None` for every other
     /// input type.
     pub channels: Option<TvInputConfig>,
+    /// Opt-in clip detection rules evaluated when opening Live failover group members.
+    pub clip_detection: Option<ClipDetectionConfig>,
     /// Where this input comes from; a request-built input is not part of the loaded sources.
     pub origin: InputOrigin,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClipHeaderMatcher {
+    Exact(String),
+    Regex(Arc<regex::Regex>),
+    Present(bool),
+    Uncompiled,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClipCondition {
+    ContentLength { min: Option<u64>, max: Option<u64> },
+    Header { name: String, matcher: ClipHeaderMatcher },
+    Payload(ClipPayload),
+}
+
+impl ClipCondition {
+    fn matches(&self, content_length: Option<u64>, headers: &[(String, String)], payload: ClipPayload) -> bool {
+        match self {
+            Self::ContentLength { min, max } => {
+                let Some(len) = content_length else {
+                    return false;
+                };
+                if min.is_none() && max.is_none() {
+                    return false;
+                }
+                min.is_none_or(|m| len >= m) && max.is_none_or(|m| len <= m)
+            }
+            Self::Header { name, matcher } => match matcher {
+                ClipHeaderMatcher::Exact(expected) => headers.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case(name) && value.trim().eq_ignore_ascii_case(expected.trim())
+                }),
+                ClipHeaderMatcher::Regex(regex) => {
+                    headers.iter().any(|(key, value)| key.eq_ignore_ascii_case(name) && regex.is_match(value.trim()))
+                }
+                ClipHeaderMatcher::Present(expected) => {
+                    headers.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) == *expected
+                }
+                ClipHeaderMatcher::Uncompiled => false,
+            },
+            Self::Payload(expected) => payload == *expected,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipDetectionRule {
+    pub filter: Option<Arc<Filter>>,
+    pub conditions: Vec<ClipCondition>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClipDetectionConfig {
+    pub rules: Vec<ClipDetectionRule>,
+}
+
+impl From<&ClipConditionDto> for ClipCondition {
+    fn from(dto: &ClipConditionDto) -> Self {
+        match dto {
+            ClipConditionDto::ContentLength(cl) => Self::ContentLength {
+                min: cl
+                    .t_min
+                    .map(shared::model::Bytes::get)
+                    .or_else(|| cl.min.as_ref().and_then(|s| s.parse_bytes().ok().map(shared::model::Bytes::get))),
+                max: cl
+                    .t_max
+                    .map(shared::model::Bytes::get)
+                    .or_else(|| cl.max.as_ref().and_then(|s| s.parse_bytes().ok().map(shared::model::Bytes::get))),
+            },
+            ClipConditionDto::Header(hdr) => {
+                let name = hdr.name.trim().to_string();
+                let matcher = if let Some(value) = hdr.value.as_ref() {
+                    ClipHeaderMatcher::Exact(value.clone())
+                } else if let Some(regex) = hdr.t_regex.as_ref() {
+                    ClipHeaderMatcher::Regex(Arc::clone(regex))
+                } else if let Some(pattern) = hdr.regex.as_deref() {
+                    REGEX_CACHE.get_or_compile(pattern).map_or(ClipHeaderMatcher::Uncompiled, ClipHeaderMatcher::Regex)
+                } else {
+                    ClipHeaderMatcher::Present(hdr.present.unwrap_or(false))
+                };
+                Self::Header { name, matcher }
+            }
+            ClipConditionDto::Payload(payload) => Self::Payload(*payload),
+        }
+    }
+}
+
+impl From<&ClipDetectionRuleDto> for ClipDetectionRule {
+    fn from(dto: &ClipDetectionRuleDto) -> Self {
+        let filter = dto
+            .t_filter
+            .clone()
+            .or_else(|| {
+                dto.filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty())
+                    .and_then(|raw| shared::foundation::get_filter(raw, None).ok())
+            })
+            .map(Arc::new);
+        Self { filter, conditions: dto.conditions.iter().map(ClipCondition::from).collect() }
+    }
+}
+
+impl From<&ClipDetectionDto> for ClipDetectionConfig {
+    fn from(dto: &ClipDetectionDto) -> Self { Self { rules: dto.rules.iter().map(ClipDetectionRule::from).collect() } }
+}
+
+impl From<ClipDetectionDto> for ClipDetectionConfig {
+    fn from(dto: ClipDetectionDto) -> Self { Self::from(&dto) }
+}
+
+fn parse_content_length(headers: &[(String, String)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+}
+
+/// Evaluates clip detection `rules` against `channel`, response `headers`, and probed `payload`.
+///
+/// Returns `true` when at least one rule matches (OR). Within a rule, its optional `filter`
+/// and every condition must match (AND). Callers invoke this only for Live failover members.
+#[must_use]
+pub fn is_clip(
+    rules: &[ClipDetectionRule],
+    channel: &shared::model::StreamChannel,
+    headers: &[(String, String)],
+    payload: ClipPayload,
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let mut channel_item: Option<shared::model::PlaylistItem> = None;
+    let content_length = parse_content_length(headers);
+    rules.iter().any(|rule| {
+        if rule.conditions.is_empty() {
+            return false;
+        }
+        if let Some(filter) = rule.filter.as_ref() {
+            let item = channel_item.get_or_insert_with(|| channel.to_playlist_item());
+            let provider = shared::foundation::ValueProvider { pli: item, match_as_ascii: false };
+            if !filter.filter(&provider) {
+                return false;
+            }
+        }
+        rule.conditions.iter().all(|condition| condition.matches(content_length, headers, payload))
+    })
 }
 
 /// One radio station of a `music_radio` input.
@@ -1639,6 +1791,7 @@ impl ConfigInput {
             directories: self.directories.clone(),
             radio: self.radio.clone(),
             channels: self.channels.clone(),
+            clip_detection: self.clip_detection.clone(),
             origin: self.origin,
         }
     }
@@ -1825,6 +1978,7 @@ impl From<&ConfigInputDto> for ConfigInput {
                 .channels
                 .as_ref()
                 .map(|list| TvInputConfig { channels: list.iter().map(TvChannel::from).collect() }),
+            clip_detection: dto.clip_detection.as_ref().filter(|cfg| !cfg.is_empty()).map(ClipDetectionConfig::from),
             origin: InputOrigin::Configured,
         }
     }
@@ -3403,5 +3557,120 @@ mod tests {
             shared::utils::short_hash("\n")
         );
         assert_eq!(format!("{:016X}", config.identity_fingerprint(portal)), shared::utils::short_hash(&stored));
+    }
+
+    #[test]
+    fn is_clip_matrix_evaluates_conditions_filters_and_logic() {
+        let make_channel = |group: &str, title: &str| shared::model::StreamChannel {
+            input_name: "provider_a".intern(),
+            item_type: shared::model::PlaylistItemType::Live,
+            cluster: shared::model::XtreamCluster::Live,
+            group: group.intern(),
+            title: title.intern(),
+            url: "http://example.com/live/1.ts".intern(),
+            ..Default::default()
+        };
+        let compile = |yaml: &str| -> ClipDetectionConfig {
+            let mut dto: ConfigInputDto = serde_saphyr::from_str(yaml).expect("deserializes");
+            dto.prepare(0, false, &std::collections::HashSet::new(), None).expect("prepares");
+            ConfigInput::from(&dto).clip_detection.expect("clip_detection")
+        };
+
+        let ch = make_channel("Sports", "Match HD");
+        let base_headers = vec![
+            ("Content-Length".to_string(), "1048576".to_string()),
+            ("Content-Type".to_string(), "Video/MP2T".to_string()),
+            ("Server".to_string(), "nginx/1.24".to_string()),
+            ("Accept-Ranges".to_string(), "bytes".to_string()),
+        ];
+
+        // Empty rules -> false
+        assert!(!is_clip(&[], &ch, &base_headers, ClipPayload::Ts));
+
+        // Content-Length max / min / missing
+        let cl_cfg = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - content_length: { min: 1KB, max: 2MB }\n",
+        );
+        assert!(is_clip(&cl_cfg.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(is_clip(&cl_cfg.rules, &ch, &[("content-length".to_string(), "1024".to_string())], ClipPayload::Ts));
+        assert!(is_clip(&cl_cfg.rules, &ch, &[("content-length".to_string(), "2097152".to_string())], ClipPayload::Ts));
+        assert!(!is_clip(&cl_cfg.rules, &ch, &[("content-length".to_string(), "1023".to_string())], ClipPayload::Ts));
+        assert!(!is_clip(
+            &cl_cfg.rules,
+            &ch,
+            &[("content-length".to_string(), "2097153".to_string())],
+            ClipPayload::Ts
+        ));
+        assert!(!is_clip(&cl_cfg.rules, &ch, &[], ClipPayload::Ts), "missing Content-Length must not match");
+
+        // Header exact (case-insensitive name and value)
+        let hdr_exact = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - header: { name: CONTENT-TYPE, value: 'video/mp2t' }\n",
+        );
+        assert!(is_clip(&hdr_exact.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(!is_clip(
+            &hdr_exact.rules,
+            &ch,
+            &[("Content-Type".to_string(), "video/mp4".to_string())],
+            ClipPayload::Ts
+        ));
+
+        // Header regex
+        let hdr_regex = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - header: { name: server, regex: '^nginx' }\n",
+        );
+        assert!(is_clip(&hdr_regex.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(!is_clip(&hdr_regex.rules, &ch, &[("Server".to_string(), "apache".to_string())], ClipPayload::Ts));
+
+        // Header present / absent
+        let hdr_present = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - header: { name: accept-ranges, present: true }\n",
+        );
+        assert!(is_clip(&hdr_present.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(!is_clip(&hdr_present.rules, &ch, &[], ClipPayload::Ts));
+
+        let hdr_absent = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - header: { name: x-live, present: false }\n",
+        );
+        assert!(is_clip(&hdr_absent.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(!is_clip(&hdr_absent.rules, &ch, &[("X-Live".to_string(), "1".to_string())], ClipPayload::Ts));
+
+        // Payload isolated
+        let payload_hls = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - payload: hls\n",
+        );
+        assert!(is_clip(&payload_hls.rules, &ch, &base_headers, ClipPayload::Hls));
+        assert!(!is_clip(&payload_hls.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(!is_clip(&payload_hls.rules, &ch, &base_headers, ClipPayload::Other));
+
+        // AND within one rule
+        let and_cfg = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - content_length: { max: 2MB }\n        - payload: ts\n",
+        );
+        assert!(is_clip(&and_cfg.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(!is_clip(&and_cfg.rules, &ch, &base_headers, ClipPayload::Hls));
+        assert!(!is_clip(
+            &and_cfg.rules,
+            &ch,
+            &[("Content-Length".to_string(), "2097153".to_string())],
+            ClipPayload::Ts
+        ));
+        assert!(!is_clip(&and_cfg.rules, &ch, &[], ClipPayload::Ts));
+
+        // OR across rules
+        let or_cfg = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - conditions:\n        - payload: hls\n    - conditions:\n        - header: { name: server, regex: '^nginx' }\n",
+        );
+        assert!(is_clip(&or_cfg.rules, &ch, &base_headers, ClipPayload::Ts));
+        assert!(is_clip(&or_cfg.rules, &ch, &[], ClipPayload::Hls));
+        assert!(!is_clip(&or_cfg.rules, &ch, &[], ClipPayload::Ts));
+
+        // Filter match / no match
+        let filter_cfg = compile(
+            "name: a\ntype: m3u\nurl: http://x\nclip_detection:\n  rules:\n    - filter: 'Group ~ \"Sports\"'\n      conditions:\n        - payload: ts\n",
+        );
+        assert!(is_clip(&filter_cfg.rules, &ch, &base_headers, ClipPayload::Ts));
+        let news_ch = make_channel("News", "Daily");
+        assert!(!is_clip(&filter_cfg.rules, &news_ch, &base_headers, ClipPayload::Ts));
     }
 }

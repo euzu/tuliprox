@@ -67,6 +67,14 @@ pub fn provider_response_headers(
     Ok(selected)
 }
 
+/// Collects all valid UTF-8 response headers without applying the client-facing allowlist.
+pub fn raw_provider_response_headers(headers: &HeaderMap) -> ProviderStreamHeader {
+    headers
+        .iter()
+        .filter_map(|(key, value)| value.to_str().ok().map(|value| (key.to_string(), value.to_string())))
+        .collect()
+}
+
 fn validated_content_length(headers: &HeaderMap) -> Result<Option<String>, ProviderResponseHeaderError> {
     let mut content_length = None;
 

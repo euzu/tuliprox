@@ -1377,6 +1377,13 @@
       "INPUT": "Показывает только записи выбранного входа.",
       "TMDB_ONLY": "Показывает только записи, ожидающие запроса к TMDB.",
       "TYPE": "Вид отображаемых записей."
+    },
+    "CLIP_DETECTION": {
+      "FILTER": "Необязательное выражение фильтра DSL, проверяемое для канала участника. Оставьте пустым для всех каналов.",
+      "CONDITIONS": "Все условия в правиле должны совпасть (И). Любое совпавшее правило считает ответ Live-участника клипом.",
+      "CONTENT_LENGTH": "Проверяет Content-Length ответа в байтах (единицы вроде 64MB или 500KB). Отсутствующий Content-Length никогда не совпадает.",
+      "HEADER": "Проверяет HTTP-заголовок ответа по точному значению (без учета регистра), регулярному выражению или наличию.",
+      "PAYLOAD": "Проверяет определенный тип потока (ts, hls или other)."
     }
   },
   "HINT": {
@@ -3799,7 +3806,31 @@
     "STREMIO": "Stremio",
     "DESCRIPTION": "Описание",
     "LIVE_STREAM_FORMAT": "Формат прямого эфира",
-    "STREMIO_MANIFEST_URL": "URL манифеста"
+    "STREMIO_MANIFEST_URL": "URL манифеста",
+    "CLIP_DETECTION": "Обнаружение клипов",
+    "CLIP_DETECTION_RULE": "Правило",
+    "ADD_CLIP_RULE": "Добавить правило",
+    "REMOVE_CLIP_RULE": "Удалить правило",
+    "NO_CLIP_RULES": "Правила обнаружения клипов не настроены (отключено)",
+    "CONDITIONS": "Условия",
+    "ADD_CONDITION": "Добавить условие",
+    "REMOVE_CONDITION": "Удалить условие",
+    "CONDITION_TYPE": "Тип условия",
+    "CLIP_CONTENT_LENGTH": "Content-Length",
+    "CLIP_HEADER": "Заголовок",
+    "CLIP_PAYLOAD": "Тип потока",
+    "MIN_SIZE": "Мин. размер",
+    "MAX_SIZE": "Макс. размер",
+    "HEADER_MATCH_MODE": "Режим сравнения",
+    "HEADER_MATCH_VALUE": "Точное значение",
+    "HEADER_MATCH_REGEX": "Regex",
+    "HEADER_MATCH_PRESENT": "Присутствует / Отсутствует",
+    "REGEX": "Regex",
+    "PRESENT": "Присутствует",
+    "ABSENT": "Отсутствует",
+    "CLIP_PAYLOAD_TS": "MPEG-TS (ts)",
+    "CLIP_PAYLOAD_HLS": "HLS (hls)",
+    "CLIP_PAYLOAD_OTHER": "Другое (other)"
   },
   "MESSAGES": {
     "WEB_PLAYER_CHOOSE_USER": "Выберите пользователя, от имени которого смотреть. Плеер показывает то, что доступно этому пользователю. Избранное и позиции сохраняются для него.",

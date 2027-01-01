@@ -826,6 +826,7 @@ mod tests {
             directories: Vec::new(),
             radio: None,
             channels: None,
+            clip_detection: None,
             origin: crate::model::InputOrigin::Configured,
             account_disabled_reason: None,
             disabled_by_expiry: false,
