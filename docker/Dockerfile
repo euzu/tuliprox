@@ -109,7 +109,7 @@ RUN find src -type f -name '*.rs' -exec touch {} + && trunk build --release
 # -----------------------------------------------------------------
 # Stage 3: Build video resources with ffmpeg
 # -----------------------------------------------------------------
-FROM docker.io/linuxserver/ffmpeg:version-9.0-cli@sha256:a7182d4fe498feea393622b43513cfaecb3fd073dcd3c7f38e9d74a10a4e8702 AS resource-build
+FROM docker.io/linuxserver/ffmpeg:version-9.1-cli@sha256:03edd818f750c2b144872eac9de11396efec9502fecebe4ad3491c84382dd07d AS resource-build
 
 WORKDIR /src
 COPY resources ./resources
@@ -214,7 +214,7 @@ CMD ["tail", "-f", "/dev/null"]
 # -----------------------------------------------------------------
 # Final Image #2: Production image (Ubuntu + hardware-capable FFmpeg)
 # -----------------------------------------------------------------
-FROM docker.io/linuxserver/ffmpeg:version-9.0-cli@sha256:a7182d4fe498feea393622b43513cfaecb3fd073dcd3c7f38e9d74a10a4e8702 AS final
+FROM docker.io/linuxserver/ffmpeg:version-9.1-cli@sha256:03edd818f750c2b144872eac9de11396efec9502fecebe4ad3491c84382dd07d AS final
 
 ARG RUST_TARGET=x86_64-unknown-linux-musl
 ARG TZ=UTC
