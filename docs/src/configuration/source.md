@@ -3147,6 +3147,8 @@ Generates local `.strm` files for Emby, Jellyfin, or Kodi-based library ingestio
 
 STRM resolve links are bound to the credentials of the configured user. They stop working after a password change or a
 user rename; run the STRM update again. This also applies once to all links written by a version without this binding.
+The links are signed with `reverse_proxy.rewrite_secret`. Set a stable 32-character hex value: without a valid one,
+tuliprox uses a random key per process and the written links break on every restart.
 
 #### `strm` Parameters
 

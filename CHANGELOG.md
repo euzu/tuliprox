@@ -10,7 +10,9 @@
   rejected on save; sample `config/config.yml` and `config/user.txt` no longer ship usable secrets or default accounts.
 - Security (breaking): M3U catch-up and STRM resolve links are now bound to the user's credentials. After this update
   all previously issued links stop working: reload M3U playlists and run the STRM update again. Later links stop working
-  after a password change or a user rename.
+  after a password change or a user rename. STRM resolve links are signed with `reverse_proxy.rewrite_secret`; without
+  a valid one they use a random key per process and break on every restart, so set a stable 32-character hex
+  `rewrite_secret` before running the STRM update.
 
 - Security: setup mode now requires a one-time `setup_token` logged at startup (and sent via `X-Setup-Token` on
   setup API routes), removes permissive CORS headers from the setup router, reduces `/healthcheck` in setup mode to
