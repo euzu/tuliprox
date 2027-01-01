@@ -106,12 +106,33 @@ pub(crate) fn decide_float_input(raw: &str) -> FloatInputDecision {
 /// Whether a keydown may reach the number field. Modified keys
 /// pass through so browser shortcuts (select all, paste, copy)
 /// keep working; pasted text still runs the input validation.
+/// Soft keyboards often report no key at keydown; their text is
+/// checked on input as well.
 fn number_key_allowed(key: &str, ctrl: bool, meta: bool) -> bool {
     if ctrl || meta {
         return true;
     }
     key.chars().all(|c| c.is_ascii_digit())
-        || matches!(key, "Backspace" | "Delete" | "ArrowLeft" | "ArrowRight" | "Tab" | "Enter" | "." | "," | "-")
+        || matches!(
+            key,
+            "Backspace"
+                | "Delete"
+                | "ArrowLeft"
+                | "ArrowRight"
+                | "Tab"
+                | "Enter"
+                | "."
+                | ","
+                | "-"
+                | "Unidentified"
+                | "Process"
+        )
+}
+
+/// Keyboard a phone should show. `None` keeps the full keyboard, which is the
+/// only one with a minus sign for fields that may be negative.
+fn number_input_mode(prefers_float: bool, prefers_u64: bool, min_i64: Option<i64>) -> Option<&'static str> {
+    (!prefers_float && (prefers_u64 || min_i64.is_some_and(|min| min >= 0))).then_some("numeric")
 }
 
 pub(crate) fn parse_unsigned_input(
@@ -311,6 +332,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 id={resolved_field_id}
                 ref={input_ref.clone()}
                 type="text"
+                inputmode={number_input_mode(prefers_float, prefers_u64, props.min_i64)}
                 name={props.name.clone()}
                 placeholder={props.placeholder.clone()}
                 readonly={props.readonly}
@@ -342,6 +364,23 @@ mod tests {
         assert!(!number_key_allowed("v", false, false), "a bare v stays blocked");
         assert!(number_key_allowed("5", false, false));
         assert!(number_key_allowed("Backspace", false, false));
+    }
+
+    #[test]
+    fn soft_keyboard_keys_pass_the_number_filter() {
+        // The key is unknown at keydown, so only the input handler can judge the text.
+        assert!(number_key_allowed("Unidentified", false, false));
+        assert!(number_key_allowed("Process", false, false));
+    }
+
+    #[test]
+    fn fields_that_cannot_be_negative_ask_for_the_digit_keyboard() {
+        assert_eq!(number_input_mode(false, true, None), Some("numeric"));
+        assert_eq!(number_input_mode(false, false, Some(0)), Some("numeric"));
+        assert_eq!(number_input_mode(false, false, Some(1)), Some("numeric"));
+        assert_eq!(number_input_mode(false, false, Some(-1)), None);
+        assert_eq!(number_input_mode(false, false, None), None);
+        assert_eq!(number_input_mode(true, false, Some(0)), None);
     }
 
     #[test]
