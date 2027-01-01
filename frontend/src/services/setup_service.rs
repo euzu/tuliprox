@@ -26,6 +26,8 @@ impl Drop for AbortOnDrop {
 pub enum SetupSourceTestError {
     /// Another test is already running (the endpoint answers 409).
     AlreadyRunning,
+    /// Setup token missing or rejected (401).
+    Unauthorized,
     /// The request did not reach the endpoint or its answer could not be read.
     RequestFailed,
 }
@@ -52,7 +54,11 @@ impl SetupService {
         let payload = SetupSourceTestRequestDto { input };
         let response = request_post_raw(&self.test_source_path, payload).await.map_err(|err| {
             error!("Setup source test request failed: {err}");
-            SetupSourceTestError::RequestFailed
+            if matches!(err, Error::Unauthorized) {
+                SetupSourceTestError::Unauthorized
+            } else {
+                SetupSourceTestError::RequestFailed
+            }
         })?;
         match response.status {
             200 => serde_json::from_str::<SetupSourceTestResponseDto>(&response.body).map_err(|err| {

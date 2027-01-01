@@ -6,7 +6,7 @@ use shared::{
         API_PROXY_FILE, CONFIG_FILE, CONFIG_PATH, DEFAULT_WEB_DIR, FAILOVER_DIR, FAILOVER_FILE, MAPPING_FILE,
         SOURCE_FILE, TEMPLATE_FILE, USER_FILE, USER_GROUP_FILE,
     },
-    error::str_to_io_error,
+    error::{str_to_io_error, TuliproxError},
     utils::{DEFAULT_HOME_ENV_VAR, DEFAULT_WEB_ROOT_ENV_VAR},
 };
 use std::{
@@ -15,7 +15,7 @@ use std::{
     env, fs,
     fs::{File, OpenOptions},
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tokio::fs as tokio_fs;
 
@@ -238,6 +238,71 @@ pub fn resolve_template_persist_file_path(template_path: Option<&str>, config_pa
     } else {
         path.to_string_lossy().to_string()
     }
+}
+
+fn absolutize_clean(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    abs.clean()
+}
+
+fn canonicalize_with_existing_ancestor(path: &Path) -> Result<PathBuf, TuliproxError> {
+    let mut current = path;
+    let mut tail = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        current = parent;
+    }
+
+    let mut resolved = if current.exists() {
+        fs::canonicalize(current).map_err(|err| {
+            TuliproxError::Config(format!("Failed to validate template_path inside config directory: {err}"))
+        })?
+    } else {
+        current.to_path_buf()
+    };
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
+}
+
+/// Resolves `template_path` for persistence and ensures it stays inside `config_path`.
+pub fn resolve_contained_template_persist_file_path(
+    template_path: Option<&str>,
+    config_path: &Path,
+) -> Result<PathBuf, TuliproxError> {
+    let raw_resolved =
+        PathBuf::from(resolve_template_persist_file_path(template_path, config_path.to_string_lossy().as_ref()));
+    let norm_base = absolutize_clean(config_path);
+    let norm_resolved = absolutize_clean(&raw_resolved);
+    let canon_base = canonicalize_with_existing_ancestor(&norm_base)?;
+    let canon_resolved = canonicalize_with_existing_ancestor(&norm_resolved)?;
+
+    let base_components: Vec<Component<'_>> = canon_base.components().collect();
+    let resolved_components: Vec<Component<'_>> = canon_resolved.components().collect();
+    let contained = resolved_components.len() > base_components.len()
+        && resolved_components[..base_components.len()] == base_components[..]
+        && !resolved_components[base_components.len()..]
+            .iter()
+            .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir | Component::ParentDir));
+
+    if !contained {
+        return Err(TuliproxError::Config("template_path must resolve inside the config directory".to_string()));
+    }
+
+    Ok(raw_resolved.clean())
 }
 
 #[inline]
@@ -881,9 +946,9 @@ mod tests {
     #[cfg(unix)]
     use super::hard_link_move_with;
     use super::{
-        collect_config_yaml_files, move_file_platform, normalize_string_path, resolve_failover_path,
-        resolve_mapping_file_path, resolve_override_dir, resolve_template_file_path,
-        resolve_template_persist_file_path, FailoverSource,
+        collect_config_yaml_files, move_file_platform, normalize_string_path,
+        resolve_contained_template_persist_file_path, resolve_failover_path, resolve_mapping_file_path,
+        resolve_override_dir, resolve_template_file_path, resolve_template_persist_file_path, FailoverSource,
     };
     use std::path::PathBuf;
 
@@ -961,6 +1026,54 @@ mod tests {
         let resolved = resolve_template_persist_file_path(Some("template.d"), config_path.to_string_lossy().as_ref());
         let expected = config_path.join("template.d").join("template.yml");
         assert_eq!(PathBuf::from(resolved), expected);
+    }
+
+    #[test]
+    fn test_resolve_contained_template_persist_file_path_accepts_relative_and_rejects_escapes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_dir = temp_dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        assert_eq!(
+            resolve_contained_template_persist_file_path(None, &config_dir).unwrap(),
+            config_dir.join("template.yml")
+        );
+        assert_eq!(
+            resolve_contained_template_persist_file_path(Some("./config/template.yml"), &config_dir).unwrap(),
+            config_dir.join("template.yml")
+        );
+        assert_eq!(
+            resolve_contained_template_persist_file_path(Some("template.d"), &config_dir).unwrap(),
+            config_dir.join("template.d").join("template.yml")
+        );
+        assert_eq!(
+            resolve_contained_template_persist_file_path(Some("nested/custom.yml"), &config_dir).unwrap(),
+            config_dir.join("nested").join("custom.yml")
+        );
+        assert_eq!(
+            resolve_contained_template_persist_file_path(Some("sub/../inside.yml"), &config_dir).unwrap(),
+            config_dir.join("inside.yml")
+        );
+        let abs_inside = config_dir.join("abs-inside.yml");
+        assert_eq!(
+            resolve_contained_template_persist_file_path(Some(abs_inside.to_string_lossy().as_ref()), &config_dir)
+                .unwrap(),
+            abs_inside
+        );
+        let abs_inside_dir = config_dir.join("template.d");
+        assert_eq!(
+            resolve_contained_template_persist_file_path(Some(abs_inside_dir.to_string_lossy().as_ref()), &config_dir)
+                .unwrap(),
+            abs_inside_dir.join("template.yml")
+        );
+
+        let outside = temp_dir.path().join("outside.yml");
+        for rejected in [outside.to_string_lossy().as_ref(), "../outside.yml", "sub/../../outside.yml"] {
+            assert!(
+                resolve_contained_template_persist_file_path(Some(rejected), &config_dir).is_err(),
+                "expected error for '{rejected}'"
+            );
+        }
     }
 
     #[test]

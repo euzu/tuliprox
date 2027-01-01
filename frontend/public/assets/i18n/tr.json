@@ -4486,7 +4486,8 @@
       "LOCAL_ADDRESS_HINT": "Bu adres yalnızca bu bilgisayarda çalışır. Sunucunun IP adresini veya alan adını girin.",
       "WAITING_FOR_SERVER": "Sunucunun başlaması bekleniyor...",
       "SERVER_NOT_READY_HINT": "Sunucu zamanında yanıt vermedi. Lütfen sunucu günlüğüne bakın.",
-      "NEW_WEB_ADDRESS": "Web arayüzü artık yeni adreste kullanılabilir:"
+      "NEW_WEB_ADDRESS": "Web arayüzü artık yeni adreste kullanılabilir:",
+      "TOKEN_MISSING_OR_INVALID": "Kurulum belirteci eksik veya geçersiz. Sunucu günlüğünde kaydedilen kurulum URL'sini açın."
     }
   },
   "SOURCE_EDITOR": {

@@ -9,7 +9,7 @@ use crate::{
     i18n::{I18nProvider, I18nProviderProps, LanguageInfo, LanguageManifest, LanguageState},
     model::WebConfig,
     provider::{IconContextProvider, ServiceContextProvider, UserSettingsProvider},
-    services::{is_playing_as_user, request_get},
+    services::{capture_setup_token_from_url, clear_setup_token, is_playing_as_user, request_get},
     utils::{get_local_storage_item, set_local_storage_item},
 };
 pub(crate) use components::{map_sources_to_playlist_rows, InputRow, TableColumnsPanel, TablePanelSpec};
@@ -97,6 +97,7 @@ fn app_providers(
 
 #[component]
 pub fn App() -> Html {
+    capture_setup_token_from_url();
     let translations_state = use_state(|| None::<HashMap<String, Value>>);
     let languages_state = use_state(|| None::<Rc<Vec<LanguageInfo>>>);
     let configuration_state = use_state(|| None);
@@ -173,6 +174,9 @@ pub fn App() -> Html {
                 let config_url = versioned_config_url();
                 match request_get::<WebConfig>(&config_url, None, None).await {
                     Ok(Some(cfg)) => {
+                        if !cfg.setup_mode {
+                            clear_setup_token();
+                        }
                         if let Some(tab_title) = cfg.tab_title.as_deref() {
                             if let Some(win) = window() {
                                 if let Some(doc) = win.document() {

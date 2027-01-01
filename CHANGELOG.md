@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Security: setup mode now requires a one-time `setup_token` logged at startup (and sent via `X-Setup-Token` on
+  setup API routes), removes permissive CORS headers from the setup router, reduces `/healthcheck` in setup mode to
+  `status` and `mode` only, restricts `template_path` inside the config directory, and creates setup config and user
+  files with mode `0600` on Unix.
+
 - Fixed: on phones, number fields such as the plan expiry picker open the digit keyboard, and the picker buttons are
   larger.
 - Changed: clip detection on Live failover group members is now opt-in per input via `clip_detection.rules`

@@ -512,9 +512,11 @@ services:
     restart: unless-stopped
 ```
 
-Then open `http://<your-host>:8901` in your browser. The setup wizard starts in *Easy* mode:
-administrator, source, player access, done. *Expert* mode shows every setting; everything can also be
-changed in the Web UI afterwards. See [Getting Started](docs/src/getting-started.md) and
+Without configuration files, the server starts in setup mode and prints a one-time setup link with a
+`setup_token` query parameter in the server log (`http://<your-host>:8901/?setup_token=<token>`). Open
+that logged link in your browser. The setup wizard starts in *Easy* mode: administrator, source,
+player access, done. *Expert* mode shows every setting; everything can also be changed in the Web UI
+afterwards. See [Getting Started](docs/src/getting-started.md) and
 [Installation](docs/src/installation.md) for binaries and details.
 
 ## Configuration and secrets

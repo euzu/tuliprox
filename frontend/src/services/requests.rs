@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use shared::{
     model::JobRejectedDto,
-    utils::{bin_deserialize, bin_serialize, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON},
+    utils::{bin_deserialize, bin_serialize, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON, HEADER_SETUP_TOKEN},
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::OnceLock};
 use wasm_bindgen::{closure::Closure, JsCast};
@@ -228,10 +228,134 @@ fn status_error(status: u16, message: &str) -> Option<Error> {
 }
 
 const TOKEN_KEY: &str = "tuliprox.token";
+const SETUP_TOKEN_KEY: &str = "tuliprox.setup_token";
 /// The token of the proxy user an administrator watches as. It lives in this browser tab only and goes before the own
 /// one, which stays untouched.
 const PLAYER_TOKEN_KEY: &str = "tuliprox.player_token";
 const LEAVE_PLAYER_KEY: &str = "tuliprox.leave_player";
+
+thread_local! {
+    static SETUP_TOKEN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'+' => {
+                out.push(b' ');
+                idx += 1;
+            }
+            b'%' if idx + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[idx + 1..idx + 3]) {
+                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                        out.push(byte);
+                        idx += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                idx += 1;
+            }
+            byte => {
+                out.push(byte);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_setup_token_from_query(search: &str) -> (Option<String>, String) {
+    let raw_query = search.strip_prefix('?').unwrap_or(search);
+    if raw_query.is_empty() {
+        return (None, String::new());
+    }
+    let mut extracted: Option<String> = None;
+    let mut kept = Vec::new();
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = pair.split_once('=') {
+            if key == "setup_token" {
+                let decoded = decode_query_component(value);
+                let trimmed = decoded.trim();
+                if extracted.is_none() && is_valid_setup_token(trimmed) {
+                    extracted = Some(trimmed.to_string());
+                }
+                continue;
+            }
+        } else if pair == "setup_token" {
+            continue;
+        }
+        kept.push(pair);
+    }
+    let remaining = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
+    (extracted, remaining)
+}
+
+/// The server issues URL-safe tokens; anything else is not a header value and is treated as missing.
+fn is_valid_setup_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn get_setup_token() -> Option<String> {
+    let cached = SETUP_TOKEN.with(|slot| slot.borrow().clone());
+    if let Some(token) = cached.filter(|t| is_valid_setup_token(t)) {
+        return Some(token);
+    }
+    let stored = get_session_storage_item(SETUP_TOKEN_KEY).filter(|t| is_valid_setup_token(t))?;
+    SETUP_TOKEN.with(|slot| *slot.borrow_mut() = Some(stored.clone()));
+    Some(stored)
+}
+
+pub fn set_setup_token(token: Option<&str>) {
+    if let Some(token) = token.map(str::trim).filter(|t| is_valid_setup_token(t)) {
+        SETUP_TOKEN.with(|slot| *slot.borrow_mut() = Some(token.to_string()));
+        set_session_storage_item(SETUP_TOKEN_KEY, token);
+    } else {
+        SETUP_TOKEN.with(|slot| *slot.borrow_mut() = None);
+        remove_session_storage_item(SETUP_TOKEN_KEY);
+    }
+}
+
+pub fn clear_setup_token() { set_setup_token(None); }
+
+/// Reads `?setup_token=` from the browser URL once, stores it in memory and sessionStorage,
+/// and removes it from the address bar via `history.replaceState`.
+pub fn capture_setup_token_from_url() {
+    let Some(win) = window() else {
+        return;
+    };
+    let location = win.location();
+    let search = location.search().unwrap_or_default();
+    let (found, remaining_query) = extract_setup_token_from_query(&search);
+    if let Some(token) = found {
+        set_setup_token(Some(&token));
+        let pathname = location.pathname().unwrap_or_else(|_| "/".to_string());
+        let hash = location.hash().unwrap_or_default();
+        let clean_url = format!("{pathname}{remaining_query}{hash}");
+        if let Ok(history) = win.history() {
+            if let Err(err) = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&clean_url)) {
+                warn!("failed to remove setup_token from URL: {err:?}");
+            }
+        }
+    } else {
+        let _ = get_setup_token();
+    }
+}
+
+fn attach_setup_token(mut request: RequestBuilder) -> RequestBuilder {
+    if let Some(setup_token) = get_setup_token() {
+        request = request.header(HEADER_SETUP_TOKEN, &setup_token);
+    }
+    request
+}
 
 pub fn is_playing_as_user() -> bool { get_session_storage_item(PLAYER_TOKEN_KEY).is_some() }
 
@@ -320,6 +444,7 @@ where
     if let Some(token) = get_token() {
         request = request.header("Authorization", format!("Bearer {token}").as_str());
     }
+    request = attach_setup_token(request);
     if let Some(extra_headers) = request_headers {
         for (key, value) in extra_headers {
             request = request.header(key, value);
@@ -504,6 +629,7 @@ pub async fn request_post_form(url: &str, form: FormData) -> Result<RawResponse,
     if let Some(token) = get_token() {
         request = request.header("Authorization", format!("Bearer {token}").as_str());
     }
+    request = attach_setup_token(request);
     let request = request.body(form).map_err(|err| {
         error!("Failed to attach the form body: {err}");
         Error::RequestError
@@ -523,6 +649,7 @@ pub async fn request_put_form(url: &str, form: FormData) -> Result<RawResponse, 
     if let Some(token) = get_token() {
         request = request.header("Authorization", format!("Bearer {token}").as_str());
     }
+    request = attach_setup_token(request);
     let request = request.body(form).map_err(|err| {
         error!("Failed to attach the form body: {err}");
         Error::RequestError
@@ -579,6 +706,9 @@ where
     xhr.set_request_header("Accept", CONTENT_TYPE_JSON).map_err(|_| Error::RequestError)?;
     if let Some(token) = get_token() {
         xhr.set_request_header("Authorization", &format!("Bearer {token}")).map_err(|_| Error::RequestError)?;
+    }
+    if let Some(setup_token) = get_setup_token() {
+        xhr.set_request_header(HEADER_SETUP_TOKEN, &setup_token).map_err(|_| Error::RequestError)?;
     }
     if let Some(headers) = extra_headers {
         for (key, value) in headers {
@@ -658,6 +788,7 @@ pub async fn request_raw(request: RequestBuilder, json_body: Option<String>) -> 
     if let Some(token) = get_token() {
         request = request.header("Authorization", format!("Bearer {token}").as_str());
     }
+    request = attach_setup_token(request);
     let response = match json_body {
         Some(payload) => {
             request
@@ -686,6 +817,7 @@ pub async fn request_get_binary(url: &str, if_match: Option<&str>) -> Result<Vec
     if let Some(token) = get_token() {
         request = request.header("Authorization", format!("Bearer {token}").as_str());
     }
+    request = attach_setup_token(request);
 
     let response = request.send().await.map_err(|err| {
         error!("{err}");
@@ -799,6 +931,7 @@ where
     if let Some(token) = get_token() {
         request = request.header("Authorization", format!("Bearer {token}").as_str());
     }
+    request = attach_setup_token(request);
     request = request.header("Accept", Encoding::Json.as_content_type());
     let request =
         apply_encoded_body(request, encoded, Encoding::Json.as_content_type()).map_err(WriteFailure::transport)?;
@@ -1030,5 +1163,22 @@ mod tests {
             unexpected_response_error("recording_disabled".to_string()),
             Error::HttpResponse("recording_disabled".to_string())
         );
+    }
+
+    #[test]
+    fn setup_token_is_extracted_and_stripped_from_query_string() {
+        assert_eq!(
+            super::extract_setup_token_from_query("?setup_token=abc123"),
+            (Some("abc123".to_string()), String::new())
+        );
+        assert_eq!(
+            super::extract_setup_token_from_query("?foo=1&setup_token=tok_1-a&bar=2"),
+            (Some("tok_1-a".to_string()), "?foo=1&bar=2".to_string())
+        );
+        // A value that is not a valid header value is dropped but still removed from the URL.
+        assert_eq!(super::extract_setup_token_from_query("?setup_token=abc%0Adef&foo=1"), (None, "?foo=1".to_string()));
+        assert_eq!(super::extract_setup_token_from_query("?setup_token=tok%201"), (None, String::new()));
+        assert_eq!(super::extract_setup_token_from_query("?foo=1&bar=2"), (None, "?foo=1&bar=2".to_string()));
+        assert_eq!(super::extract_setup_token_from_query(""), (None, String::new()));
     }
 }

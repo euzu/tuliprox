@@ -4486,7 +4486,8 @@
       "LOCAL_ADDRESS_HINT": "Cette adresse ne fonctionne que sur cet ordinateur. Saisissez l'adresse IP ou le domaine du serveur.",
       "WAITING_FOR_SERVER": "En attente du démarrage du serveur...",
       "SERVER_NOT_READY_HINT": "Le serveur n'a pas répondu à temps. Veuillez consulter le journal du serveur.",
-      "NEW_WEB_ADDRESS": "L'interface web est maintenant disponible à la nouvelle adresse :"
+      "NEW_WEB_ADDRESS": "L'interface web est maintenant disponible à la nouvelle adresse :",
+      "TOKEN_MISSING_OR_INVALID": "Le jeton de configuration est manquant ou invalide. Ouvrez l'URL de configuration enregistrée par le serveur."
     }
   },
   "SOURCE_EDITOR": {

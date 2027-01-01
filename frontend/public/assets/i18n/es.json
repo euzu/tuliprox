@@ -4478,7 +4478,8 @@
       "LOCAL_ADDRESS_HINT": "Esta dirección solo funciona en este equipo. Introduce la dirección IP o el dominio del servidor.",
       "WAITING_FOR_SERVER": "Esperando a que se inicie el servidor...",
       "SERVER_NOT_READY_HINT": "El servidor no respondió a tiempo. Consulta el registro del servidor.",
-      "NEW_WEB_ADDRESS": "La interfaz web ya está disponible en la nueva dirección:"
+      "NEW_WEB_ADDRESS": "La interfaz web ya está disponible en la nueva dirección:",
+      "TOKEN_MISSING_OR_INVALID": "Falta el token de configuración o no es válido. Abre la URL de configuración registrada por el servidor."
     }
   },
   "SOURCE_EDITOR": {

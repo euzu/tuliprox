@@ -4486,7 +4486,8 @@
       "LOCAL_ADDRESS_HINT": "Diese Adresse funktioniert nur auf diesem Computer. Tragen Sie die IP-Adresse oder die Domain des Servers ein.",
       "WAITING_FOR_SERVER": "Warten auf den Serverstart...",
       "SERVER_NOT_READY_HINT": "Der Server hat nicht rechtzeitig geantwortet. Bitte prüfen Sie das Serverprotokoll.",
-      "NEW_WEB_ADDRESS": "Die Weboberfläche ist jetzt unter der neuen Adresse erreichbar:"
+      "NEW_WEB_ADDRESS": "Die Weboberfläche ist jetzt unter der neuen Adresse erreichbar:",
+      "TOKEN_MISSING_OR_INVALID": "Der Setup-Token fehlt oder ist ungültig. Öffnen Sie die vom Server protokollierte Setup-URL."
     }
   },
   "SOURCE_EDITOR": {

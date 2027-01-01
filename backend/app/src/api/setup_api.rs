@@ -1,12 +1,16 @@
 use crate::{
-    api::{api_utils::serve_file, http_layers::create_cors_layer},
+    api::api_utils::serve_file,
     auth::generate_password_from_input,
     config_loader::{
         read_api_proxy_file_with_templates, read_config_file_with_options, read_sources_file,
         sanitize_sources_for_persist,
     },
     model::validate_library_paths_from_dto,
-    utils::{file_exists, get_default_web_root_path_for_home, read_templates_file, resolve_template_persist_file_path},
+    utils::{
+        atomic_json_store::{write_file_atomic_owner_only, AtomicWriteOps, OwnerOnlyAtomicWriteOps},
+        constant_time_eq, file_exists, get_default_web_root_path_for_home, read_templates_file,
+        resolve_contained_template_persist_file_path, resolve_template_persist_file_path,
+    },
 };
 use axum::{
     extract::{Path, State},
@@ -20,7 +24,10 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use shared::{
-    defaults::{default_kick_secs, DEFAULT_CUSTOM_STREAM_RESPONSE_PATH, DEFAULT_PORT, DEFAULT_STORAGE_DIR, USER_FILE},
+    defaults::{
+        default_kick_secs, generate_default_access_secret, DEFAULT_CUSTOM_STREAM_RESPONSE_PATH, DEFAULT_PORT,
+        DEFAULT_STORAGE_DIR, USER_FILE,
+    },
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
@@ -28,7 +35,7 @@ use shared::{
         CustomStreamResponseConfigDto, PatternTemplate, SourcesConfigDto, TemplateDefinitionDto, TokenResponse,
         WebAuthConfigDto, WebUiConfigDto, TOKEN_NO_AUTH,
     },
-    utils::hex_encode,
+    utils::{hex_encode, HEADER_SETUP_TOKEN},
 };
 use std::{
     collections::HashSet,
@@ -77,16 +84,19 @@ pub(super) struct SetupModeState {
     api_proxy_file_path: PathBuf,
     user_file_path: PathBuf,
     web_dir: PathBuf,
-    missing_files: Arc<Vec<String>>,
     completed: AtomicBool,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     source_test_lock: Arc<Mutex<()>>,
+    setup_token: String,
 }
 
 impl SetupModeState {
     pub(super) fn try_acquire_source_test(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         Arc::clone(&self.source_test_lock).try_lock_owned().ok()
     }
+
+    #[cfg(test)]
+    pub(super) fn setup_token(&self) -> &str { &self.setup_token }
 
     #[cfg(test)]
     pub(super) fn test_state(
@@ -103,10 +113,10 @@ impl SetupModeState {
             api_proxy_file_path: output_dir.join("api-proxy.yml"),
             user_file_path: output_dir.join("user.txt"),
             web_dir,
-            missing_files: Arc::new(Vec::new()),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(shutdown_tx),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: "test-setup-token-0123456789abcdef0123456789abcdef".to_string(),
         })
     }
 }
@@ -283,6 +293,11 @@ async fn build_initial_draft(paths: &ConfigPaths) -> AppConfigDto {
     draft
 }
 
+fn generate_setup_token() -> Result<String, TuliproxError> {
+    let secret = generate_default_access_secret()?;
+    Ok(hex_encode(&secret).to_lowercase())
+}
+
 fn generate_web_auth_secret() -> String {
     let secret: [u8; 32] = rand::rng().random();
     hex_encode(&secret).to_lowercase()
@@ -415,12 +430,10 @@ fn prepare_setup_validation_templates(
     Ok(Some(templates))
 }
 
-async fn setup_healthcheck(State(state): State<Arc<SetupModeState>>) -> impl IntoResponse + Send {
+async fn setup_healthcheck() -> impl IntoResponse + Send {
     axum::Json(json!({
         "status": "setup",
         "mode": "setup",
-        "missing_files": state.missing_files.as_ref(),
-        "output_dir": state.output_dir.display().to_string()
     }))
     .into_response()
 }
@@ -539,7 +552,10 @@ async fn persist_yaml_file<T: serde::Serialize>(file_path: &FsPath, payload: &T)
     let options = serde_saphyr::ser_options! {prefer_block_scalars: false};
     serde_saphyr::to_fmt_writer_with_options(&mut content, payload, options)
         .map_err(|err| SetupPersistWriteError::Serialize(err.to_string()))?;
-    tokio::fs::write(file_path, content).await.map_err(SetupPersistWriteError::Io)
+    OwnerOnlyAtomicWriteOps
+        .write_temp(file_path, content.as_bytes())
+        .await
+        .map_err(|err| SetupPersistWriteError::Io(err.source))
 }
 
 async fn ensure_parent_dir(file_path: &FsPath) -> std::io::Result<()> {
@@ -600,30 +616,12 @@ fn create_setup_temp_path(file_path: &FsPath) -> PathBuf {
 }
 
 async fn replace_file_atomic(source: &FsPath, target: &FsPath) -> std::io::Result<()> {
-    // Windows fallback note:
-    // `rename(source, target)` may fail when `target` exists, so we try remove+rename there.
-    // That sequence is not atomic and has a TOCTOU race window if another process/thread
-    // touches `target` between the remove and rename calls. We currently accept this
-    // limitation for setup mode writes; a stricter approach would use a platform-specific
-    // atomic replacement API (for example Windows ReplaceFile) in a dedicated implementation.
-    match tokio::fs::rename(source, target).await {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            #[cfg(windows)]
-            {
-                if target.exists() {
-                    tokio::fs::remove_file(target).await?;
-                    return tokio::fs::rename(source, target).await;
-                }
-            }
-            Err(err)
-        }
-    }
+    OwnerOnlyAtomicWriteOps.rename(source, target).await.map_err(std::io::Error::from)
 }
 
 async fn restore_file_snapshot(file_path: &FsPath, snapshot: Option<&[u8]>) -> Result<(), String> {
     match snapshot {
-        Some(content) => tokio::fs::write(file_path, content).await.map_err(|err| err.to_string()),
+        Some(content) => write_file_atomic_owner_only(file_path, content).await.map_err(|err| err.to_string()),
         None => match tokio::fs::remove_file(file_path).await {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -655,7 +653,10 @@ impl SetupPersistAction<'_> {
             Self::Sources(payload) => persist_yaml_file(temp_path, *payload).await,
             Self::Templates(payload) => persist_yaml_file(temp_path, *payload).await,
             Self::ApiProxy(payload) => persist_yaml_file(temp_path, *payload).await,
-            Self::UserFile(content) => tokio::fs::write(temp_path, content).await.map_err(SetupPersistWriteError::Io),
+            Self::UserFile(content) => OwnerOnlyAtomicWriteOps
+                .write_temp(temp_path, content.as_bytes())
+                .await
+                .map_err(|err| SetupPersistWriteError::Io(err.source)),
         }
     }
 }
@@ -724,10 +725,15 @@ async fn setup_complete_inner(
         return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
     }
 
-    let template_file_path = PathBuf::from(resolve_template_persist_file_path(
+    let template_file_path = match resolve_contained_template_persist_file_path(
         req.app_config.config.template_path.as_deref(),
-        state.output_dir.to_string_lossy().as_ref(),
-    ));
+        &state.output_dir,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
+        }
+    };
     let prepared_templates =
         match prepare_setup_validation_templates(&req.app_config, template_file_path.to_string_lossy().as_ref()) {
             Ok(templates) => templates,
@@ -944,10 +950,23 @@ fn create_compression_layer() -> tower_http::compression::CompressionLayer<impl 
         .compress_when(predicate)
 }
 
+async fn require_setup_token(
+    State(state): State<Arc<SetupModeState>>,
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let provided = request.headers().get(HEADER_SETUP_TOKEN).and_then(|value| value.to_str().ok()).map(str::trim);
+    let authorized = !state.setup_token.is_empty()
+        && provided.is_some_and(|token| constant_time_eq(token.as_bytes(), state.setup_token.as_bytes()));
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
 pub(super) fn setup_router(state: Arc<SetupModeState>) -> Router {
     let web_dir = state.web_dir.clone();
-    Router::new()
-        .route("/healthcheck", axum::routing::get(setup_healthcheck))
+    let api_routes = Router::new()
         .nest(
             "/auth",
             Router::new()
@@ -962,8 +981,13 @@ pub(super) fn setup_router(state: Arc<SetupModeState>) -> Router {
                 .route("/setup/complete", axum::routing::post(setup_complete))
                 .route("/setup/test-source", axum::routing::post(super::setup_source_test::test_source)),
         )
-        .route("/api/{*path}", axum::routing::get(api_not_found))
-        .route("/ws", axum::routing::get(api_not_found))
+        .route("/api/{*path}", axum::routing::any(api_not_found))
+        .route("/ws", axum::routing::any(api_not_found))
+        .route_layer(axum::middleware::from_fn_with_state(Arc::clone(&state), require_setup_token));
+
+    Router::new()
+        .merge(api_routes)
+        .route("/healthcheck", axum::routing::get(setup_healthcheck))
         .route("/config.json", axum::routing::get(setup_config_json))
         .route("/", axum::routing::get(setup_index))
         .route("/{filename}", axum::routing::get(setup_root_file))
@@ -972,26 +996,18 @@ pub(super) fn setup_router(state: Arc<SetupModeState>) -> Router {
         // The scripts the web UI module imports; without them the page stays empty.
         .nest_service("/snippets", ServeDir::new(web_dir.join("snippets")))
         .fallback(axum::routing::get(setup_index))
-        .layer(create_cors_layer([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::PUT,
-            axum::http::Method::OPTIONS,
-            axum::http::Method::HEAD,
-        ]))
         .layer(create_compression_layer())
         .with_state(state)
 }
 
 const SETUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn start_setup_server(paths: &ConfigPaths, missing_files: &[String]) -> Result<(), TuliproxError> {
-    start_setup_server_with_shutdown_timeout(paths, missing_files, SETUP_SHUTDOWN_TIMEOUT).await
+pub async fn start_setup_server(paths: &ConfigPaths, _missing_files: &[String]) -> Result<(), TuliproxError> {
+    start_setup_server_with_shutdown_timeout(paths, SETUP_SHUTDOWN_TIMEOUT).await
 }
 
 async fn start_setup_server_with_shutdown_timeout(
     paths: &ConfigPaths,
-    missing_files: &[String],
     shutdown_timeout: Duration,
 ) -> Result<(), TuliproxError> {
     let draft = build_initial_draft(paths).await;
@@ -999,6 +1015,9 @@ async fn start_setup_server_with_shutdown_timeout(
     let web_dir = resolve_setup_web_dir(&web_root, paths.home_path.as_str()).ok_or_else(|| {
         TuliproxError::Server(format!("Setup mode requires a web directory. Tried '{}'", web_root.display()))
     })?;
+    let setup_token = generate_setup_token()?;
+    // Setup serves the wizard at the root without web_ui.path, so the link never carries it.
+    let setup_url = format!("http://{host}:{port}/?setup_token={setup_token}");
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let state = Arc::new(SetupModeState {
@@ -1010,16 +1029,17 @@ async fn start_setup_server_with_shutdown_timeout(
         api_proxy_file_path: PathBuf::from(&paths.api_proxy_file_path),
         user_file_path: PathBuf::from(&paths.config_path).join(USER_FILE),
         web_dir,
-        missing_files: Arc::new(missing_files.to_vec()),
         completed: AtomicBool::new(false),
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         source_test_lock: Arc::new(Mutex::new(())),
+        setup_token,
     });
 
     info!("Setup mode enabled.");
     info!("Setup output directory: {}", state.output_dir.display());
     info!("Setup web root: {}", state.web_dir.display());
-    info!("Setup server running: http://{host}:{port}");
+    // Logged at error level so the link stays visible with any log level.
+    error!("Setup server running, open {setup_url} (replace the host with the address of this server if needed)");
 
     let router = setup_router(state);
 
@@ -1061,11 +1081,9 @@ pub(super) async fn run_setup_server(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::setup_complete_inner;
     use super::{
-        api_proxy_or_default, setup_complete, setup_router, SetupCompleteRequestDto, SetupModeState,
-        SetupWebUserCredentialDto,
+        api_proxy_or_default, setup_complete, setup_complete_inner, setup_router, SetupCompleteRequestDto,
+        SetupModeState, SetupWebUserCredentialDto,
     };
     use axum::{
         body::{to_bytes, Body},
@@ -1080,9 +1098,7 @@ mod tests {
             Arc,
         },
     };
-    #[cfg(unix)]
-    use tokio::sync::oneshot;
-    use tokio::sync::{Mutex, RwLock};
+    use tokio::sync::{oneshot, Mutex, RwLock};
     use tower::ServiceExt;
 
     #[test]
@@ -1127,10 +1143,10 @@ mod tests {
             api_proxy_file_path: PathBuf::new(),
             user_file_path: PathBuf::new(),
             web_dir: web.path().to_path_buf(),
-            missing_files: Arc::new(Vec::new()),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(None),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: String::new(),
         });
         let router = setup_router(state);
         for file in files {
@@ -1187,10 +1203,10 @@ mod tests {
             api_proxy_file_path: readonly_dir.join("api-proxy.yml"),
             user_file_path: readonly_dir.join("user.txt"),
             web_dir: PathBuf::from(temp_dir.path()),
-            missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: String::new(),
         });
 
         let req = SetupCompleteRequestDto {
@@ -1227,10 +1243,10 @@ mod tests {
             api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
             user_file_path: temp_dir.path().join("user.txt"),
             web_dir: temp_dir.path().to_path_buf(),
-            missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(None),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: String::new(),
         });
         let req = SetupCompleteRequestDto {
             app_config: AppConfigDto::default(),
@@ -1262,10 +1278,10 @@ mod tests {
             api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
             user_file_path: temp_dir.path().join("user.txt"),
             web_dir: PathBuf::from(temp_dir.path()),
-            missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: String::new(),
         });
 
         let mut app_config = AppConfigDto::default();
@@ -1310,10 +1326,10 @@ mod tests {
             api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
             user_file_path: temp_dir.path().join("user.txt"),
             web_dir: PathBuf::from(temp_dir.path()),
-            missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: String::new(),
         });
 
         let mut app_config = AppConfigDto::default();
@@ -1356,10 +1372,10 @@ mod tests {
             api_proxy_file_path: temp_dir.path().join("api-proxy.yml"),
             user_file_path: temp_dir.path().join("user.txt"),
             web_dir: PathBuf::from(temp_dir.path()),
-            missing_files: Arc::new(vec![]),
             completed: AtomicBool::new(false),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             source_test_lock: Arc::new(Mutex::new(())),
+            setup_token: String::new(),
         });
 
         let mut app_config = AppConfigDto::default();
@@ -1376,6 +1392,336 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK, "a disabled block skips the transcode cap check");
         assert!(config_file_path.exists(), "the valid setup must be written");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_security_routes_require_header_token_and_no_side_effects() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let web = temp.path().join("web");
+        std::fs::create_dir_all(web.join("assets"))?;
+        std::fs::write(web.join("index.html"), "setup-index")?;
+        std::fs::write(web.join("config.json"), "{}")?;
+        std::fs::write(web.join("assets").join("app.js"), "console.log(1)")?;
+
+        let state = SetupModeState::test_state(web, temp.path(), None);
+        let token = state.setup_token().to_string();
+        let router = setup_router(Arc::clone(&state));
+
+        let complete_body = serde_json::to_vec(&SetupCompleteRequestDto {
+            app_config: AppConfigDto::default(),
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        })?;
+        let test_source_body = serde_json::to_vec(&shared::model::SetupSourceTestRequestDto {
+            input: shared::model::ConfigInputDto::default(),
+        })?;
+
+        let protected = [
+            ("POST", "/auth/token", Vec::new()),
+            ("POST", "/auth/refresh", Vec::new()),
+            ("GET", "/api/v1/config", Vec::new()),
+            ("GET", "/api/v1/config/apiproxy", Vec::new()),
+            ("POST", "/api/v1/setup/complete", complete_body.clone()),
+            ("POST", "/api/v1/setup/test-source", test_source_body.clone()),
+            ("GET", "/api/v1/unknown", Vec::new()),
+            ("GET", "/ws", Vec::new()),
+        ];
+
+        for (method, path, body) in &protected {
+            let req = Request::builder().method(*method).uri(*path).body(Body::from(body.clone()))?;
+            let resp = router.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {path} without token must be 401");
+
+            let wrong_req = Request::builder()
+                .method(*method)
+                .uri(*path)
+                .header(shared::utils::HEADER_SETUP_TOKEN, "wrong-token")
+                .body(Body::from(body.clone()))?;
+            let wrong_resp = router.clone().oneshot(wrong_req).await?;
+            assert_eq!(wrong_resp.status(), StatusCode::UNAUTHORIZED, "{method} {path} with wrong token must be 401");
+        }
+
+        // Query param must NOT authorize API routes.
+        let query_api_req = Request::get(format!("/api/v1/config?setup_token={token}")).body(Body::empty())?;
+        let query_api_resp = router.clone().oneshot(query_api_req).await?;
+        assert_eq!(query_api_resp.status(), StatusCode::UNAUTHORIZED);
+
+        assert!(!state.config_file_path.exists(), "unauthorized complete must not write config.yml");
+        assert!(!state.source_file_path.exists(), "unauthorized complete must not write source.yml");
+        assert!(!state.api_proxy_file_path.exists(), "unauthorized complete must not write api-proxy.yml");
+        assert!(!state.user_file_path.exists(), "unauthorized complete must not write user.txt");
+
+        // Index page and static web assets remain accessible without X-Setup-Token.
+        for path in ["/", &format!("/?setup_token={token}"), "/config.json", "/assets/app.js"] {
+            let resp = router.clone().oneshot(Request::get(path).body(Body::empty())?).await?;
+            assert_eq!(resp.status(), StatusCode::OK, "static/index path {path} must return 200");
+        }
+
+        // Protected routes succeed with X-Setup-Token.
+        for (method, path, body, expected) in [
+            ("GET", "/healthcheck", Vec::new(), StatusCode::OK),
+            ("POST", "/auth/token", Vec::new(), StatusCode::OK),
+            ("POST", "/auth/refresh", Vec::new(), StatusCode::OK),
+            ("GET", "/api/v1/config", Vec::new(), StatusCode::OK),
+            ("GET", "/api/v1/config/apiproxy", Vec::new(), StatusCode::OK),
+            ("POST", "/api/v1/setup/test-source", test_source_body, StatusCode::OK),
+            ("GET", "/api/v1/unknown", Vec::new(), StatusCode::NOT_FOUND),
+            ("GET", "/ws", Vec::new(), StatusCode::NOT_FOUND),
+            ("POST", "/api/v1/setup/complete", complete_body, StatusCode::OK),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .header(shared::utils::HEADER_SETUP_TOKEN, &token)
+                .body(Body::from(body))?;
+            let resp = router.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), expected, "{method} {path} with valid token");
+        }
+        assert!(state.config_file_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_security_no_permissive_cors_headers() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let web = temp.path().join("web");
+        std::fs::create_dir_all(&web)?;
+        std::fs::write(web.join("index.html"), "setup")?;
+        let state = SetupModeState::test_state(web, temp.path(), None);
+        let token = state.setup_token().to_string();
+        let router = setup_router(state);
+
+        let get_req = Request::get("/api/v1/config")
+            .header(axum::http::header::ORIGIN, "https://evil.example")
+            .header(shared::utils::HEADER_SETUP_TOKEN, &token)
+            .body(Body::empty())?;
+        let get_resp = router.clone().oneshot(get_req).await?;
+        assert!(
+            get_resp.headers().get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "Access-Control-Allow-Origin must not be present on GET response"
+        );
+
+        let options_req = Request::builder()
+            .method(axum::http::Method::OPTIONS)
+            .uri("/api/v1/setup/complete")
+            .header(axum::http::header::ORIGIN, "https://evil.example")
+            .header(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())?;
+        let options_resp = router.oneshot(options_req).await?;
+        assert!(
+            options_resp.headers().get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "Access-Control-Allow-Origin must not be present on preflight response"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_security_rejects_escaped_template_path() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let output_dir = temp.path().join("config");
+        std::fs::create_dir_all(&output_dir)?;
+        let outside_file = temp.path().join("evil-outside.yml");
+
+        for malicious in [
+            outside_file.to_string_lossy().to_string(),
+            "../evil-outside.yml".to_string(),
+            "sub/../../evil-outside.yml".to_string(),
+        ] {
+            let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+            let state = SetupModeState::test_state(temp.path().to_path_buf(), &output_dir, Some(shutdown_tx));
+            let mut app_config = AppConfigDto::default();
+            app_config.config.template_path = Some(malicious.clone());
+            app_config.templates = Some(shared::model::TemplateDefinitionDto {
+                templates: vec![shared::model::PatternTemplate {
+                    name: "T".to_string(),
+                    value: shared::model::TemplateValue::Single("x".to_string()),
+                    placeholder: String::new(),
+                }],
+            });
+            let req = SetupCompleteRequestDto {
+                app_config,
+                web_users: vec![SetupWebUserCredentialDto {
+                    username: "admin".to_string(),
+                    password: "password123".to_string(),
+                }],
+            };
+            let resp = setup_complete_inner(Arc::clone(&state), req).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "template_path '{malicious}' must return 400");
+            assert!(!outside_file.exists(), "outside file must not be written for '{malicious}'");
+            assert!(!state.config_file_path.exists(), "config.yml must not be written for '{malicious}'");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_security_writes_files_with_mode_0600() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+        let state = SetupModeState::test_state(temp.path().to_path_buf(), temp.path(), Some(shutdown_tx));
+        let app_config = AppConfigDto {
+            templates: Some(shared::model::TemplateDefinitionDto {
+                templates: vec![shared::model::PatternTemplate {
+                    name: "T".to_string(),
+                    value: shared::model::TemplateValue::Single("x".to_string()),
+                    placeholder: String::new(),
+                }],
+            }),
+            ..Default::default()
+        };
+        let req = SetupCompleteRequestDto {
+            app_config,
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        };
+        let resp = setup_complete_inner(Arc::clone(&state), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        for path in [
+            &state.config_file_path,
+            &state.source_file_path,
+            &state.api_proxy_file_path,
+            &state.user_file_path,
+            &temp.path().join("template.yml"),
+        ] {
+            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file '{}' must have mode 0o600, got {:o}", path.display(), mode);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_security_healthcheck_open_and_minimal() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let web = temp.path().join("web");
+        std::fs::create_dir_all(&web)?;
+        std::fs::write(web.join("index.html"), "setup")?;
+        let state = SetupModeState::test_state(web, temp.path(), None);
+        let router = setup_router(state);
+
+        let resp = router.oneshot(Request::get("/healthcheck").body(Body::empty())?).await?;
+        assert_eq!(resp.status(), StatusCode::OK, "GET /healthcheck without token must return 200");
+        let body = to_bytes(resp.into_body(), usize::MAX).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(payload, serde_json::json!({ "status": "setup", "mode": "setup" }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_security_accepts_absolute_template_path_inside_config_dir() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let output_dir = temp.path().join("config");
+        std::fs::create_dir_all(&output_dir)?;
+        let inside_file = output_dir.join("custom-templates.yml");
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+        let state = SetupModeState::test_state(temp.path().to_path_buf(), &output_dir, Some(shutdown_tx));
+        let mut app_config = AppConfigDto::default();
+        app_config.config.template_path = Some(inside_file.to_string_lossy().to_string());
+        app_config.templates = Some(shared::model::TemplateDefinitionDto {
+            templates: vec![shared::model::PatternTemplate {
+                name: "T".to_string(),
+                value: shared::model::TemplateValue::Single("x".to_string()),
+                placeholder: String::new(),
+            }],
+        });
+        let req = SetupCompleteRequestDto {
+            app_config,
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        };
+        let resp = setup_complete_inner(Arc::clone(&state), req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "absolute template_path inside config_dir must succeed");
+        assert!(inside_file.exists(), "template file must be written at '{}'", inside_file.display());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_security_loads_and_preserves_existing_api_proxy_users_on_complete(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let home_dir = temp.path().join("home");
+        let config_dir = home_dir.join("config");
+        let web_dir = temp.path().join("web");
+        std::fs::create_dir_all(&config_dir)?;
+        std::fs::create_dir_all(&web_dir)?;
+
+        let abs_inside_template = config_dir.join("custom-templates.yml");
+        std::fs::write(
+            config_dir.join("config.yml"),
+            format!(
+                "api:\n  host: 127.0.0.1\n  port: 8901\n  web_root: {}\ntemplate_path: {}\n",
+                web_dir.display(),
+                abs_inside_template.display()
+            ),
+        )?;
+        std::fs::write(
+            config_dir.join("api-proxy.yml"),
+            "server:\n  - name: default\n    protocol: http\n    host: 127.0.0.1\n    port: '8901'\n    timezone: UTC\n    message: Welcome\nuser:\n  - target: target-a\n    credentials:\n      - username: alice\n        password: alice-secret-password\n",
+        )?;
+
+        let paths = shared::model::ConfigPaths {
+            home_path: home_dir.to_string_lossy().to_string(),
+            config_path: config_dir.to_string_lossy().to_string(),
+            storage_path: home_dir.join("data").to_string_lossy().to_string(),
+            config_file_path: config_dir.join("config.yml").to_string_lossy().to_string(),
+            sources_file_path: config_dir.join("source.yml").to_string_lossy().to_string(),
+            mapping_file_path: Some(config_dir.join("mapping.yml").to_string_lossy().to_string()),
+            mapping_files_used: None,
+            template_file_path: Some(config_dir.join("template.yml").to_string_lossy().to_string()),
+            template_files_used: None,
+            failover_file_path: Some(config_dir.join("failover.yml").to_string_lossy().to_string()),
+            api_proxy_file_path: config_dir.join("api-proxy.yml").to_string_lossy().to_string(),
+            custom_stream_response_path: None,
+        };
+
+        let mut draft = super::build_initial_draft(&paths).await;
+        let loaded_users: Vec<&str> = draft
+            .api_proxy
+            .as_ref()
+            .into_iter()
+            .flat_map(|ap| ap.user.iter())
+            .flat_map(|u| u.credentials.iter())
+            .map(|c| c.username.as_str())
+            .collect();
+        assert_eq!(loaded_users, vec!["alice"], "existing api-proxy.yml users must be loaded in setup mode");
+
+        // Also ensure an existing outside template_path does not skip loading api-proxy.yml.
+        std::fs::write(
+            config_dir.join("config.yml"),
+            format!("api:\n  host: 127.0.0.1\n  port: 8901\n  web_root: {}\ntemplate_path: /tmp/nonexistent-outside-template.yml\n", web_dir.display()),
+        )?;
+        let draft_with_outside_tpl = super::build_initial_draft(&paths).await;
+        assert!(
+            draft_with_outside_tpl.api_proxy.as_ref().is_some_and(|ap| !ap.user.is_empty()),
+            "api-proxy.yml must still load even if existing config has outside template_path"
+        );
+
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+        let state = SetupModeState::test_state(web_dir, &config_dir, Some(shutdown_tx));
+        draft.sources = shared::model::SourcesConfigDto::default();
+        let req = SetupCompleteRequestDto {
+            app_config: draft,
+            web_users: vec![SetupWebUserCredentialDto {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+            }],
+        };
+        let resp = setup_complete_inner(Arc::clone(&state), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved_proxy = std::fs::read_to_string(config_dir.join("api-proxy.yml"))?;
+        assert!(saved_proxy.contains("alice"), "existing user alice must be kept after complete");
+        assert!(saved_proxy.contains("alice-secret-password"));
         Ok(())
     }
 }
