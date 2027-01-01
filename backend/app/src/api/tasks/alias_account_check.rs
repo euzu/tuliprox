@@ -494,7 +494,8 @@ mod tests {
             .expect("login must give up on its own")
             .expect("job finishes");
 
-        assert!(started.elapsed() <= Duration::from_secs(30), "took {:?}", started.elapsed());
+        // The timer wheel rounds deadlines up to the next millisecond.
+        assert!(started.elapsed() <= Duration::from_millis(30_010), "took {:?}", started.elapsed());
         assert_eq!(job.state, JobState::Succeeded);
         let record = app_state.provider_account_info.get("prov-a", "alias-1").expect("alias-1 record");
         assert_eq!(record.observed_at, None);
