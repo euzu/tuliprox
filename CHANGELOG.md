@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a live failover group member that answers with a short clip file instead of a live stream is skipped, and the
+  length of the first member's body is no longer sent to the client, which stopped playback after a switch.
 - Fixed: human-readable byte sizes and kbps rates now promote to the next unit when two-decimal rounding reaches the unit
   boundary (for example `1.00 MB` instead of `1024.00 KB`, `1.00 Gbps` instead of `1000.00 Mbps`).
 - Fixed: rejected path traversal, absolute paths, and symlink escapes on the Web UI root file route when `web_ui.path`
