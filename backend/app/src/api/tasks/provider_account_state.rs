@@ -338,6 +338,9 @@ pub(super) mod tests {
             identity: shared::model::ProviderAccountIdentity::new("http://provider", Some("user"), Some("pass")),
             status: Some(ProxyUserStatus::Banned),
             exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         }
     }
 
@@ -380,6 +383,9 @@ alias;user2;pass2;http://provider;1;\n";
             identity: shared::model::ProviderAccountIdentity::new("http://provider", Some("user2"), Some("pass2")),
             status: Some(ProxyUserStatus::Banned),
             exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         }
     }
 
@@ -678,8 +684,15 @@ alias;user2;pass2;http://provider;0;;manual\n";
             next
         });
         app.active_provider.update_config(&app.app_config);
-        let stale =
-            ProviderAccountObservation { name, identity, status: Some(ProxyUserStatus::Banned), exp_date: None };
+        let stale = ProviderAccountObservation {
+            name,
+            identity,
+            status: Some(ProxyUserStatus::Banned),
+            exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
+        };
         assert!(app.active_provider.observe_account(stale).is_none());
         assert!(app.active_provider.get_next_provider(&Arc::from("root")).is_some());
         Ok(())

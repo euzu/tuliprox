@@ -277,8 +277,15 @@ fn build_test_app_state(
     plugins: super::AppPlugins,
     system_jobs: super::SystemJobs,
 ) -> Arc<AppState> {
+    let provider_account_info = Arc::new(tuliprox_repository::ProviderAccountInfoStore::open_or_in_memory(
+        &app_config.config.load().storage_dir,
+    ));
+    if let Err(err) = provider_account_info.prune_for_sources(&app_config.sources) {
+        log::warn!("Could not prune provider account info store in test setup: {err}");
+    }
     let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &event_manager));
     active_provider.bind_event_manager(&event_manager);
+    active_provider.bind_provider_account_info(&provider_account_info, &app_config);
     let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
     active_provider.set_shared_stream_manager(&shared_stream_manager);
 
@@ -341,6 +348,7 @@ fn build_test_app_state(
         radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
         tv: Arc::new(crate::api::model::TvRegistry::new(4)),
         subsonic_users,
+        provider_account_info,
         auth: AuthState::for_tests(),
         playlist_updates,
         jobs: tuliprox_jobs::JobRegistry::new(),

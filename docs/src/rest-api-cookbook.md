@@ -1280,7 +1280,7 @@ form's scheduled interval, never as a hard block.
 
 Job routes check the permission of the lane they touch: `playlist_update` needs `playlist.read` to read and
 also `playlist.write` to cancel or move a job or to pause the lane, `library_scan` `library.read` / `library.write`, and `geoip_update`,
-`imdb_ratings_update` and `plugin_task` `system.read` / `system.write`. `GET /api/v1/jobs` lists only the lanes you
+`imdb_ratings_update`, `plugin_task` and `alias_account_check` `system.read` / `system.write`. `GET /api/v1/jobs` lists only the lanes you
 may read, and with web auth on every job route needs a login. A running library scan, GeoIP or IMDb download cannot
 be stopped; cancelling one answers `409`. See [Background Job Queue](configuration/jobs.md#rest-api).
 

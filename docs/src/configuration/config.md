@@ -823,9 +823,15 @@ schedules:
   The aliases `imdb_ratings_update` and `imdb` are accepted.
   *Note: Requires `metadata_update.imdb.enabled: true`.* A daily run is the recommended default.
   See [IMDb Ratings](metadata-update.md#5-imdb-ratings-imdb).
+* **`AliasAccountCheck`**: Queries at most one enabled, non-expired Xtream alias for provider-reported status, expiry,
+  and `max_connections` (aliases `alias_account_check`, `alias-account-check`, `aliasaccountcheck`). Only inputs with
+  `options.alias_account_check: true` (default `false`) are eligible.
+  **Warning:** Each check sends a login request (`player_api.php`) to the provider, and too many logins can get an
+  account banned. This task is opt-in and runs at most one login per scheduled execution and at most one login per
+  account per 24 hours.
 
-`LibraryScan`, `GeoIpUpdate` and `ImdbRatingsUpdate` fires also queue a job, in the
-`library_scan`, `geoip_update` and `imdb_ratings_update` lanes of the [job queue](./jobs.md).
+`LibraryScan`, `GeoIpUpdate`, `ImdbRatingsUpdate` and `AliasAccountCheck` fires also queue a job, in the
+`library_scan`, `geoip_update`, `imdb_ratings_update` and `alias_account_check` lanes of the [job queue](./jobs.md).
 A fire while the previous run still waits is folded into it.
 
 ---
@@ -883,6 +889,7 @@ negative pattern does, so `["*", "!system.info"]` reads the way it looks.
 | `provider.account.status_changed` | warn             | A provider reported a changed account status.                                                                                                    |
 | `provider.account.expiring`       | warn             | A provider account is approaching its expiry date.                                                                                               |
 | `provider.account.expired`        | error            | A provider account has expired.                                                                                                                  |
+| `provider.account.mismatch`       | warn             | A provider account connection limit differs from configuration.                                                                                  |
 | `provider.fetch.failed`           | error            | An input's playlist could not be fetched.                                                                                                        |
 | `provider.pool.exhausted`         | warn             | Every provider behind an input was at capacity.                                                                                                  |
 | `provider.priority.fallback`      | warn             | An input started being served from a different provider priority group.                                                                          |

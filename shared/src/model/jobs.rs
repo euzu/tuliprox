@@ -20,14 +20,17 @@ pub const JOB_LANE_GEOIP_UPDATE: &str = "geoip_update";
 pub const JOB_LANE_IMDB_RATINGS_UPDATE: &str = "imdb_ratings_update";
 /// Name of the plugin task lane: scheduled, manual and plugin-requested task runs.
 pub const JOB_LANE_PLUGIN_TASK: &str = "plugin_task";
+/// Name of the scheduled alias account check lane.
+pub const JOB_LANE_ALIAS_ACCOUNT_CHECK: &str = "alias_account_check";
 
 /// Every lane, in the order the API and the Web UI list them.
-pub const JOB_LANES: [&str; 5] = [
+pub const JOB_LANES: [&str; 6] = [
     JOB_LANE_PLAYLIST_UPDATE,
     JOB_LANE_LIBRARY_SCAN,
     JOB_LANE_GEOIP_UPDATE,
     JOB_LANE_IMDB_RATINGS_UPDATE,
     JOB_LANE_PLUGIN_TASK,
+    JOB_LANE_ALIAS_ACCOUNT_CHECK,
 ];
 
 /// The permission that lets a caller see a lane's jobs.
@@ -657,6 +660,14 @@ pub struct JobsConfigDto {
         deserialize_with = "lane_serde::deserialize_plugin_task"
     )]
     pub plugin_task: JobLaneConfigDto,
+    /// One login at a time, whatever `max_parallel` says.
+    #[serde(
+        default,
+        skip_serializing_if = "JobLaneConfigDto::is_default",
+        serialize_with = "lane_serde::serialize_generic",
+        deserialize_with = "lane_serde::deserialize_generic"
+    )]
+    pub alias_account_check: JobLaneConfigDto,
 }
 
 impl Default for JobsConfigDto {
@@ -667,6 +678,7 @@ impl Default for JobsConfigDto {
             geoip_update: JobLaneConfigDto::default(),
             imdb_ratings_update: JobLaneConfigDto::default(),
             plugin_task: JobLaneConfigDto::plugin_task_default(),
+            alias_account_check: JobLaneConfigDto::default(),
         }
     }
 }
@@ -674,13 +686,14 @@ impl Default for JobsConfigDto {
 impl JobsConfigDto {
     /// Every lane's settings with its name, in [`JOB_LANES`] order.
     #[must_use]
-    pub fn lanes(&self) -> [(&'static str, &JobLaneConfigDto); 5] {
+    pub fn lanes(&self) -> [(&'static str, &JobLaneConfigDto); 6] {
         [
             (JOB_LANE_PLAYLIST_UPDATE, &self.playlist_update),
             (JOB_LANE_LIBRARY_SCAN, &self.library_scan),
             (JOB_LANE_GEOIP_UPDATE, &self.geoip_update),
             (JOB_LANE_IMDB_RATINGS_UPDATE, &self.imdb_ratings_update),
             (JOB_LANE_PLUGIN_TASK, &self.plugin_task),
+            (JOB_LANE_ALIAS_ACCOUNT_CHECK, &self.alias_account_check),
         ]
     }
 
@@ -912,6 +925,12 @@ mod tests {
         let mut bad = JobsConfigDto::default();
         bad.imdb_ratings_update.queue_size = 0;
         assert!(bad.validate().unwrap_err().contains("imdb_ratings_update"));
+    }
+
+    #[test]
+    fn the_alias_account_check_lane_is_listed_and_configurable() {
+        assert!(JOB_LANES.contains(&JOB_LANE_ALIAS_ACCOUNT_CHECK));
+        assert!(JobsConfigDto::default().lane(JOB_LANE_ALIAS_ACCOUNT_CHECK).is_some());
     }
 
     #[test]

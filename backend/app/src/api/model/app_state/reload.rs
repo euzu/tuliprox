@@ -304,6 +304,13 @@ impl AppState {
         self.app_config.set_config(config)?;
         self.connection_manager.set_history_filter(history_filter);
         reload_logger(log_dto.as_ref());
+        if old_storage_dir != storage_dir {
+            if let Err(err) = self.provider_account_info.reopen(&storage_dir) {
+                error!("Could not reopen provider account info store at '{storage_dir}': {err}");
+            } else if let Err(err) = self.provider_account_info.prune_for_sources(&self.app_config.sources) {
+                error!("Could not prune reopened provider account info store: {err}");
+            }
+        }
         self.active_provider.update_config(&self.app_config);
         self.hls.proxy.update_config(&self.app_config).await;
         self.update_config(sources_override).await?;
@@ -401,6 +408,9 @@ impl AppState {
         }
         // Plugin references were checked by `update_app_state_sources` before anything was stored.
         self.app_config.set_sources(sources)?;
+        if let Err(err) = self.provider_account_info.prune_for_sources(&self.app_config.sources) {
+            error!("Could not prune provider account info store: {err}");
+        }
         self.active_provider.update_config(&self.app_config);
         if reload_proxies {
             // Proxy assignments name inputs and aliases, so a sources reload can change the route.

@@ -11,6 +11,8 @@ pub enum ScheduleTaskType {
     PluginTask,
     /// Downloads EPG sources and assigns them to the stored playlists.
     EpgUpdate,
+    /// Checks at most one opt-in Xtream alias account per run.
+    AliasAccountCheck,
 }
 
 const fn default_schedule_task_type() -> ScheduleTaskType { ScheduleTaskType::PlaylistUpdate }
@@ -27,6 +29,9 @@ fn parse_schedule_task_type(value: &str) -> Option<ScheduleTaskType> {
         }
         "plugintask" | "plugin_task" | "plugin-task" => Some(ScheduleTaskType::PluginTask),
         "epgupdate" | "epg_update" | "epg-update" | "epg" => Some(ScheduleTaskType::EpgUpdate),
+        "aliasaccountcheck" | "alias_account_check" | "alias-account-check" => {
+            Some(ScheduleTaskType::AliasAccountCheck)
+        }
         _ => None,
     }
 }
@@ -55,7 +60,7 @@ where
                 Ok(task_type)
             } else {
                 Err(serde::de::Error::custom(format!(
-                    "invalid schedule type '{raw}', expected one of: PlaylistUpdate, LibraryScan, GeoIpUpdate, ImdbRatingsUpdate, PluginTask, EpgUpdate"
+                    "invalid schedule type '{raw}', expected one of: PlaylistUpdate, LibraryScan, GeoIpUpdate, ImdbRatingsUpdate, PluginTask, EpgUpdate, AliasAccountCheck"
                 )))
             }
         }
@@ -192,12 +197,24 @@ mod tests {
             "enabled flag must serialize: {serialized_replacing}"
         );
 
-        for task_type in ["LibraryScan", "GeoIpUpdate", "ImdbRatingsUpdate", "EpgUpdate", "PluginTask"] {
+        for task_type in
+            ["LibraryScan", "GeoIpUpdate", "ImdbRatingsUpdate", "EpgUpdate", "PluginTask", "AliasAccountCheck"]
+        {
             let yaml = format!("schedule: \"0 0 * * * * *\"\ntype: {task_type}\nreplace_target_contents: true");
             let dto: ScheduleConfigDto = serde_saphyr::from_str(&yaml).expect("schedule should parse");
             assert!(dto.prepare().is_err(), "{task_type} must reject replace_target_contents");
             let mut config = crate::model::ConfigDto { schedules: Some(vec![dto]), ..Default::default() };
             assert!(config.prepare(false).is_err(), "ConfigDto::prepare must reject {task_type}");
+        }
+    }
+
+    #[test]
+    fn accepts_alias_account_check_aliases() {
+        for alias in ["AliasAccountCheck", "alias_account_check", "alias-account-check", "aliasaccountcheck"] {
+            let yaml = format!("schedule: \"0 0 3 * * * *\"\ntype: {alias}");
+            let dto: ScheduleConfigDto = serde_saphyr::from_str(&yaml).expect("alias_account_check should parse");
+            assert_eq!(dto.task_type, ScheduleTaskType::AliasAccountCheck, "failed for alias: {alias}");
+            dto.prepare().expect("valid alias_account_check schedule");
         }
     }
 }

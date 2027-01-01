@@ -15,6 +15,7 @@
 //!   would gain `session` for an event publish - and 194 lines is not worth
 //!   degrading a leaf crate or minting a package to hold.
 
+mod alias_account_check;
 mod config_watch;
 mod expirations;
 mod failover_group_members;
@@ -28,6 +29,7 @@ mod scheduler;
 mod user_expiry;
 mod xtream_expiry;
 
+pub(in crate::api) use alias_account_check::*;
 pub(in crate::api) use config_watch::*;
 pub(in crate::api) use expirations::*;
 pub(in crate::api) use failover_group_members::*;

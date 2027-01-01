@@ -77,12 +77,22 @@ impl RequestFetchOptions {
         self
     }
 
+    /// Disables all retries and provider failover so at most one HTTP attempt is sent.
+    pub const fn without_retries(mut self) -> Self {
+        self.resource_retry = ResourceRetryExecution::Once;
+        self
+    }
+
     pub(super) fn attempt_idle_timeout_or_default(self) -> Duration {
         self.attempt_idle_timeout.unwrap_or_else(|| Duration::from_secs(STREAM_IDLE_TIMEOUT))
     }
 
     pub(super) const fn uses_provider_failover_only(self) -> bool {
         matches!(self.resource_retry, ResourceRetryExecution::ProviderFailoverOnly)
+    }
+
+    pub(super) const fn uses_single_attempt(self) -> bool {
+        matches!(self.resource_retry, ResourceRetryExecution::Once)
     }
 }
 
@@ -441,6 +451,13 @@ impl TextContentBodyOptions {
             deadline: Some(deadline.max(Duration::from_millis(1))),
             retry_owner: TextContentRetryOwner::DecodedBodyConsumer,
         }
+    }
+
+    /// Fails the request when the decoded body exceeds `max_decoded_bytes`.
+    #[must_use]
+    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
+        self.max_decoded_bytes = Some(max_decoded_bytes);
+        self
     }
 
     fn legacy_text_with_deadline(deadline: Option<Duration>) -> Self {

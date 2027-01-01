@@ -3,7 +3,7 @@
 ![tuliprox logo](https://github.com/user-attachments/assets/8ef9ea79-62ff-4298-978f-22326c5c3d02)
 
 [![Release](https://img.shields.io/github/v/release/euzu/tuliprox)](https://github.com/euzu/tuliprox/releases/latest)
-[![Docker pulls](https://img.shields.io/badge/docker_pulls-166k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
+[![Docker pulls](https://img.shields.io/badge/docker_pulls-178k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
 [![Downloads](https://img.shields.io/github/downloads/euzu/tuliprox/total)](https://github.com/euzu/tuliprox/releases)
 [![Stars](https://img.shields.io/github/stars/euzu/tuliprox?style=flat)](https://github.com/euzu/tuliprox/stargazers)
 [![CI](https://img.shields.io/github/actions/workflow/status/euzu/tuliprox/ci.yaml?branch=develop&label=CI)](https://github.com/euzu/tuliprox/actions/workflows/ci.yaml)
@@ -347,6 +347,8 @@ tuliprox manages stream delivery instead of only converting playlists.
   per-alias routing (`direct:` bypasses everything), for VPN gateways, corporate proxies, or Gluetun;
   the Web UI shows the effective public IPv4/IPv6 for verification.
 - **Accounts at scale** - provider aliases and CSV batch configuration, with per-account tracking.
+- **Provider account limits** - shows the connection limit, active connections and expiry each provider account
+  reports, flags differences to your config and can lower limits to match.
 - **Update quality guards** - per-cluster guards for Xtream, Stalker, and M3U reject suspicious
   live/VOD/series refreshes and keep the last accepted data, reported separately from technical failures.
 - **Streams come first** - on Linux playlist updates run with a low priority, so running streams stay smooth on small servers.

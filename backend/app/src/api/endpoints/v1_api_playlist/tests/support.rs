@@ -193,6 +193,7 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state_with_man
         radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
         tv: Arc::new(crate::api::model::TvRegistry::new(4)),
         subsonic_users,
+        provider_account_info: Arc::new(tuliprox_repository::ProviderAccountInfoStore::in_memory()),
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
         system_jobs: crate::api::model::SystemJobs::unavailable(),

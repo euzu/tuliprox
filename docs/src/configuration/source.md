@@ -363,6 +363,8 @@ specific provider.
 | `shared_burst_secs`                          | Int      | (global)        | Overrides [`reverse_proxy.stream.shared_burst_secs`](reverse-proxy.md#shared-live-streams) for shared live MPEG-TS streams this input delivers. `0` sends the whole burst buffer. A value in the [failover group settings](failover-groups-settings.md#shared_burst_secs) wins for group streams.                              |
 | `pool_strategy`                              | String   | `round_robin`   | Account choice inside one priority group: `round_robin`, `least_connections` (lowest share of its limit in use; unlimited counts as idle), `earliest_expiry_first` (soonest `exp_date` first, accounts without one last). Priorities decide first in each pass; a cooling account yields to a free lower-priority account.     |
 | `redirect_signing`                           | Object   | off             | Signs redirect URLs of this input for an operator origin or CDN. Aliases inherit the block. See below.                                                                                                                                                                                                                         |
+| `alias_account_check`                        | Bool     | `false`         | Opts enabled, non-expired Xtream aliases into the `AliasAccountCheck` schedule task (see below).                                                                                                                                                                                                                               |
+| `auto_lower_max_connections`                 | Bool     | `false`         | Clamps effective runtime connection limits downward when the provider reports a lower positive `max_connections` value (see below).                                                                                                                                                                                            |
 
 For M3U inputs, `flussonic_hls_catchup: bounded_archive` generates a `catchup-source` for live entries with
 `catchup="fs"`, no existing source, and a `/CHANNEL/mono.m3u8` URL. The generated URL uses
@@ -555,6 +557,26 @@ inputs:
 The resulting upstream requests use a value such as `User-Agent: VLC/3.0 42`. The counter is global to the running
 Tuliprox process and uses a 64-bit value to avoid reusing an index while an older session is still active. It starts
 again when the process restarts. Shared playback uses the identity of the shared upstream session.
+
+#### Provider account limits and alias check
+
+Tuliprox records provider-reported `max_connections`, `active_cons`, `status`, and `exp_date` for Xtream inputs and
+aliases whenever they are observed during playlist updates, reseller panel queries (`panel_api`), or scheduled alias
+checks. These observations appear beside the configured values in the Web UI playlist inputs table and raise a
+`provider.account.mismatch` notification once per change when the provider reports a different `max_connections` limit.
+A provider status other than `Active` or `Trial`, and a failed alias check, are marked next to the account name.
+
+* `auto_lower_max_connections` (default `false`): when enabled, clamps the effective runtime connection limit of the
+  input and its aliases downward to `min(configured, provider)` whenever the provider reports a positive
+  `max_connections` (`>= 1`). A configured `0` (unlimited) is clamped to the positive provider value. Limits are never
+  raised above configuration, and `source.yml` and alias CSV files are never rewritten.
+* `alias_account_check` (default `false`): opts enabled, non-expired Xtream aliases of this input into the
+  [`AliasAccountCheck`](config.md#task-types) schedule task.
+
+> **Warning:** Enabling `alias_account_check` sends an authentication login (`player_api.php`) to the provider. Too many
+> logins can get an account banned. The option is off by default, and the scheduler performs at most **one** login per
+> scheduled run and at most **one** login per account per **24 hours**. Failed checks never disable an alias
+> automatically.
 
 #### Stalker playback notes
 

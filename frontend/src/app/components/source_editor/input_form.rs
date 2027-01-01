@@ -103,6 +103,9 @@ const LABEL_XTREAM_LIVE_STREAM_WITHOUT_EXTENSION: &str = "LABEL.LIVE_STREAM_WITH
 const LABEL_DISABLE_HLS_STREAMING: &str = "LABEL.DISABLE_HLS_STREAMING";
 const LABEL_USER_AGENT_STREAM_INDEX: &str = "LABEL.USER_AGENT_STREAM_INDEX";
 const LABEL_FLUSSONIC_HLS_AUDIO_TRACKS: &str = "LABEL.FLUSSONIC_HLS_AUDIO_TRACKS";
+const LABEL_PROVIDER_ACCOUNT: &str = "LABEL.PROVIDER_ACCOUNT";
+const LABEL_ALIAS_ACCOUNT_CHECK: &str = "LABEL.ALIAS_ACCOUNT_CHECK";
+const LABEL_AUTO_LOWER_MAX_CONNECTIONS: &str = "LABEL.AUTO_LOWER_MAX_CONNECTIONS";
 const LABEL_RESOLVE_TMDB: &str = "LABEL.RESOLVE_TMDB";
 const LABEL_RESOLVE: &str = "LABEL.RESOLVE";
 const LABEL_PROBE: &str = "LABEL.PROBE";
@@ -473,6 +476,8 @@ generate_form_reducer!(
       ContainerExtensionSampling => container_extension_sampling: shared::model::ContainerExtensionSamplingDto,
       SharedBurstSecs => shared_burst_secs: Option<u64>,
       RedirectSigning => redirect_signing: Option<shared::model::RedirectSigningDto>,
+      AliasAccountCheck => alias_account_check: bool,
+      AutoLowerMaxConnections => auto_lower_max_connections: bool,
     }
 );
 

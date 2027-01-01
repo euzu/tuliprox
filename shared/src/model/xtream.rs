@@ -34,6 +34,21 @@ const EPISODE_INFO_ALIAS_GROUPS: &[AliasGroup] = &[
 pub struct XtreamLoginInfo {
     pub status: Option<ProxyUserStatus>,
     pub exp_date: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_connections: Option<u32>,
+}
+
+impl XtreamLoginInfo {
+    /// Whether the login told nothing about the account.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.status.is_none()
+            && self.exp_date.is_none()
+            && self.max_connections.is_none()
+            && self.active_connections.is_none()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -371,8 +386,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{XtreamSeriesInfo, XtreamVideoInfo};
-    use crate::model::SeriesStreamProperties;
+    use super::{XtreamLoginInfo, XtreamSeriesInfo, XtreamVideoInfo};
+    use crate::model::{ProxyUserStatus, SeriesStreamProperties};
     use serde_json::json;
 
     #[test]
@@ -604,5 +619,29 @@ mod tests {
         .expect("video info with non-scalar values alone deserializes");
         assert_eq!(video_only_empty.info.tmdb_id.as_ref(), "");
         assert_eq!(video_only_empty.info.releasedate, None);
+    }
+
+    #[test]
+    fn xtream_login_info_skips_none_limits_and_round_trips() {
+        let minimal = XtreamLoginInfo {
+            status: Some(ProxyUserStatus::Active),
+            exp_date: Some(1_893_456_000),
+            ..XtreamLoginInfo::default()
+        };
+        let encoded = serde_json::to_string(&minimal).expect("serializes");
+        assert!(!encoded.contains("max_connections"), "{encoded}");
+        assert!(!encoded.contains("active_connections"), "{encoded}");
+        let decoded: XtreamLoginInfo = serde_json::from_str(&encoded).expect("deserializes");
+        assert_eq!(decoded, minimal);
+
+        let full = XtreamLoginInfo {
+            status: Some(ProxyUserStatus::Active),
+            exp_date: Some(1_893_456_000),
+            max_connections: Some(2),
+            active_connections: Some(1),
+        };
+        let full_encoded = serde_json::to_string(&full).expect("serializes full");
+        let full_decoded: XtreamLoginInfo = serde_json::from_str(&full_encoded).expect("deserializes full");
+        assert_eq!(full_decoded, full);
     }
 }

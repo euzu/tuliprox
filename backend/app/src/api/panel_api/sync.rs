@@ -242,6 +242,66 @@ struct BootSync<'a> {
 }
 
 impl BootSync<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn record_panel_account_info(
+        &self,
+        account_name: &str,
+        username: &str,
+        password: &str,
+        status: Option<shared::model::ProxyUserStatus>,
+        exp_date: Option<i64>,
+        max_connections: Option<u16>,
+        active_connections: Option<u32>,
+    ) {
+        let url = self
+            .input
+            .account_slots()
+            .find(|slot| slot.name.as_ref() == account_name)
+            .map_or(self.input.url.as_str(), |slot| slot.url);
+        let identity = shared::model::ProviderAccountIdentity::new(url, Some(username), Some(password));
+        self.app_state.record_provider_account_observation(
+            Some(&self.input.name),
+            account_name,
+            identity,
+            crate::repository::ProviderAccountObservationCommit {
+                status,
+                exp_date,
+                max_connections,
+                active_connections,
+                source: shared::model::ProviderAccountInfoSource::Panel,
+                observed_at: chrono::Utc::now().timestamp(),
+            },
+        );
+    }
+
+    async fn fetch_client_info_and_record(
+        &self,
+        route: &ProxyRoute,
+        account_name: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<i64>, TuliproxError> {
+        let info = panel_client_info(
+            self.app_state.as_ref(),
+            self.panel_cfg,
+            route,
+            username,
+            password,
+            self.time_ctx.as_ref(),
+        )
+        .await?;
+        self.record_panel_account_info(
+            account_name,
+            username,
+            password,
+            info.status,
+            info.exp_date,
+            info.max_connections,
+            info.active_connections,
+        );
+        Ok(info.exp_date)
+    }
+
     fn renew_enabled(&self) -> bool { self.optional.contains(PanelApiOptionalFlags::ClientRenew) }
 
     fn new_enabled(&self) -> bool { self.optional.contains(PanelApiOptionalFlags::ClientNew) }
@@ -591,17 +651,16 @@ impl BootSync<'_> {
             .await;
         let adult_suffix = format!("root {}", sanitize_sensitive_info(&self.input.name));
         self.apply_adult_content(&self.input_route.clone(), (&active_username, &active_password), &adult_suffix).await;
-        let refreshed_exp = panel_client_info(
-            self.app_state.as_ref(),
-            self.panel_cfg,
-            &self.input_route,
-            active_username.as_str(),
-            active_password.as_str(),
-            self.time_ctx.as_ref(),
-        )
-        .await
-        .ok()
-        .flatten();
+        let refreshed_exp = self
+            .fetch_client_info_and_record(
+                &self.input_route,
+                &self.input.name,
+                active_username.as_str(),
+                active_password.as_str(),
+            )
+            .await
+            .ok()
+            .flatten();
         let ready = wait_for_panel_api_account_ready(
             self.app_state,
             self.input.as_ref(),
@@ -641,17 +700,11 @@ impl BootSync<'_> {
                 );
                 continue;
             };
-            let fetched = match panel_client_info(
-                self.app_state.as_ref(),
-                self.panel_cfg,
-                &acct_selection,
-                &account.username,
-                &account.password,
-                self.time_ctx.as_ref(),
-            )
-            .await
+            let fetched = match self
+                .fetch_client_info_and_record(&acct_selection, &account.name, &account.username, &account.password)
+                .await
             {
-                Ok(value) => value,
+                Ok(exp_date) => exp_date,
                 Err(err) => {
                     debug_if_enabled!(
                         "panel_api client_info failed for {}: {}",
@@ -738,6 +791,15 @@ impl BootSync<'_> {
     ) {
         let user_info = fetch_root_user_api_info(self.app_state, self.input.as_ref()).await;
         let (root_exp_date, server_tz, skew_secs) = if let Ok(Some(info)) = user_info {
+            self.record_panel_account_info(
+                &self.input.name,
+                root_username,
+                root_password,
+                None,
+                info.exp_date,
+                info.max_connections,
+                info.active_connections,
+            );
             let local_now = i64::try_from(get_current_timestamp()).unwrap_or(0);
             let skew_secs = info.server_now_ts.unwrap_or(local_now) - local_now;
             (info.exp_date, info.server_tz, Some(skew_secs))
@@ -891,17 +953,8 @@ impl BootSync<'_> {
     ) {
         let adult_suffix = sanitize_sensitive_info(account_name).into_owned();
         self.apply_adult_content(acct_selection, old, &adult_suffix).await;
-        let refreshed_exp = panel_client_info(
-            self.app_state.as_ref(),
-            self.panel_cfg,
-            acct_selection,
-            old.0,
-            old.1,
-            self.time_ctx.as_ref(),
-        )
-        .await
-        .ok()
-        .flatten();
+        let refreshed_exp =
+            self.fetch_client_info_and_record(acct_selection, account_name.as_ref(), old.0, old.1).await.ok().flatten();
         let Some(new_exp) = refreshed_exp else {
             debug_if_enabled!(
                 "panel_api boot/update renew/create succeeded but exp_date refresh failed for {}",
@@ -952,7 +1005,7 @@ impl BootSync<'_> {
         )
         .await
         .ok()
-        .flatten();
+        .and_then(|info| info.exp_date);
         if let Err(err) = self.append_account(&alias_name, &base_url, &new_username, &new_password, exp_date).await {
             debug_if_enabled!(
                 "panel_api boot/update failed to append new csv account for {}: {}",

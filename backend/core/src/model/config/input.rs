@@ -61,7 +61,9 @@ create_bitset!(
     ProbeSeries,
     ProbeVod,
     ProbeLive,
-    StalkerBulkEpg
+    StalkerBulkEpg,
+    AliasAccountCheck,
+    AutoLowerMaxConnections
 );
 
 #[derive(Debug, Clone)]
@@ -212,6 +214,8 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             (probe_vod, ProbeVod),
             (probe_live, ProbeLive),
             (stalker_bulk_epg, StalkerBulkEpg),
+            (alias_account_check, AliasAccountCheck),
+            (auto_lower_max_connections, AutoLowerMaxConnections),
         );
 
         Self {
@@ -2244,6 +2248,21 @@ mod tests {
 
         assert!(ConfigInputOptions::from(&dto).has_flag(ConfigInputFlags::FlussonicHlsAudioTracks));
         assert!(!ConfigInputOptions::defaults().has_flag(ConfigInputFlags::FlussonicHlsAudioTracks));
+    }
+
+    #[test]
+    fn input_options_conversion_sets_provider_account_limit_flags() {
+        assert!(!ConfigInputOptions::defaults().has_flag(ConfigInputFlags::AliasAccountCheck));
+        assert!(!ConfigInputOptions::defaults().has_flag(ConfigInputFlags::AutoLowerMaxConnections));
+
+        let dto = ConfigInputOptionsDto {
+            alias_account_check: true,
+            auto_lower_max_connections: true,
+            ..ConfigInputOptionsDto::default()
+        };
+        let options = ConfigInputOptions::from(&dto);
+        assert!(options.has_flag(ConfigInputFlags::AliasAccountCheck));
+        assert!(options.has_flag(ConfigInputFlags::AutoLowerMaxConnections));
     }
 
     #[test]

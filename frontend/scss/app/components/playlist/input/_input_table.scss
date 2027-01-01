@@ -23,6 +23,30 @@
     border-color:  var(--tag-alt-active-border-color);
   }
 
+  &__cell-with-provider {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--gap-micro);
+  }
+
+  .tp__chip.tp__input-table__provider-tag {
+    font-size: var(--font-size-xs);
+    padding: var(--padding-micro) var(--padding-mini);
+  }
+
+  .tp__chip.tp__input-table__provider-tag--warn {
+    color: var(--tag-status-expired-color);
+    background-color: var(--tag-status-expired-background-color);
+    border-color: var(--tag-status-expired-border-color);
+  }
+
+  .tp__chip.tp__input-table__provider-tag--error {
+    color: var(--tag-status-banned-color);
+    background-color: var(--tag-status-banned-background-color);
+    border-color: var(--tag-status-banned-border-color);
+  }
+
   .tp__table {
     .tp__table__container {
         max-height: 400px;

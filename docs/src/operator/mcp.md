@@ -149,7 +149,7 @@ Notes:
   `409` and a used-up source share `429`. `refresh_media_server_input` queues the same kind of update for one
   media-server input and answers `202` with a run id as well. `list_jobs` and `get_job` follow queued work across all
   lanes; `cancel_job`, `promote_job`, `pause_job_lane` and `resume_job_lane` change it. Lanes: `playlist_update` (`playlist.*`), `library_scan`
-  (`library.*`), `geoip_update`, `imdb_ratings_update` and `plugin_task` (`system.*`).
+  (`library.*`), `geoip_update`, `imdb_ratings_update`, `plugin_task` and `alias_account_check` (`system.*`).
 * The playlist and EPG tools read stored data only and never trigger provider traffic. `list_media_server_libraries`
   and `get_media_server_status` are the exception: `get_media_server_status` contacts the configured server once with a
   15-second bound, while `list_media_server_libraries` makes two sequential calls, each with a 15-second bound (total

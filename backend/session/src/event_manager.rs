@@ -437,20 +437,19 @@ impl EventManager {
 impl EventSink for EventManager {
     fn emit(&self, event: EventMessage) { self.send_event(event); }
     fn has_event_receivers(&self) -> bool { self.has_event_receivers() }
-    fn observe_provider_account(
-        &self,
-        name: Arc<str>,
-        identity: shared::model::ProviderAccountIdentity,
-        status: Option<shared::model::ProxyUserStatus>,
-        exp_date: Option<i64>,
-    ) {
+    fn observe_provider_account(&self, observation: shared::model::ProviderAccountObservationPayload) {
         if let Some(provider) = self.account_provider.get().and_then(std::sync::Weak::upgrade) {
-            let _ = provider.providers.observe_account(tuliprox_core::model::ProviderAccountObservation {
-                name,
-                identity,
-                status,
-                exp_date,
-            });
+            let obs = tuliprox_core::model::ProviderAccountObservation {
+                name: observation.name,
+                identity: observation.identity,
+                status: observation.status,
+                exp_date: observation.exp_date,
+                max_connections: observation.max_connections,
+                active_connections: observation.active_connections,
+                source: Some(observation.source),
+            };
+            let _ = provider.providers.observe_account(obs.clone());
+            provider.record_observed_provider_account(&obs, self);
         }
     }
     fn observe_stream_probe(

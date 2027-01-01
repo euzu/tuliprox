@@ -1,4 +1,5 @@
 use super::EventMessage;
+use crate::model::ProviderAccountObservationPayload;
 use std::sync::Arc;
 
 /// Somewhere an [`EventMessage`] can be published.
@@ -26,14 +27,7 @@ pub trait EventSink: Send + Sync {
     fn has_event_receivers(&self) -> bool { true }
     /// Forward a confirmed account response to the runtime provider manager.
     /// Sinks without a provider runtime deliberately ignore the observation.
-    fn observe_provider_account(
-        &self,
-        _name: Arc<str>,
-        _identity: super::super::ProviderAccountIdentity,
-        _status: Option<super::super::ProxyUserStatus>,
-        _exp_date: Option<i64>,
-    ) {
-    }
+    fn observe_provider_account(&self, _observation: ProviderAccountObservationPayload) {}
     /// Forward probe technical metadata to the member health index.
     fn observe_stream_probe(
         &self,
@@ -62,14 +56,8 @@ impl EventSink for NoopSink {
 impl<T: EventSink + ?Sized> EventSink for Arc<T> {
     fn emit(&self, event: EventMessage) { (**self).emit(event); }
     fn has_event_receivers(&self) -> bool { (**self).has_event_receivers() }
-    fn observe_provider_account(
-        &self,
-        name: Arc<str>,
-        identity: super::super::ProviderAccountIdentity,
-        status: Option<super::super::ProxyUserStatus>,
-        exp_date: Option<i64>,
-    ) {
-        (**self).observe_provider_account(name, identity, status, exp_date);
+    fn observe_provider_account(&self, observation: ProviderAccountObservationPayload) {
+        (**self).observe_provider_account(observation);
     }
     fn observe_stream_probe(
         &self,
@@ -86,13 +74,7 @@ impl<T: EventSink + ?Sized> EventSink for Arc<T> {
 impl<T: EventSink> EventSink for &T {
     fn emit(&self, event: EventMessage) { (**self).emit(event); }
     fn has_event_receivers(&self) -> bool { (**self).has_event_receivers() }
-    fn observe_provider_account(
-        &self,
-        name: Arc<str>,
-        identity: super::super::ProviderAccountIdentity,
-        status: Option<super::super::ProxyUserStatus>,
-        exp_date: Option<i64>,
-    ) {
-        (**self).observe_provider_account(name, identity, status, exp_date);
+    fn observe_provider_account(&self, observation: ProviderAccountObservationPayload) {
+        (**self).observe_provider_account(observation);
     }
 }

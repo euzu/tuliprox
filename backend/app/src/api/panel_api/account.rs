@@ -12,16 +12,27 @@ use crate::{
 use chrono_tz::Tz;
 use shared::{
     error::TuliproxError,
+    model::ProxyUserStatus,
     utils::{
         get_base_url_from_str, get_credentials_from_url_str, get_i64_from_serde_value, get_string_from_serde_value,
-        sanitize_sensitive_info,
+        get_u16_from_serde_value, get_u32_from_serde_value, sanitize_sensitive_info,
     },
 };
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PanelClientInfo {
+    pub(super) exp_date: Option<i64>,
+    pub(super) max_connections: Option<u16>,
+    pub(super) active_connections: Option<u32>,
+    pub(super) status: Option<ProxyUserStatus>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct UserApiAccountInfo {
     pub(super) exp_date: Option<i64>,
+    pub(super) max_connections: Option<u16>,
+    pub(super) active_connections: Option<u32>,
     pub(super) server_now_ts: Option<i64>,
     pub(super) server_tz: Option<Tz>,
 }
@@ -98,6 +109,76 @@ pub(super) async fn panel_client_renew(
     Ok(())
 }
 
+fn parse_proxy_user_status(value: &serde_json::Value) -> Option<ProxyUserStatus> {
+    let raw = value.as_str()?.trim();
+    if raw.eq_ignore_ascii_case("active") {
+        Some(ProxyUserStatus::Active)
+    } else if raw.eq_ignore_ascii_case("expired") {
+        Some(ProxyUserStatus::Expired)
+    } else if raw.eq_ignore_ascii_case("banned") {
+        Some(ProxyUserStatus::Banned)
+    } else if raw.eq_ignore_ascii_case("trial") {
+        Some(ProxyUserStatus::Trial)
+    } else if raw.eq_ignore_ascii_case("disabled") {
+        Some(ProxyUserStatus::Disabled)
+    } else if raw.eq_ignore_ascii_case("pending") {
+        Some(ProxyUserStatus::Pending)
+    } else {
+        None
+    }
+}
+
+async fn fetch_panel_client_info_json(
+    app_state: &AppState,
+    cfg: &PanelApiConfig,
+    route: &ProxyRoute,
+    username: &str,
+    password: &str,
+) -> Result<serde_json::Value, TuliproxError> {
+    validate_client_info_params(&cfg.query_parameter.client_info)?;
+    let params =
+        resolve_query_params(&cfg.query_parameter.client_info, cfg.api_key.as_deref(), Some((username, password)))?;
+    let url = build_panel_url(cfg.url.as_ref(), &params)?;
+    panel_get_json(app_state, route, url).await
+}
+
+fn validated_client_info_object(
+    json: &serde_json::Value,
+) -> Result<&serde_json::Map<String, serde_json::Value>, TuliproxError> {
+    let Some(obj) = first_json_object(json) else {
+        return Err(TuliproxError::ConfigPanelApi(
+            "panel_api: client_info response is not a JSON object/array".to_string(),
+        ));
+    };
+    let status_ok = obj.get("status").is_some_and(|v| parse_boolish(v) || parse_proxy_user_status(v).is_some());
+    if !status_ok {
+        return Err(TuliproxError::ConfigPanelApi("panel_api: client_info status=false".to_string()));
+    }
+    Ok(obj)
+}
+
+pub(super) fn parse_panel_client_info(
+    json: &serde_json::Value,
+    time_ctx: Option<&PanelApiTimeContext>,
+) -> Result<PanelClientInfo, TuliproxError> {
+    let obj = validated_client_info_object(json)?;
+    let exp_date = obj
+        .get("expire")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|value| normalize_panel_expire(value, time_ctx));
+    let max_connections = obj.get("max_connections").and_then(get_u16_from_serde_value);
+    let active_connections =
+        obj.get("active_cons").or_else(|| obj.get("active_connections")).and_then(get_u32_from_serde_value);
+    let status = obj
+        .get("account_status")
+        .or_else(|| obj.get("user_status"))
+        .or_else(|| obj.get("status"))
+        .and_then(parse_proxy_user_status);
+    Ok(PanelClientInfo { exp_date, max_connections, active_connections, status })
+}
+
 pub(super) async fn panel_client_info_raw(
     app_state: &AppState,
     cfg: &PanelApiConfig,
@@ -105,20 +186,8 @@ pub(super) async fn panel_client_info_raw(
     username: &str,
     password: &str,
 ) -> Result<Option<String>, TuliproxError> {
-    validate_client_info_params(&cfg.query_parameter.client_info)?;
-    let params =
-        resolve_query_params(&cfg.query_parameter.client_info, cfg.api_key.as_deref(), Some((username, password)))?;
-    let url = build_panel_url(cfg.url.as_ref(), &params)?;
-    let json = panel_get_json(app_state, route, url).await?;
-    let Some(obj) = first_json_object(&json) else {
-        return Err(TuliproxError::ConfigPanelApi(
-            "panel_api: client_info response is not a JSON object/array".to_string(),
-        ));
-    };
-    let status_ok = obj.get("status").is_some_and(parse_boolish);
-    if !status_ok {
-        return Err(TuliproxError::ConfigPanelApi("panel_api: client_info status=false".to_string()));
-    }
+    let json = fetch_panel_client_info_json(app_state, cfg, route, username, password).await?;
+    let obj = validated_client_info_object(&json)?;
     let expire = obj.get("expire").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
     if expire.is_empty() {
         Ok(None)
@@ -134,9 +203,26 @@ pub(super) async fn panel_client_info(
     username: &str,
     password: &str,
     time_ctx: Option<&PanelApiTimeContext>,
-) -> Result<Option<i64>, TuliproxError> {
-    let expire = panel_client_info_raw(app_state, cfg, route, username, password).await?;
-    Ok(expire.as_deref().and_then(|value| normalize_panel_expire(value, time_ctx)))
+) -> Result<PanelClientInfo, TuliproxError> {
+    let json = fetch_panel_client_info_json(app_state, cfg, route, username, password).await?;
+    parse_panel_client_info(&json, time_ctx)
+}
+
+pub(super) fn parse_user_api_account_info(json: &serde_json::Value) -> UserApiAccountInfo {
+    let user_info = json.get("user_info");
+    let exp_date = user_info.and_then(|v| v.get("exp_date")).and_then(get_i64_from_serde_value);
+    let max_connections = user_info.and_then(|v| v.get("max_connections")).and_then(get_u16_from_serde_value);
+    let active_connections = user_info
+        .and_then(|v| v.get("active_cons").or_else(|| v.get("active_connections")))
+        .and_then(get_u32_from_serde_value);
+    let server_now_ts = json.get("server_info").and_then(|v| v.get("timestamp_now")).and_then(get_i64_from_serde_value);
+    let server_tz = json
+        .get("server_info")
+        .and_then(|v| v.get("timezone"))
+        .and_then(get_string_from_serde_value)
+        .and_then(|tz| tz.parse::<Tz>().ok());
+
+    UserApiAccountInfo { exp_date, max_connections, active_connections, server_now_ts, server_tz }
 }
 
 pub(super) async fn fetch_root_user_api_info(
@@ -166,15 +252,7 @@ pub(super) async fn fetch_root_user_api_info(
         }
     };
 
-    let exp_date = json.get("user_info").and_then(|v| v.get("exp_date")).and_then(get_i64_from_serde_value);
-    let server_now_ts = json.get("server_info").and_then(|v| v.get("timestamp_now")).and_then(get_i64_from_serde_value);
-    let server_tz = json
-        .get("server_info")
-        .and_then(|v| v.get("timezone"))
-        .and_then(get_string_from_serde_value)
-        .and_then(|tz| tz.parse::<Tz>().ok());
-
-    Ok(Some(UserApiAccountInfo { exp_date, server_now_ts, server_tz }))
+    Ok(Some(parse_user_api_account_info(&json)))
 }
 
 pub(super) async fn panel_account_info(

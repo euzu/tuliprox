@@ -6,12 +6,12 @@
 //! passes them around and would otherwise have to name the API layer.
 
 use crate::{
-    model::{is_input_expired, ConfigInput, ConfigInputAlias, InputUserInfo},
+    model::{is_input_expired, ConfigInput, ConfigInputAlias, ConfigInputFlags, InputUserInfo},
     utils::debug_if_enabled,
 };
 use log::debug;
 use shared::{
-    model::{InputType, ProviderAccountIdentity, ProxyUserStatus},
+    model::{InputType, ProviderAccountIdentity, ProviderAccountInfoSource, ProxyUserStatus},
     utils::sanitize_sensitive_info,
     write_if_some,
 };
@@ -242,6 +242,9 @@ pub struct ProviderAccountObservation {
     pub identity: ProviderAccountIdentity,
     pub status: Option<ProxyUserStatus>,
     pub exp_date: Option<i64>,
+    pub max_connections: Option<u16>,
+    pub active_connections: Option<u32>,
+    pub source: Option<ProviderAccountInfoSource>,
 }
 
 impl ProviderAccountObservation {
@@ -258,6 +261,23 @@ impl ProviderAccountObservation {
     /// Same account and same reported state, ignoring the account name.
     pub fn same_state(&self, other: &Self) -> bool {
         self.identity == other.identity && self.status == other.status && self.exp_date == other.exp_date
+    }
+}
+
+/// Clamps configured connection limit downward when `auto_lower` is enabled and the provider
+/// reports a positive limit. Never raises above `configured` (for `configured >= 1`) and never
+/// clamps to `0`.
+pub fn clamp_max_connections(configured: u16, provider: Option<u16>, auto_lower: bool) -> u16 {
+    if !auto_lower {
+        return configured;
+    }
+    let Some(provider_max) = provider.filter(|&max| max >= 1) else {
+        return configured;
+    };
+    if configured == 0 {
+        provider_max
+    } else {
+        configured.min(provider_max)
     }
 }
 
@@ -404,22 +424,50 @@ impl ProviderConfig {
         })
     }
 
+    pub fn effective_max_connections(
+        account_name: &str,
+        configured: u16,
+        provider: Option<u16>,
+        auto_lower: bool,
+        panel_api_enabled: bool,
+    ) -> usize {
+        let clamped = clamp_max_connections(configured, provider, auto_lower);
+        // Panel API accounts are never treated as unlimited when configured with 0.
+        if panel_api_enabled && clamped == 0 {
+            debug_if_enabled!(
+                "panel_api: account '{}' has max_connections=0; defaulting effective max_connections to 1 for pool accounting",
+                account_name
+            );
+            1usize
+        } else {
+            usize::from(clamped)
+        }
+    }
+
     pub fn new(
         cfg: &ConfigInput,
         connection: Arc<RwLock<ProviderConfigConnection>>,
         on_connection_change: ProviderConnectionChangeCallback,
     ) -> Self {
+        Self::new_with_provider_max(cfg, connection, on_connection_change, None)
+    }
+
+    pub fn new_with_provider_max(
+        cfg: &ConfigInput,
+        connection: Arc<RwLock<ProviderConfigConnection>>,
+        on_connection_change: ProviderConnectionChangeCallback,
+        provider_max_connections: Option<u16>,
+    ) -> Self {
         let panel_api_enabled = cfg.panel_api.as_ref().is_some_and(|panel_api| panel_api.enabled);
-        // Logic change: panel api accounts are not considering unlimited provider access!
-        let effective_max_connections = if panel_api_enabled && cfg.max_connections == 0 {
-            debug_if_enabled!(
-                "panel_api: input '{}' has max_connections=0; defaulting effective max_connections to 1 for pool accounting",
-                cfg.name
-            );
-            1usize
-        } else {
-            cfg.max_connections as usize
-        };
+        let auto_lower =
+            cfg.options.as_ref().is_some_and(|opts| opts.flags.contains(ConfigInputFlags::AutoLowerMaxConnections));
+        let effective_max_connections = Self::effective_max_connections(
+            &cfg.name,
+            cfg.max_connections,
+            provider_max_connections,
+            auto_lower,
+            panel_api_enabled,
+        );
         Self {
             id: cfg.id,
             name: cfg.name.clone(),
@@ -443,16 +491,26 @@ impl ProviderConfig {
         connection: Arc<RwLock<ProviderConfigConnection>>,
         on_connection_change: ProviderConnectionChangeCallback,
     ) -> Self {
+        Self::new_alias_with_provider_max(cfg, alias, connection, on_connection_change, None)
+    }
+
+    pub fn new_alias_with_provider_max(
+        cfg: &ConfigInput,
+        alias: &ConfigInputAlias,
+        connection: Arc<RwLock<ProviderConfigConnection>>,
+        on_connection_change: ProviderConnectionChangeCallback,
+        provider_max_connections: Option<u16>,
+    ) -> Self {
         let panel_api_enabled = cfg.panel_api.as_ref().is_some_and(|panel_api| panel_api.enabled);
-        let effective_max_connections = if panel_api_enabled && alias.max_connections == 0 {
-            debug_if_enabled!(
-                "panel_api: alias '{}' has max_connections=0; defaulting effective max_connections to 1 for pool accounting",
-                alias.name
-            );
-            1usize
-        } else {
-            alias.max_connections as usize
-        };
+        let auto_lower =
+            cfg.options.as_ref().is_some_and(|opts| opts.flags.contains(ConfigInputFlags::AutoLowerMaxConnections));
+        let effective_max_connections = Self::effective_max_connections(
+            &alias.name,
+            alias.max_connections,
+            provider_max_connections,
+            auto_lower,
+            panel_api_enabled,
+        );
         Self {
             id: alias.id,
             name: alias.name.clone(),
@@ -953,9 +1011,80 @@ mod tests {
             identity,
             status: Some(shared::model::ProxyUserStatus::Banned),
             exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         });
         assert!(matches!(provider.try_allocate(true, 10, true), ProviderConfigAllocation::Exhausted));
         assert!(!provider.get_next(true, 10, true));
         assert_eq!(provider.get_current_connections(), 0);
+    }
+
+    #[test]
+    fn clamp_max_connections_matrix() {
+        let cases = [
+            (5, Some(2), true, 2),
+            (1, Some(5), true, 1),
+            (0, Some(3), true, 3),
+            (5, Some(0), true, 5),
+            (5, None, true, 5),
+            (0, Some(0), true, 0),
+            (0, None, true, 0),
+            (5, Some(2), false, 5),
+            (0, Some(3), false, 0),
+        ];
+        for (configured, provider, auto_lower, expected) in cases {
+            assert_eq!(
+                super::clamp_max_connections(configured, provider, auto_lower),
+                expected,
+                "configured={configured}, provider={provider:?}, auto_lower={auto_lower}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_config_applies_downward_clamp_for_input_and_alias() {
+        let conn = || Arc::new(RwLock::new(ProviderConfigConnection::default()));
+        let cb: ProviderConnectionChangeCallback = Arc::new(|_, _| {});
+        let mut input = build_test_config(5);
+        // Build a ConfigInput directly via Default + options to verify new_with_provider_max and new_alias_with_provider_max.
+        let mut options = crate::model::ConfigInputOptions::defaults().clone();
+        options.flags.set(crate::model::ConfigInputFlags::AutoLowerMaxConnections);
+        let cfg = ConfigInput {
+            name: Arc::from("root"),
+            url: "http://example.com".to_string(),
+            max_connections: 5,
+            options: Some(options.clone()),
+            enabled: true,
+            ..ConfigInput::default()
+        };
+        let alias = crate::model::ConfigInputAlias {
+            id: 2,
+            name: Arc::from("alias-1"),
+            url: "http://example.com".to_string(),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            priority: 0,
+            max_connections: 0,
+            exp_date: None,
+            enabled: true,
+            account_disabled_reason: None,
+            stalker: None,
+        };
+        let _ = &mut input;
+
+        let p_root = ProviderConfig::new_with_provider_max(&cfg, conn(), Arc::clone(&cb), Some(2));
+        assert_eq!(p_root.max_connections(), 2);
+
+        let p_alias = ProviderConfig::new_alias_with_provider_max(&cfg, &alias, conn(), Arc::clone(&cb), Some(3));
+        assert_eq!(p_alias.max_connections(), 3);
+
+        let p_root_zero = ProviderConfig::new_with_provider_max(&cfg, conn(), Arc::clone(&cb), Some(0));
+        assert_eq!(p_root_zero.max_connections(), 5);
+
+        let mut cfg_off = cfg.clone();
+        cfg_off.options = None;
+        let p_off = ProviderConfig::new_with_provider_max(&cfg_off, conn(), cb, Some(2));
+        assert_eq!(p_off.max_connections(), 5);
     }
 }

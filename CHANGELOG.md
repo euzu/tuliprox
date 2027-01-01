@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added: Xtream provider-reported `max_connections`, `active_cons`, `status`, and `exp_date` visibility across
+  playlist logins, `panel_api`, and an opt-in `AliasAccountCheck` schedule task (`options.alias_account_check`, default
+  off, at most one login per run and one per account per 24 h), with `provider.account.mismatch` notifications,
+  optional downward-only runtime connection clamping (`options.auto_lower_max_connections`), a
+  `GET /api/v1/config/provider-account-info` endpoint, and Web UI indicators in the playlist inputs table and source
+  editor.
 - Fixed: `failover_groups.failover.slow_source_pct` now also catches a source that keeps stopping for a moment. One
   second at full speed reset the check, so such a source was never replaced; now it is reset once the source has
   caught up. When no other member can take over, playback goes on with the slow member instead of ending.

@@ -148,14 +148,8 @@ impl<E: EventSink> EventSink for ScopedUpdateEvents<E> {
         self.sink.emit(event);
     }
 
-    fn observe_provider_account(
-        &self,
-        name: Arc<str>,
-        identity: shared::model::ProviderAccountIdentity,
-        status: Option<shared::model::ProxyUserStatus>,
-        exp_date: Option<i64>,
-    ) {
-        self.sink.observe_provider_account(name, identity, status, exp_date);
+    fn observe_provider_account(&self, observation: shared::model::ProviderAccountObservationPayload) {
+        self.sink.observe_provider_account(observation);
     }
 }
 

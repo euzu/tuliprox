@@ -7,11 +7,11 @@ use crate::model::{
     DiskAlert, ExpirySummaryEvent, LibraryScanProgressEvent, LibraryScanSummaryStatus, MaintenanceEntries,
     MetadataUpdateFailure, MsgKind, NotificationDeadLetter, Permission, PlaylistUpdateProgressEvent,
     PlaylistUpdateRunId, PlaylistUpdateRunOrder, PlaylistUpdateState, PluginImportProgressEvent, PluginUpdateEvent,
-    PluginUpdateOutcome, ProviderAccountEvent, ProviderAccountState, ProviderFetchFailure, ProviderPoolExhausted,
-    ProviderPriorityFallback, RecordingFinishedState, RecordingLifecycleMessage, RecordingMetadata,
-    ScheduledTaskFailure, ServerLifecycleEvent, ServerLifecycleState, StreamEndedReason, StreamProbeFailure,
-    SwitchReason, SystemInfo, UserExpiryEvent, UserExpiryState, UserLifecycleEvent, UserLifecycleState, WatchChanges,
-    WatchDisabled, WatchUnmatched,
+    PluginUpdateOutcome, ProviderAccountEvent, ProviderAccountMismatchEvent, ProviderAccountState,
+    ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback, RecordingFinishedState,
+    RecordingLifecycleMessage, RecordingMetadata, ScheduledTaskFailure, ServerLifecycleEvent, ServerLifecycleState,
+    StreamEndedReason, StreamProbeFailure, SwitchReason, SystemInfo, UserExpiryEvent, UserExpiryState,
+    UserLifecycleEvent, UserLifecycleState, WatchChanges, WatchDisabled, WatchUnmatched,
 };
 use std::sync::Arc;
 
@@ -70,6 +70,8 @@ pub enum EventMessage {
     RecordingLifecycle(RecordingLifecycleMessage),
     /// A provider account changed status, is about to expire, or has.
     ProviderAccount(ProviderAccountEvent),
+    /// A provider account connection limit differs from configuration.
+    ProviderAccountMismatch(ProviderAccountMismatchEvent),
     /// An input's playlist fetch failed.
     ProviderFetchFailed(ProviderFetchFailure),
     /// Every provider behind an input was at capacity.
@@ -213,6 +215,7 @@ impl EventMessage {
                 ProviderAccountState::Expiring => EventKind::ProviderAccountExpiring,
                 ProviderAccountState::Expired => EventKind::ProviderAccountExpired,
             },
+            Self::ProviderAccountMismatch(_) => EventKind::ProviderAccountMismatch,
             Self::ProviderFetchFailed(_) => EventKind::ProviderFetchFailed,
             Self::ProviderPoolExhausted(_) => EventKind::ProviderPoolExhausted,
             Self::ProviderPriorityFallback(_) => EventKind::ProviderPriorityFallback,
@@ -331,6 +334,7 @@ impl EventMessage {
                 ProviderAccountState::Expiring => registry::PROVIDER_ACCOUNT_EXPIRING,
                 ProviderAccountState::Expired => registry::PROVIDER_ACCOUNT_EXPIRED,
             },
+            Self::ProviderAccountMismatch(_) => registry::PROVIDER_ACCOUNT_MISMATCH,
             Self::ProviderFetchFailed(_) => registry::PROVIDER_FETCH_FAILED,
             Self::ProviderPoolExhausted(_) => registry::PROVIDER_POOL_EXHAUSTED,
             Self::ProviderPriorityFallback(_) => registry::PROVIDER_PRIORITY_FALLBACK,
@@ -426,6 +430,7 @@ impl EventMessage {
             Self::PlaylistWatchUnmatched(unmatched) => encode(unmatched),
             Self::RecordingLifecycle(msg) => encode(msg),
             Self::ProviderAccount(event) => encode(event),
+            Self::ProviderAccountMismatch(event) => encode(event),
             Self::ProviderFetchFailed(failure) => encode(failure),
             Self::ProviderPoolExhausted(exhausted) => encode(exhausted),
             Self::ProviderPriorityFallback(fallback) => encode(fallback),

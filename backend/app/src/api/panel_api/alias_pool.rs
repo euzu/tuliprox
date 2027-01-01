@@ -421,7 +421,7 @@ pub(super) async fn ensure_alias_pool_min(
                         )
                         .await
                         .ok()
-                        .flatten()
+                        .and_then(|info| info.exp_date)
                         .or(acct.exp_date);
 
                         if let Some(new_exp) = refreshed_exp {
@@ -505,7 +505,7 @@ pub(super) async fn ensure_alias_pool_min(
                     panel_client_info(app_state.as_ref(), panel_cfg, &input_route, &username, &password, time_ctx)
                         .await
                         .ok()
-                        .flatten();
+                        .and_then(|info| info.exp_date);
 
                 accounts.push(AccountCredentials {
                     name: alias_name.clone().into(),

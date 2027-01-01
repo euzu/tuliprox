@@ -218,6 +218,31 @@ impl ProviderAccountEvent {
     }
 }
 
+/// Provider-reported connection limit differs from configuration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderAccountMismatchEvent {
+    pub input_name: String,
+    pub account_name: String,
+    pub configured_max_connections: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_max_connections: Option<u16>,
+    pub source: crate::model::ProviderAccountInfoSource,
+    /// Human-readable summary, used as notification title and body.
+    pub message: String,
+}
+
+impl ProviderAccountMismatchEvent {
+    /// Suppression key scoped to the account and both sides of the mismatch.
+    #[must_use]
+    pub fn dedup_key(&self) -> String {
+        let provider = self.provider_max_connections.map_or_else(|| "-".to_string(), |max| max.to_string());
+        format!(
+            "provider.account.mismatch:{}:{}:{}:{provider}",
+            self.input_name, self.account_name, self.configured_max_connections
+        )
+    }
+}
+
 /// A config file that failed to reload.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigReloadFailure {
@@ -317,5 +342,24 @@ mod tests {
                 "round-trip failed for {kind}"
             );
         }
+    }
+
+    #[test]
+    fn mismatch_dedup_key_follows_configured_and_provider_limit() {
+        let mut event = super::ProviderAccountMismatchEvent {
+            input_name: "prov-a".to_string(),
+            account_name: "alias-1".to_string(),
+            configured_max_connections: 5,
+            provider_max_connections: Some(2),
+            source: crate::model::ProviderAccountInfoSource::PlaylistLogin,
+            message: String::new(),
+        };
+        assert_eq!(event.dedup_key(), "provider.account.mismatch:prov-a:alias-1:5:2");
+
+        event.configured_max_connections = 3;
+        assert_eq!(event.dedup_key(), "provider.account.mismatch:prov-a:alias-1:3:2");
+
+        event.provider_max_connections = None;
+        assert_eq!(event.dedup_key(), "provider.account.mismatch:prov-a:alias-1:3:-");
     }
 }

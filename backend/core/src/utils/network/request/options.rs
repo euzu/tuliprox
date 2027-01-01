@@ -7,6 +7,7 @@ pub(super) enum ResourceRetryExecution {
     #[default]
     Configured,
     ProviderFailoverOnly,
+    Once,
 }
 
 pub(super) fn apply_request_fetch_options(request: &mut reqwest::Request, options: RequestFetchOptions) {

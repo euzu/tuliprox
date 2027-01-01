@@ -1,21 +1,29 @@
-use crate::model::config::{ConfigInput, ConfigInputAlias};
+use crate::model::config::ConfigInput;
 use shared::model::provider_saturation::{CapacityGroup, ProviderSlot};
 use std::{collections::HashMap, sync::Arc};
 
+/// `live_limit` is the limit the running lineup enforces for an account, which can be lower than the
+/// configured one. Accounts it does not know keep the configured limit.
 #[allow(clippy::implicit_hasher)]
 pub fn build_provider_slots(
     inputs: &[Arc<ConfigInput>],
     connections: &HashMap<Arc<str>, usize>,
+    live_limit: impl Fn(&Arc<str>) -> Option<usize>,
 ) -> Vec<ProviderSlot<Arc<str>>> {
+    let slot = |name: &Arc<str>, configured: u16| ProviderSlot {
+        name: Arc::clone(name),
+        max_connections: live_limit(name).map_or(configured, |limit| u16::try_from(limit).unwrap_or(u16::MAX)),
+        current: connections.get(name).copied().unwrap_or(0),
+    };
     let mut slots = Vec::with_capacity(inputs.len());
     for input in inputs {
         // Disabled members have no lineup and cannot carry connections.
         if !input.enabled {
             continue;
         }
-        let current = connections.get(&input.name).copied().unwrap_or(0);
-        slots.push(ProviderSlot { name: input.name.clone(), max_connections: input.max_connections, current });
-        push_aliases(&mut slots, input.aliases.as_deref(), connections);
+        slots.push(slot(&input.name, input.max_connections));
+        let aliases = input.aliases.iter().flatten().filter(|alias| alias.enabled);
+        slots.extend(aliases.map(|alias| slot(&alias.name, alias.max_connections)));
     }
     slots
 }
@@ -29,24 +37,10 @@ impl CapacityGroup for ConfigInput {
     }
 }
 
-fn push_aliases(
-    slots: &mut Vec<ProviderSlot<Arc<str>>>,
-    aliases: Option<&[ConfigInputAlias]>,
-    connections: &HashMap<Arc<str>, usize>,
-) {
-    let Some(aliases) = aliases else { return };
-    for alias in aliases {
-        if !alias.enabled {
-            continue;
-        }
-        let current = connections.get(&alias.name).copied().unwrap_or(0);
-        slots.push(ProviderSlot { name: alias.name.clone(), max_connections: alias.max_connections, current });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::config::ConfigInputAlias;
     use shared::model::provider_saturation::{build_group_lookup, is_exhausted};
 
     fn input(name: &str, max: u16) -> Arc<ConfigInput> {
@@ -59,7 +53,7 @@ mod tests {
         let mut conns = HashMap::new();
         conns.insert(Arc::from("a"), 1usize);
         conns.insert(Arc::from("b"), 2usize);
-        let slots = build_provider_slots(&inputs, &conns);
+        let slots = build_provider_slots(&inputs, &conns, |_| None);
         let groups = build_group_lookup(&inputs);
         assert!(is_exhausted(slots, &groups));
     }
@@ -70,7 +64,7 @@ mod tests {
         let mut conns = HashMap::new();
         conns.insert(Arc::from("a"), 1usize);
         conns.insert(Arc::from("b"), 0usize);
-        let slots = build_provider_slots(&inputs, &conns);
+        let slots = build_provider_slots(&inputs, &conns, |_| None);
         let groups = build_group_lookup(&inputs);
         assert!(!is_exhausted(slots, &groups));
     }
@@ -98,7 +92,7 @@ mod tests {
         let inputs = vec![Arc::new(full_input), disabled_input];
         let mut conns = HashMap::new();
         conns.insert(Arc::from("a"), 1usize);
-        let slots = build_provider_slots(&inputs, &conns);
+        let slots = build_provider_slots(&inputs, &conns, |_| None);
         let groups = build_group_lookup(&inputs);
         assert!(is_exhausted(slots, &groups));
     }

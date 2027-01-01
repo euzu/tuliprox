@@ -417,6 +417,9 @@ async fn fetch_expiry_date(
             identity: account.identity(),
             status,
             exp_date,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         });
     }
     exp_date.ok_or(FetchError::Account)
@@ -457,6 +460,9 @@ async fn persist_updates(
             identity: account.identity(),
             status: None,
             exp_date: Some(exp_date),
+            max_connections: None,
+            active_connections: None,
+            source: None,
         };
         if let Some(queued) = app_state.active_provider.observe_account(observation.clone()) {
             queued_keys.push(account_key(account));

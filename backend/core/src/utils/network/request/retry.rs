@@ -849,6 +849,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_options_result(
     options: RequestFetchOptions,
 ) -> Result<ProviderFailoverResponse, Error> {
     let (request_headers, default_user_agent) = prepare_input_request_headers(app_config, input, headers);
+    let retry_enabled = !options.uses_single_attempt();
     send_with_retry_and_provider_policy_with_options_result(
         app_config,
         url,
@@ -856,7 +857,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_options_result(
         input.proxy_selection(),
         input.proxy_route(),
         false,
-        true,
+        retry_enabled,
         options,
         |resolved_url| {
             get_client_request(

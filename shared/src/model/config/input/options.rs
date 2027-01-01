@@ -479,6 +479,12 @@ pub struct ConfigInputOptionsDto {
     /// Signed redirects to an operator origin or CDN for this input. Aliases inherit the block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_signing: Option<RedirectSigningDto>,
+    /// Opt-in daily status and limit check for Xtream aliases.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alias_account_check: bool,
+    /// Clamp effective connection limits downward when provider reports a lower positive max.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_lower_max_connections: bool,
 }
 
 impl Default for ConfigInputOptionsDto {
@@ -515,6 +521,8 @@ impl Default for ConfigInputOptionsDto {
             container_extension_sampling: ContainerExtensionSamplingDto::default(),
             shared_burst_secs: None,
             redirect_signing: None,
+            alias_account_check: false,
+            auto_lower_max_connections: false,
         }
     }
 }
@@ -550,6 +558,8 @@ impl ConfigInputOptionsDto {
             && self.container_extension_sampling.is_disabled()
             && self.shared_burst_secs.is_none()
             && self.redirect_signing.is_none()
+            && !self.alias_account_check
+            && !self.auto_lower_max_connections
     }
 
     pub fn clean(&mut self) {
@@ -583,6 +593,8 @@ impl ConfigInputOptionsDto {
         self.container_extension_sampling.clean();
         self.shared_burst_secs = None;
         self.redirect_signing = None;
+        self.alias_account_check = false;
+        self.auto_lower_max_connections = false;
     }
 }
 
@@ -719,5 +731,40 @@ mod pool_strategy_tests {
         let mut dto = RedirectSigningDto { secret: "${env:TULIPROX_SIGNING_SECRET}".to_string(), ..Default::default() };
         dto.redact_secret();
         assert_eq!(dto.secret, "${env:TULIPROX_SIGNING_SECRET}");
+    }
+
+    #[test]
+    fn provider_account_limit_options_default_false_and_round_trip() {
+        let defaults = ConfigInputOptionsDto::default();
+        assert!(!defaults.alias_account_check);
+        assert!(!defaults.auto_lower_max_connections);
+        assert!(defaults.is_empty());
+
+        let serialized_default = serde_json::to_string(&defaults).expect("serializes");
+        assert!(!serialized_default.contains("alias_account_check"), "{serialized_default}");
+        assert!(!serialized_default.contains("auto_lower_max_connections"), "{serialized_default}");
+
+        let from_empty: ConfigInputOptionsDto = serde_json::from_str("{}").expect("parses empty json");
+        assert!(!from_empty.alias_account_check);
+        assert!(!from_empty.auto_lower_max_connections);
+
+        let mut enabled = ConfigInputOptionsDto {
+            alias_account_check: true,
+            auto_lower_max_connections: true,
+            ..ConfigInputOptionsDto::default()
+        };
+        assert!(!enabled.is_empty());
+
+        let serialized_enabled = serde_json::to_string(&enabled).expect("serializes enabled");
+        assert!(serialized_enabled.contains("\"alias_account_check\":true"), "{serialized_enabled}");
+        assert!(serialized_enabled.contains("\"auto_lower_max_connections\":true"), "{serialized_enabled}");
+
+        let restored: ConfigInputOptionsDto = serde_json::from_str(&serialized_enabled).expect("round-trips");
+        assert!(restored.alias_account_check);
+        assert!(restored.auto_lower_max_connections);
+
+        enabled.clean();
+        assert!(!enabled.alias_account_check);
+        assert!(!enabled.auto_lower_max_connections);
     }
 }

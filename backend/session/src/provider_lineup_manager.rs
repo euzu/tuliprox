@@ -19,17 +19,18 @@ use std::{
 };
 use tuliprox_core::{
     model::{
-        is_input_expired, ConfigInput, GracePeriodOptions, ProviderAllocation, ProviderConfig,
+        is_input_expired, ConfigInput, ConfigInputFlags, GracePeriodOptions, ProviderAllocation, ProviderConfig,
         ProviderConfigConnection, ProviderConfigWrapper, ProviderConnectionChangeCallback,
     },
     utils::debug_if_enabled,
 };
+use tuliprox_repository::{provider_max_connections_for_account, ProviderAccountInfoSnapshot};
 
 macro_rules! gen_provider_search {
     ($fn_name:ident, $field: ident, $crit_type:ty) => {
         fn $fn_name<'a>(
             criteria: $crit_type,
-            providers: &'a Vec<ProviderLineup>,
+            providers: &'a [ProviderLineup],
         ) -> Option<(&'a ProviderLineup, &'a ProviderConfigWrapper)> {
             for lineup in providers {
                 match lineup {
@@ -229,13 +230,30 @@ struct SingleProviderLineup {
 }
 
 impl SingleProviderLineup {
+    #[cfg(test)]
     fn new(
         cfg: &ConfigInput,
         connection: Arc<std::sync::RwLock<ProviderConfigConnection>>,
         connection_change: &ProviderConnectionChangeCallback,
     ) -> Self {
+        Self::new_with_account_info(cfg, connection, connection_change, None)
+    }
+
+    fn new_with_account_info(
+        cfg: &ConfigInput,
+        connection: Arc<std::sync::RwLock<ProviderConfigConnection>>,
+        connection_change: &ProviderConnectionChangeCallback,
+        account_info: Option<&ProviderAccountInfoSnapshot>,
+    ) -> Self {
+        let provider_max = account_info
+            .and_then(|snap| provider_max_connections_for_account(snap, &cfg.name, &cfg.name, cfg.account_identity()));
         Self {
-            provider: ProviderConfigWrapper::new(ProviderConfig::new(cfg, connection, Arc::clone(connection_change))),
+            provider: ProviderConfigWrapper::new(ProviderConfig::new_with_provider_max(
+                cfg,
+                connection,
+                Arc::clone(connection_change),
+                provider_max,
+            )),
         }
     }
 
@@ -315,25 +333,43 @@ struct MultiProviderLineup {
 }
 
 impl MultiProviderLineup {
+    #[cfg(test)]
     pub fn new(
         cfg_input: &ConfigInput,
         provider_connections: &DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
         connection_change: &ProviderConnectionChangeCallback,
     ) -> Self {
+        Self::new_with_account_info(cfg_input, provider_connections, connection_change, None)
+    }
+
+    pub fn new_with_account_info(
+        cfg_input: &ConfigInput,
+        provider_connections: &DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
+        connection_change: &ProviderConnectionChangeCallback,
+        account_info: Option<&ProviderAccountInfoSnapshot>,
+    ) -> Self {
         let input_connection = get_or_create_provider_connection(provider_connections, &cfg_input.name);
-        let mut inputs = vec![ProviderConfigWrapper::new(ProviderConfig::new(
+        let root_provider_max = account_info.and_then(|snap| {
+            provider_max_connections_for_account(snap, &cfg_input.name, &cfg_input.name, cfg_input.account_identity())
+        });
+        let mut inputs = vec![ProviderConfigWrapper::new(ProviderConfig::new_with_provider_max(
             cfg_input,
             input_connection,
             Arc::clone(connection_change),
+            root_provider_max,
         ))];
         if let Some(aliases) = cfg_input.get_enabled_aliases() {
             for alias in aliases {
                 let alias_connection = get_or_create_provider_connection(provider_connections, &alias.name);
-                inputs.push(ProviderConfigWrapper::new(ProviderConfig::new_alias(
+                let alias_provider_max = account_info.and_then(|snap| {
+                    provider_max_connections_for_account(snap, &cfg_input.name, &alias.name, alias.account_identity())
+                });
+                inputs.push(ProviderConfigWrapper::new(ProviderConfig::new_alias_with_provider_max(
                     cfg_input,
                     alias,
                     alias_connection,
                     Arc::clone(connection_change),
+                    alias_provider_max,
                 )));
             }
         }
@@ -701,6 +737,7 @@ pub struct ProviderLineupManager {
     snapshot: Arc<ArcSwap<LineupSnapshot>>,
     provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
     event_manager: Arc<EventManager>,
+    provider_account_info: std::sync::OnceLock<Arc<ArcSwap<ProviderAccountInfoSnapshot>>>,
     /// Which priority group last served each input, so a fallback is reported
     /// on transition rather than once per allocation.
     served_priority_group: DashMap<Arc<str>, usize>,
@@ -720,22 +757,35 @@ impl ProviderLineupManager {
         event_manager: &Arc<EventManager>,
     ) -> Self {
         let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
-        let lineups = inputs.iter().map(|i| Self::create_lineup(i, &provider_connections, event_manager)).collect();
+        let lineups =
+            inputs.iter().map(|i| Self::create_lineup(i, &provider_connections, event_manager, None)).collect();
         Self {
             grace_period_millis: AtomicU64::new(grace_period_options.period_millis),
             grace_period_timeout_secs: AtomicU64::new(grace_period_options.timeout_secs),
             snapshot: Arc::new(ArcSwap::from_pointee(LineupSnapshot { inputs, providers: lineups })),
             provider_connections,
             event_manager: Arc::clone(event_manager),
+            provider_account_info: std::sync::OnceLock::new(),
             served_priority_group: DashMap::new(),
             account_health_changed: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Lets tests stall a lineup rebuild on the runtime state of one provider.
+    #[cfg(test)]
+    pub(crate) fn connection_state(&self, name: &Arc<str>) -> Option<Arc<std::sync::RwLock<ProviderConfigConnection>>> {
+        self.provider_connections.get(name).map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn set_provider_account_info(&self, snapshot: Arc<ArcSwap<ProviderAccountInfoSnapshot>>) {
+        let _ = self.provider_account_info.set(snapshot);
     }
 
     fn create_lineup(
         cfg_input: &ConfigInput,
         provider_connections: &DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
         event_manager: &Arc<EventManager>,
+        account_info: Option<&ProviderAccountInfoSnapshot>,
     ) -> ProviderLineup {
         let event_manager = Arc::clone(event_manager);
         let on_connection_change: ProviderConnectionChangeCallback =
@@ -744,10 +794,20 @@ impl ProviderLineupManager {
             });
 
         if cfg_input.has_enabled_aliases() {
-            ProviderLineup::Multi(MultiProviderLineup::new(cfg_input, provider_connections, &on_connection_change))
+            ProviderLineup::Multi(MultiProviderLineup::new_with_account_info(
+                cfg_input,
+                provider_connections,
+                &on_connection_change,
+                account_info,
+            ))
         } else {
             let connection = get_or_create_provider_connection(provider_connections, &cfg_input.name);
-            ProviderLineup::Single(SingleProviderLineup::new(cfg_input, connection, &on_connection_change))
+            ProviderLineup::Single(SingleProviderLineup::new_with_account_info(
+                cfg_input,
+                connection,
+                &on_connection_change,
+                account_info,
+            ))
         }
     }
 
@@ -871,6 +931,10 @@ impl ProviderLineupManager {
         input.options.as_ref().map_or_else(ProviderPoolStrategy::default, |o| o.pool_strategy)
     }
 
+    fn auto_lower_of(input: &ConfigInput) -> bool {
+        input.options.as_ref().is_some_and(|opts| opts.flags.contains(ConfigInputFlags::AutoLowerMaxConnections))
+    }
+
     fn inputs_differ(a: &ConfigInput, b: &ConfigInput) -> bool {
         if a.account_disabled != b.account_disabled
             || a.account_disabled_reason != b.account_disabled_reason
@@ -884,6 +948,7 @@ impl ProviderLineupManager {
             || a.exp_date != b.exp_date
             || a.stalker != b.stalker
             || Self::pool_strategy_of(a) != Self::pool_strategy_of(b)
+            || Self::auto_lower_of(a) != Self::auto_lower_of(b)
         {
             return true;
         }
@@ -920,7 +985,51 @@ impl ProviderLineupManager {
         false
     }
 
-    fn has_changed(&self, new_inputs: &[Arc<ConfigInput>]) -> bool {
+    fn effective_limits_differ(
+        new_input: &ConfigInput,
+        providers: &[ProviderLineup],
+        account_info: Option<&ProviderAccountInfoSnapshot>,
+    ) -> bool {
+        let panel_api_enabled = new_input.panel_api.as_ref().is_some_and(|panel| panel.enabled);
+        let auto_lower = Self::auto_lower_of(new_input);
+        let root_provider_max = account_info.and_then(|snap| {
+            provider_max_connections_for_account(snap, &new_input.name, &new_input.name, new_input.account_identity())
+        });
+        let expected_root = ProviderConfig::effective_max_connections(
+            &new_input.name,
+            new_input.max_connections,
+            root_provider_max,
+            auto_lower,
+            panel_api_enabled,
+        );
+        if Self::get_provider_config_by_name(&new_input.name, providers)
+            .is_some_and(|(_, current)| current.max_connections() != expected_root)
+        {
+            return true;
+        }
+        if let Some(aliases) = new_input.get_enabled_aliases() {
+            for alias in aliases {
+                let alias_provider_max = account_info.and_then(|snap| {
+                    provider_max_connections_for_account(snap, &new_input.name, &alias.name, alias.account_identity())
+                });
+                let expected_alias = ProviderConfig::effective_max_connections(
+                    &alias.name,
+                    alias.max_connections,
+                    alias_provider_max,
+                    auto_lower,
+                    panel_api_enabled,
+                );
+                if Self::get_provider_config_by_name(&alias.name, providers)
+                    .is_some_and(|(_, current)| current.max_connections() != expected_alias)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_changed(&self, new_inputs: &[Arc<ConfigInput>], account_info: Option<&ProviderAccountInfoSnapshot>) -> bool {
         let snapshot = self.snapshot.load();
         if snapshot.inputs.len() != new_inputs.len() {
             return true;
@@ -930,7 +1039,9 @@ impl ProviderLineupManager {
                 return true;
             };
 
-            if Self::inputs_differ(old_input.as_ref(), new_input.as_ref()) {
+            if Self::inputs_differ(old_input.as_ref(), new_input.as_ref())
+                || Self::effective_limits_differ(new_input.as_ref(), &snapshot.providers, account_info)
+            {
                 return true;
             }
         }
@@ -942,7 +1053,8 @@ impl ProviderLineupManager {
         self.grace_period_millis.store(grace_period_options.period_millis, Ordering::Relaxed);
         self.grace_period_timeout_secs.store(grace_period_options.timeout_secs, Ordering::Relaxed);
 
-        if !self.has_changed(&new_inputs) {
+        let account_info = self.provider_account_info.get().map(|snap| snap.load_full());
+        if !self.has_changed(&new_inputs, account_info.as_deref()) {
             return;
         }
 
@@ -976,7 +1088,12 @@ impl ProviderLineupManager {
 
         let mut new_lineups: Vec<ProviderLineup> = Vec::with_capacity(new_inputs.len());
         for input in &new_inputs {
-            new_lineups.push(Self::create_lineup(input, &self.provider_connections, &self.event_manager));
+            new_lineups.push(Self::create_lineup(
+                input,
+                &self.provider_connections,
+                &self.event_manager,
+                account_info.as_deref(),
+            ));
         }
 
         debug_if_enabled!("inputs {}", sanitize_sensitive_info(&display_vec(&new_inputs)));
@@ -1575,6 +1692,9 @@ mod tests {
             identity,
             status: Some(shared::model::ProxyUserStatus::Banned),
             exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         });
         assert!(matches!(
             lineup.acquire_connection_with_grace_override(&"root".intern(), true),
@@ -1598,6 +1718,9 @@ mod tests {
             identity,
             status: Some(shared::model::ProxyUserStatus::Banned),
             exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         };
         lineup.observe_account(banned.clone());
         lineup.observe_account(tuliprox_core::model::ProviderAccountObservation {
@@ -1629,6 +1752,9 @@ mod tests {
             identity: input.account_identity(),
             status: Some(shared::model::ProxyUserStatus::Active),
             exp_date: Some(i64::MAX),
+            max_connections: None,
+            active_connections: None,
+            source: None,
         };
         let queued = lineup.observe_account(active.clone());
         assert!(queued.is_some());
@@ -1653,6 +1779,9 @@ mod tests {
             identity: input.account_identity(),
             status: Some(shared::model::ProxyUserStatus::Banned),
             exp_date: None,
+            max_connections: None,
+            active_connections: None,
+            source: None,
         });
         input.account_disabled = false;
         lineup.update_config(vec![Arc::new(input.clone())], &GracePeriodOptions::default());
@@ -2170,5 +2299,80 @@ mod tests {
         assert_eq!(available, 2);
         assert_eq!(grace_period, 1);
         assert_eq!(exhausted, 2);
+    }
+
+    #[test]
+    fn update_config_clamps_effective_limits_from_provider_account_info_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_dir = dir.path().to_string_lossy().to_string();
+        let store = Arc::new(tuliprox_repository::ProviderAccountInfoStore::open(&storage_dir).expect("open store"));
+
+        let mut opts = tuliprox_core::model::ConfigInputOptions::defaults().clone();
+        opts.flags.set(tuliprox_core::model::ConfigInputFlags::AutoLowerMaxConnections);
+
+        let mut cfg = create_config_input(1, &"root-acct".intern(), 1, 5);
+        cfg.url = "http://provider.test".to_string();
+        cfg.username = Some("root-u".to_string());
+        cfg.password = Some("root-p".to_string());
+        cfg.options = Some(opts);
+
+        let mut alias = create_config_input_alias(2, "http://provider.test", 1, 0);
+        alias.name = "alias-acct".intern();
+        alias.username = Some("alias-u".to_string());
+        alias.password = Some("alias-p".to_string());
+        cfg.aliases = Some(vec![alias]);
+
+        let cfg_arc = Arc::new(cfg);
+        let sources = ArcSwap::from_pointee(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&cfg_arc)],
+            ..tuliprox_core::model::SourcesConfig::default()
+        });
+
+        let events = Arc::new(EventManager::new());
+        let lineup = ProviderLineupManager::new(vec![Arc::clone(&cfg_arc)], GracePeriodOptions::default(), &events);
+        lineup.set_provider_account_info(store.snapshot_handle());
+
+        // Before observations: root=5, alias=0 (unlimited).
+        assert_eq!(lineup.find_provider_config(&"root-acct".intern()).unwrap().max_connections(), 5);
+        assert_eq!(lineup.find_provider_config(&"alias-acct".intern()).unwrap().max_connections(), 0);
+
+        store
+            .commit_observation(
+                &sources,
+                Some("root-acct"),
+                "root-acct",
+                cfg_arc.account_identity(),
+                tuliprox_repository::ProviderAccountObservationCommit {
+                    status: Some(shared::model::ProxyUserStatus::Active),
+                    exp_date: None,
+                    max_connections: Some(2),
+                    active_connections: Some(1),
+                    source: shared::model::ProviderAccountInfoSource::PlaylistLogin,
+                    observed_at: 1_700_000_000,
+                },
+            )
+            .expect("commit root");
+        let alias_id = ProviderAccountIdentity::new("http://provider.test", Some("alias-u"), Some("alias-p"));
+        store
+            .commit_observation(
+                &sources,
+                Some("root-acct"),
+                "alias-acct",
+                alias_id,
+                tuliprox_repository::ProviderAccountObservationCommit {
+                    status: Some(shared::model::ProxyUserStatus::Active),
+                    exp_date: None,
+                    max_connections: Some(3),
+                    active_connections: None,
+                    source: shared::model::ProviderAccountInfoSource::Panel,
+                    observed_at: 1_700_000_001,
+                },
+            )
+            .expect("commit alias");
+
+        // update_config must detect effective limit changes even though ConfigInput is unchanged.
+        lineup.update_config(vec![Arc::clone(&cfg_arc)], &GracePeriodOptions::default());
+        assert_eq!(lineup.find_provider_config(&"root-acct".intern()).unwrap().max_connections(), 2);
+        assert_eq!(lineup.find_provider_config(&"alias-acct".intern()).unwrap().max_connections(), 3);
     }
 }

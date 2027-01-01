@@ -19,7 +19,7 @@ pub fn PlaylistList() -> Html {
                         } else {
                             html! {
                                 <CollapsePanel class="tp__playlist-list__source-inputs" expanded={false} label={Some(translate.t("LABEL.INPUTS"))} title_content={Some(html!{<><AppIcon name="Input"/>{translate.t("LABEL.INPUTS")}</>})}>
-                                    <InputTable inputs={Some(inputs.clone())} />
+                                    <InputTable inputs={Some(inputs.clone())} provider_account_info={playlist_ctx.provider_account_info.clone()} />
                                 </CollapsePanel>
                             }
                         } }

@@ -19,8 +19,8 @@ use crate::{
     use_default_form_reducer,
 };
 use shared::model::{
-    JobLaneConfigDto, JobsConfigDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
-    JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
+    JobLaneConfigDto, JobsConfigDto, JOB_LANE_ALIAS_ACCOUNT_CHECK, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+    JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
 };
 use yew::prelude::*;
 
@@ -283,11 +283,11 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
     }
 }
 
-/// The five lane forms, in `JobsConfigDto::lanes()` order, as the `jobs:` block they edit.
-fn jobs_config(lanes: [&JobLaneConfigDto; 5]) -> JobsConfigDto {
-    let [playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task] =
+/// The lane forms, in `JobsConfigDto::lanes()` order, as the `jobs:` block they edit.
+fn jobs_config(lanes: [&JobLaneConfigDto; 6]) -> JobsConfigDto {
+    let [playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task, alias_account_check] =
         lanes.map(JobLaneConfigDto::clone);
-    JobsConfigDto { playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task }
+    JobsConfigDto { playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task, alias_account_check }
 }
 
 #[component]
@@ -313,14 +313,18 @@ pub fn JobsConfigView() -> Html {
     });
     let plugin_task =
         use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default_for(JOB_LANE_PLUGIN_TASK) });
+    let alias_account_check = use_default_form_reducer!(JobLaneConfigFormState {
+        form: JobLaneConfigDto::default_for(JOB_LANE_ALIAS_ACCOUNT_CHECK)
+    });
     // Parallel playlist updates need parallel mode; the card says so while it is off.
     let parallel_mode = config_ctx.config.as_ref().is_some_and(|cfg| cfg.config.process_parallel);
-    let lanes: [(&'static str, &UseReducerHandle<JobLaneConfigFormState>); 5] = [
+    let lanes: [(&'static str, &UseReducerHandle<JobLaneConfigFormState>); 6] = [
         (JOB_LANE_PLAYLIST_UPDATE, &playlist_update),
         (JOB_LANE_LIBRARY_SCAN, &library_scan),
         (JOB_LANE_GEOIP_UPDATE, &geoip_update),
         (JOB_LANE_IMDB_RATINGS_UPDATE, &imdb_ratings_update),
         (JOB_LANE_PLUGIN_TASK, &plugin_task),
+        (JOB_LANE_ALIAS_ACCOUNT_CHECK, &alias_account_check),
     ];
 
     {
@@ -377,8 +381,9 @@ mod tests {
         INFO_MAX_PARALLEL, INFO_PLUGIN_TASK_LANE, INFO_SERIAL_LANE,
     };
     use shared::model::{
-        JobLaneConfigDto, JobsConfigDto, DEFAULT_PLUGIN_TASK_MAX_PARALLEL, JOB_LANES, JOB_LANE_GEOIP_UPDATE,
-        JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
+        JobLaneConfigDto, JobsConfigDto, DEFAULT_PLUGIN_TASK_MAX_PARALLEL, JOB_LANES, JOB_LANE_ALIAS_ACCOUNT_CHECK,
+        JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+        JOB_LANE_PLUGIN_TASK,
     };
 
     #[test]
@@ -388,10 +393,11 @@ mod tests {
     }
 
     #[test]
-    fn the_five_forms_land_in_their_own_lane() {
+    fn every_form_lands_in_its_own_lane() {
         let lane = |queue_size| JobLaneConfigDto { queue_size, ..JobLaneConfigDto::default() };
-        let (playlist, library, geoip, imdb, plugin) = (lane(10), lane(20), lane(30), lane(40), lane(50));
-        let jobs = jobs_config([&playlist, &library, &geoip, &imdb, &plugin]);
+        let (playlist, library, geoip, imdb, plugin, alias) =
+            (lane(10), lane(20), lane(30), lane(40), lane(50), lane(60));
+        let jobs = jobs_config([&playlist, &library, &geoip, &imdb, &plugin, &alias]);
         assert_eq!(
             jobs,
             JobsConfigDto {
@@ -400,6 +406,7 @@ mod tests {
                 geoip_update: geoip,
                 imdb_ratings_update: imdb,
                 plugin_task: plugin,
+                alias_account_check: alias,
             }
         );
         let order: Vec<&str> = jobs.lanes().into_iter().map(|(name, _)| name).collect();
@@ -414,8 +421,14 @@ mod tests {
         assert_eq!(jobs.plugin_task.max_parallel, DEFAULT_PLUGIN_TASK_MAX_PARALLEL);
 
         // The generic default is a change for the plugin task lane, so it must be stored.
-        let serial_plugin =
-            jobs_config([&defaults[0], &defaults[1], &defaults[2], &defaults[3], &JobLaneConfigDto::default()]);
+        let serial_plugin = jobs_config([
+            &defaults[0],
+            &defaults[1],
+            &defaults[2],
+            &defaults[3],
+            &JobLaneConfigDto::default(),
+            &defaults[5],
+        ]);
         assert!(!serial_plugin.is_default());
         assert!(!serial_plugin.plugin_task.is_plugin_task_default());
     }
@@ -424,7 +437,9 @@ mod tests {
     fn only_the_playlist_lane_promises_parallel_runs_without_a_rule_of_its_own() {
         assert_eq!(max_parallel_info_key(JOB_LANE_PLAYLIST_UPDATE), INFO_MAX_PARALLEL);
         assert_eq!(lane_rule_info_key(JOB_LANE_PLAYLIST_UPDATE), None);
-        for lane in [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE] {
+        for lane in
+            [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_ALIAS_ACCOUNT_CHECK]
+        {
             assert_eq!(max_parallel_info_key(lane), INFO_SERIAL_LANE, "{lane}");
             assert_eq!(lane_rule_info_key(lane), Some(INFO_SERIAL_LANE), "{lane}");
         }

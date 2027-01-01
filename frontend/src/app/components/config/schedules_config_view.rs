@@ -88,7 +88,8 @@ fn build_schedule_dto(
         ScheduleTaskType::LibraryScan
         | ScheduleTaskType::GeoIpUpdate
         | ScheduleTaskType::ImdbRatingsUpdate
-        | ScheduleTaskType::PluginTask => None,
+        | ScheduleTaskType::PluginTask
+        | ScheduleTaskType::AliasAccountCheck => None,
     };
     let epg_sources = match task_type {
         ScheduleTaskType::EpgUpdate => normalize_selection(epg_sources),
@@ -96,7 +97,8 @@ fn build_schedule_dto(
         | ScheduleTaskType::LibraryScan
         | ScheduleTaskType::GeoIpUpdate
         | ScheduleTaskType::ImdbRatingsUpdate
-        | ScheduleTaskType::PluginTask => None,
+        | ScheduleTaskType::PluginTask
+        | ScheduleTaskType::AliasAccountCheck => None,
     };
     let (plugin, task) = match task_type {
         ScheduleTaskType::PluginTask => (plugin, task),
@@ -104,7 +106,8 @@ fn build_schedule_dto(
         | ScheduleTaskType::LibraryScan
         | ScheduleTaskType::GeoIpUpdate
         | ScheduleTaskType::ImdbRatingsUpdate
-        | ScheduleTaskType::EpgUpdate => (None, None),
+        | ScheduleTaskType::EpgUpdate
+        | ScheduleTaskType::AliasAccountCheck => (None, None),
     };
     let replace_target_contents = task_type == ScheduleTaskType::PlaylistUpdate && replace_target_contents;
     ScheduleConfigDto { schedule, task_type, targets, epg_sources, plugin, task, replace_target_contents }
@@ -543,6 +546,7 @@ pub fn SchedulesConfigView() -> Html {
                                                 ScheduleTaskType::ImdbRatingsUpdate => "LABEL.IMDB",
                                                 ScheduleTaskType::PluginTask => "LABEL.PLUGIN_TASK",
                                                 ScheduleTaskType::EpgUpdate => "LABEL.EPG_UPDATE",
+                                                ScheduleTaskType::AliasAccountCheck => "LABEL.ALIAS_ACCOUNT_CHECK",
                                             })}</span>
                                             {html_if!(
                                                 entry.task_type == ScheduleTaskType::PlaylistUpdate
@@ -636,6 +640,11 @@ pub fn SchedulesConfigView() -> Html {
                 label: html! { translate.t("LABEL.EPG_UPDATE") },
                 selected: *selected_type == ScheduleTaskType::EpgUpdate,
             },
+            DropDownOption {
+                id: "AliasAccountCheck".to_string(),
+                label: html! { translate.t("LABEL.ALIAS_ACCOUNT_CHECK") },
+                selected: *selected_type == ScheduleTaskType::AliasAccountCheck,
+            },
         ];
         if !plugin_tasks.is_empty() || *selected_type == ScheduleTaskType::PluginTask {
             type_options.push(DropDownOption {
@@ -697,6 +706,7 @@ pub fn SchedulesConfigView() -> Html {
                         "GeoIpUpdate" => set_selected_type.set(ScheduleTaskType::GeoIpUpdate),
                         "ImdbRatingsUpdate" => set_selected_type.set(ScheduleTaskType::ImdbRatingsUpdate),
                         "EpgUpdate" => set_selected_type.set(ScheduleTaskType::EpgUpdate),
+                        "AliasAccountCheck" => set_selected_type.set(ScheduleTaskType::AliasAccountCheck),
                         "PluginTask" => {
                             set_selected_type.set(ScheduleTaskType::PluginTask);
                             if selected_plugin.is_none() {
@@ -1003,6 +1013,7 @@ mod tests {
             ScheduleTaskType::ImdbRatingsUpdate,
             ScheduleTaskType::EpgUpdate,
             ScheduleTaskType::PluginTask,
+            ScheduleTaskType::AliasAccountCheck,
         ] {
             let other = build_schedule_dto(
                 "0 0 20 * * * *".to_string(),

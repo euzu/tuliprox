@@ -496,8 +496,8 @@ pub fn JobsView() -> Html {
 mod tests {
     use super::readable_lanes;
     use shared::model::{
-        job_lane_read_permission, Permission, JOB_LANES, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
-        JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
+        job_lane_read_permission, Permission, JOB_LANES, JOB_LANE_ALIAS_ACCOUNT_CHECK, JOB_LANE_GEOIP_UPDATE,
+        JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
     };
 
     #[test]
@@ -511,11 +511,20 @@ mod tests {
         let lanes = readable_lanes(|lane| granted.contains(&job_lane_read_permission(lane)));
         assert_eq!(
             lanes,
-            [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_PLUGIN_TASK]
+            [
+                JOB_LANE_LIBRARY_SCAN,
+                JOB_LANE_GEOIP_UPDATE,
+                JOB_LANE_IMDB_RATINGS_UPDATE,
+                JOB_LANE_PLUGIN_TASK,
+                JOB_LANE_ALIAS_ACCOUNT_CHECK
+            ]
         );
 
         let system_only = readable_lanes(|lane| job_lane_read_permission(lane) == Permission::SystemRead);
-        assert_eq!(system_only, [JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_PLUGIN_TASK]);
+        assert_eq!(
+            system_only,
+            [JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_PLUGIN_TASK, JOB_LANE_ALIAS_ACCOUNT_CHECK]
+        );
 
         let playlist_only = readable_lanes(|lane| job_lane_read_permission(lane) == Permission::PlaylistRead);
         assert_eq!(playlist_only, [JOB_LANE_PLAYLIST_UPDATE]);

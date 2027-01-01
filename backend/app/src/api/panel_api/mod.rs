@@ -50,7 +50,7 @@ mod time;
 mod transport;
 
 #[cfg(test)]
-use self::account::build_user_api_account_info_input_source;
+use self::account::{build_user_api_account_info_input_source, parse_panel_client_info, parse_user_api_account_info};
 pub use self::provisioning::{create_panel_api_provisioning_stream_details, try_provision_account_on_exhausted};
 #[cfg(test)]
 use self::transport::panel_api_retry_after_from_header_value;
