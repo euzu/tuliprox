@@ -1,11 +1,16 @@
 use crate::{
     app::{
-        components::{login::Login, LoadingScreen},
+        components::{
+            login::Login, svg_icon::AppIcon, theme::Theme, LanguagePicker, LoadingScreen, ParticleFlowBackground,
+            ThemePicker,
+        },
         AppRoute,
     },
+    error::Error,
     hooks::{use_service_context, Services},
     i18n::use_translation,
     model::EventMessage,
+    services::{clear_setup_token, get_setup_token},
 };
 use gloo_timers::callback::Timeout;
 use shared::model::permission::{source_view_permissions, Permission};
@@ -83,8 +88,12 @@ pub fn Authentication(props: &AuthenticationProps) -> Html {
         use_effect_with((), move |()| {
             let auth = services_ctx.auth.clone();
             let websocket = services_ctx.websocket.clone();
+            let setup_mode = services_ctx.config.ui_config.setup_mode;
             let subid = services_ctx.event.subscribe(move |msg| {
                 if msg == EventMessage::Unauthorized {
+                    if setup_mode {
+                        clear_setup_token();
+                    }
                     // auth_subscribe reacts asynchronously; close the socket now so no further messages are processed.
                     websocket.disconnect();
                     auth.logout();
@@ -103,7 +112,16 @@ pub fn Authentication(props: &AuthenticationProps) -> Html {
         let loading_state = loading.clone();
         use_async_with_options(
             async move {
-                let result = services_ctx.auth.refresh().await;
+                let setup_mode = services_ctx.config.ui_config.setup_mode;
+                let result = if setup_mode && get_setup_token().is_none() {
+                    Err(Error::Unauthorized)
+                } else {
+                    let refresh_result = services_ctx.auth.refresh().await;
+                    if setup_mode && matches!(refresh_result, Err(Error::Unauthorized)) {
+                        clear_setup_token();
+                    }
+                    refresh_result
+                };
                 let success = result.is_ok();
                 // The auth signal fires on a later poll; enable the socket before the children mount
                 // so their initial requests are queued instead of dropped.
@@ -157,8 +175,50 @@ pub fn Authentication(props: &AuthenticationProps) -> Html {
         html! {
             { for props.children.iter() }
         }
+    } else if services.config.ui_config.setup_mode {
+        html! { <SetupTokenRequired/> }
     } else {
         html! {<Login/>}
+    }
+}
+
+#[component]
+fn SetupTokenRequired() -> Html {
+    let services = use_service_context();
+    let translate = use_translation();
+    let theme = use_state(Theme::get_current_theme);
+    let app_title = services.config.ui_config.app_title.as_deref().unwrap_or("tuliprox");
+    let app_logo = match services.config.ui_config.app_logo.as_ref() {
+        Some(logo) => html! { <img src={logo.clone()} alt={format!("{app_title} logo")}/> },
+        None => html! { <AppIcon name="Logo" width={"48"} height={"48"}/> },
+    };
+    let handle_theme_select = {
+        let theme = theme.clone();
+        Callback::from(move |new_theme: Theme| {
+            if new_theme != *theme {
+                new_theme.switch_theme();
+                theme.set(new_theme);
+            }
+        })
+    };
+
+    html! {
+        <>
+            <ParticleFlowBackground />
+            <div class="tp__login-view">
+                <div class="tp__login-view__toolbar">
+                    <LanguagePicker />
+                    <ThemePicker theme={*theme} on_select={handle_theme_select} />
+                </div>
+                <div class="tp__login-view__header">
+                    <div class="tp__login-view__header-logo">{app_logo}</div>
+                    <div class="tp__login-view__header-title">{app_title.to_string()}</div>
+                </div>
+                <div role="alert" class="tp__login-view__message tp__error-text">
+                    {translate.t("SETUP.MSG.TOKEN_MISSING_OR_INVALID")}
+                </div>
+            </div>
+        </>
     }
 }
 

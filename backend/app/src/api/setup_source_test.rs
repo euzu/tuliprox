@@ -652,17 +652,19 @@ mod tests {
         assert_eq!(result.result, SetupSourceTestResult::Ok);
     }
 
-    fn router_state() -> Result<(tempfile::TempDir, axum::Router), Box<dyn std::error::Error>> {
+    fn router_state() -> Result<(tempfile::TempDir, String, axum::Router), Box<dyn std::error::Error>> {
         let web = tempfile::tempdir()?;
         std::fs::write(web.path().join("index.html"), "setup")?;
         let state = SetupModeState::test_state(web.path().to_path_buf(), web.path(), None);
-        Ok((web, setup_router(state)))
+        let token = state.setup_token().to_string();
+        Ok((web, token, setup_router(state)))
     }
 
-    fn source_test_request(input: &ConfigInputDto) -> Result<Request<Body>, Box<dyn std::error::Error>> {
+    fn source_test_request(input: &ConfigInputDto, token: &str) -> Result<Request<Body>, Box<dyn std::error::Error>> {
         let body = serde_json::to_string(&SetupSourceTestRequestDto { input: input.clone() })?;
         Ok(Request::post("/api/v1/setup/test-source")
             .header("content-type", "application/json")
+            .header(shared::utils::HEADER_SETUP_TOKEN, token)
             .body(Body::from(body))?)
     }
 
@@ -682,8 +684,8 @@ mod tests {
     #[tokio::test]
     async fn handler_answers_the_test_result() -> Result<(), Box<dyn std::error::Error>> {
         let server = spawn_reply_server(reply(200, "#EXTM3U\n#EXTINF:0,t\n")).await;
-        let (_web, router) = router_state()?;
-        let response = router.clone().oneshot(source_test_request(&m3u_input(&server.base_url))?).await?;
+        let (_web, token, router) = router_state()?;
+        let response = router.clone().oneshot(source_test_request(&m3u_input(&server.base_url), &token)?).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), usize::MAX).await?;
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?, json!({ "result": "ok" }));
@@ -694,10 +696,10 @@ mod tests {
     #[tokio::test]
     async fn handler_rejects_an_unsupported_input_type() -> Result<(), Box<dyn std::error::Error>> {
         let server = spawn_reply_server(reply(200, "#EXTM3U\n")).await;
-        let (_web, router) = router_state()?;
+        let (_web, token, router) = router_state()?;
         let mut input = m3u_input(&server.base_url);
         input.input_type = InputType::Library;
-        let response = router.clone().oneshot(source_test_request(&input)?).await?;
+        let response = router.clone().oneshot(source_test_request(&input, &token)?).await?;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = to_bytes(response.into_body(), usize::MAX).await?;
         assert!(serde_json::from_slice::<serde_json::Value>(&bytes)?.get("error").is_some());
@@ -708,13 +710,13 @@ mod tests {
     #[tokio::test]
     async fn second_test_gets_conflict_while_the_first_is_running() -> Result<(), Box<dyn std::error::Error>> {
         let (server, gate) = spawn_gated_server("#EXTM3U\n").await;
-        let (_web, router) = router_state()?;
+        let (_web, token, router) = router_state()?;
         let input = m3u_input(&server.base_url);
-        let first_request = source_test_request(&input)?;
+        let first_request = source_test_request(&input, &token)?;
         let first_router = router.clone();
         let first = tokio::spawn(async move { first_router.oneshot(first_request).await });
         wait_for_count(&server, 1).await;
-        let second = router.clone().oneshot(source_test_request(&input)?).await?;
+        let second = router.clone().oneshot(source_test_request(&input, &token)?).await?;
         assert_eq!(second.status(), StatusCode::CONFLICT);
         let bytes = to_bytes(second.into_body(), usize::MAX).await?;
         assert!(serde_json::from_slice::<serde_json::Value>(&bytes)?.get("error").is_some());
@@ -728,16 +730,16 @@ mod tests {
     #[tokio::test]
     async fn next_test_works_after_an_aborted_request() -> Result<(), Box<dyn std::error::Error>> {
         let (server, gate) = spawn_gated_server("#EXTM3U\n").await;
-        let (_web, router) = router_state()?;
+        let (_web, token, router) = router_state()?;
         let input = m3u_input(&server.base_url);
-        let first_request = source_test_request(&input)?;
+        let first_request = source_test_request(&input, &token)?;
         let first_router = router.clone();
         let first = tokio::spawn(async move { first_router.oneshot(first_request).await });
         wait_for_count(&server, 1).await;
         first.abort();
         let _ = first.await;
         gate.store(true, Ordering::SeqCst);
-        let response = router.clone().oneshot(source_test_request(&input)?).await?;
+        let response = router.clone().oneshot(source_test_request(&input, &token)?).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), usize::MAX).await?;
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?, json!({ "result": "ok" }));
@@ -769,12 +771,17 @@ mod tests {
         tokio::fs::write(web.join("index.html"), "setup").await?;
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let state = SetupModeState::test_state(web, temp.path(), Some(shutdown_tx));
+        let token = state.setup_token().to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr: SocketAddr = listener.local_addr()?;
         let server_task =
             tokio::spawn(run_setup_server(listener, setup_router(state), shutdown_rx, Duration::from_secs(2)));
         let client = test_client();
-        let health = client.get(format!("http://{addr}/healthcheck")).send().await?;
+        let health = client
+            .get(format!("http://{addr}/healthcheck"))
+            .header(shared::utils::HEADER_SETUP_TOKEN, &token)
+            .send()
+            .await?;
         assert_eq!(health.status().as_u16(), 200);
         let _ = health.text().await?;
         let started = Instant::now();
@@ -785,7 +792,12 @@ mod tests {
                 password: "password123".to_string(),
             }],
         };
-        let response = client.post(format!("http://{addr}/api/v1/setup/complete")).json(&complete).send().await?;
+        let response = client
+            .post(format!("http://{addr}/api/v1/setup/complete"))
+            .header(shared::utils::HEADER_SETUP_TOKEN, &token)
+            .json(&complete)
+            .send()
+            .await?;
         assert_eq!(response.status().as_u16(), 200);
         let _ = response.text().await?;
         let joined = tokio::time::timeout(Duration::from_secs(10), server_task)

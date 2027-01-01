@@ -55,7 +55,8 @@ async function startServer(root) {
   const config = path.join(home, 'config');
   fs.mkdirSync(config, { recursive: true });
   fs.symlinkSync(webDir, path.join(home, 'web'));
-  const log = fs.openSync(path.join(root, 'server.log'), 'w');
+  const logPath = path.join(root, 'server.log');
+  const log = fs.openSync(logPath, 'w');
   let child;
   try {
     child = spawn(binary, ['-s', '-H', home, '-p', config], { cwd: home, stdio: ['ignore', log, log] });
@@ -69,11 +70,16 @@ async function startServer(root) {
   });
   const url = 'http://127.0.0.1:8901';
   try {
-    await until('the setup server answers', async () => {
+    const token = await until('the setup server answers', async () => {
       check(isRunning(child) && !spawnError, 'the server ended');
-      return (await (await fetch(`${url}/healthcheck`)).json()).status === 'setup';
+      if (!fs.existsSync(logPath)) return false;
+      const match = fs.readFileSync(logPath, 'utf8').match(/setup_token=([A-Za-z0-9_-]+)/);
+      if (!match) return false;
+      const candidate = match[1];
+      const response = await fetch(`${url}/healthcheck`);
+      return response.ok && (await response.json()).status === 'setup' && candidate;
     });
-    return { url, config, child };
+    return { url, setupUrl: `${url}/?setup_token=${encodeURIComponent(token)}`, token, config, child };
   } catch (error) {
     await stopProcess(child);
     throw error;
@@ -101,8 +107,12 @@ async function easyMode(root) {
   try {
     provider = await startProvider();
     server = await startServer(root);
-    page = await openBrowser(root, server.url, { shotDir });
+    page = await openBrowser(root, server.setupUrl, { shotDir });
     await fillAdministrator(page);
+    check(
+      !(await page.run('window.location.search')).includes('setup_token'),
+      'setup_token must be removed from the address bar',
+    );
     await page.shot('easy-1-welcome');
     await page.click('setup_welcome_next');
 
@@ -175,7 +185,7 @@ async function expertMode(root) {
   let page;
   try {
     server = await startServer(root);
-    page = await openBrowser(root, server.url, { shotDir });
+    page = await openBrowser(root, server.setupUrl, { shotDir });
     await page.click('setup_mode_expert');
     await fillAdministrator(page);
     await page.click('setup_welcome_next');

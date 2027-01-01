@@ -38,7 +38,9 @@ services:
       start_period: 10s
 ```
 
-Open `http://<your-host>:8901` afterward. Without a configuration the server shows the setup wizard.
+Without a configuration, the server starts in setup mode and logs a one-time URL with a `setup_token` query
+parameter. Open that logged URL (for example `http://<your-host>:8901/?setup_token=<token>`) in your browser to
+unlock the setup wizard.
 
 ### Setup wizard
 

@@ -4486,7 +4486,8 @@
       "LOCAL_ADDRESS_HINT": "This address only works on this computer. Enter the IP address or the domain of the server.",
       "WAITING_FOR_SERVER": "Waiting for the server to start...",
       "SERVER_NOT_READY_HINT": "The server did not answer in time. Please look at the server log.",
-      "NEW_WEB_ADDRESS": "The web UI is now available at the new address:"
+      "NEW_WEB_ADDRESS": "The web UI is now available at the new address:",
+      "TOKEN_MISSING_OR_INVALID": "Setup token is missing or invalid. Open the setup URL logged by the server."
     }
   },
   "SOURCE_EDITOR": {

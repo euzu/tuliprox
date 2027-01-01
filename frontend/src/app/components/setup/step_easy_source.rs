@@ -10,7 +10,8 @@ use crate::{
     },
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
-    services::SetupSourceTestError,
+    model::EventMessage,
+    services::{clear_setup_token, SetupSourceTestError},
 };
 use shared::model::{SetupSourceTestResult, SourcesConfigDto};
 use std::rc::Rc;
@@ -177,6 +178,11 @@ pub fn EasySourceStep() -> Html {
                 let result = match services.setup.test_source(input).await {
                     Ok(response) => SourceTestResult::Answered(response.result, response.expires_at),
                     Err(SetupSourceTestError::AlreadyRunning) => SourceTestResult::AlreadyRunning,
+                    Err(SetupSourceTestError::Unauthorized) => {
+                        clear_setup_token();
+                        services.event.broadcast(EventMessage::Unauthorized);
+                        SourceTestResult::Answered(SetupSourceTestResult::NotReachable, None)
+                    }
                     Err(SetupSourceTestError::RequestFailed) => {
                         SourceTestResult::Answered(SetupSourceTestResult::NotReachable, None)
                     }

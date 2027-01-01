@@ -2,8 +2,8 @@ use crate::{
     error::Error,
     model::{EventMessage, WebConfig},
     services::{
-        get_base_href, request_get, request_get_meta, request_post, request_post_meta, request_put_meta, AuthService,
-        Encoding, EventService,
+        clear_setup_token, get_base_href, request_get, request_get_meta, request_post, request_post_meta,
+        request_put_meta, AuthService, Encoding, EventService,
     },
 };
 use futures::lock::Mutex;
@@ -201,6 +201,14 @@ impl ConfigService {
         } else {
             None
         };
+
+        let config_unauthorized = matches!(config_response, Some(Err(Error::Unauthorized)));
+        let api_proxy_unauthorized = matches!(api_proxy_response, Some(Err(Error::Unauthorized)));
+        if self.ui_config.setup_mode && (config_unauthorized || api_proxy_unauthorized) {
+            clear_setup_token();
+            self.event_service.broadcast(EventMessage::Unauthorized);
+            return;
+        }
 
         let mut revisions = self.revisions.borrow().clone();
         let config_result = match config_response {
@@ -438,6 +446,10 @@ impl ConfigService {
             }
             Err(err) => {
                 self.event_service.set_config_change_message_blocked(false);
+                if self.ui_config.setup_mode && matches!(err, Error::Unauthorized) {
+                    clear_setup_token();
+                    self.event_service.broadcast(EventMessage::Unauthorized);
+                }
                 error!("{err}");
                 Err(err)
             }
@@ -477,6 +489,10 @@ impl ConfigService {
             }
             Err(err) => {
                 self.event_service.set_config_change_message_blocked(false);
+                if self.ui_config.setup_mode && matches!(err, Error::Unauthorized) {
+                    clear_setup_token();
+                    self.event_service.broadcast(EventMessage::Unauthorized);
+                }
                 error!("{err}");
                 Err(err)
             }
@@ -519,6 +535,10 @@ impl ConfigService {
             }
             Err(err) => {
                 self.event_service.set_config_change_message_blocked(false);
+                if self.ui_config.setup_mode && matches!(err, Error::Unauthorized) {
+                    clear_setup_token();
+                    self.event_service.broadcast(EventMessage::Unauthorized);
+                }
                 error!("{err}");
                 Err(err)
             }
@@ -542,6 +562,10 @@ impl ConfigService {
             }
             Err(err) => {
                 self.event_service.set_config_change_message_blocked(false);
+                if self.ui_config.setup_mode && matches!(err, Error::Unauthorized) {
+                    clear_setup_token();
+                    self.event_service.broadcast(EventMessage::Unauthorized);
+                }
                 error!("{err}");
                 Err(err)
             }
