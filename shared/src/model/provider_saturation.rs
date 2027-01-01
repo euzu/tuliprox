@@ -86,8 +86,11 @@ where
         if slot.max_connections == 0 {
             *unlimited = true;
         } else {
-            *current += slot.current;
-            *max += usize::from(slot.max_connections);
+            // A member above its limit (after the limit was lowered) must not hide the free
+            // slots of another member, so its occupancy counts up to its own limit only.
+            let limit = usize::from(slot.max_connections);
+            *current += slot.current.min(limit);
+            *max += limit;
         }
     }
     !groups.is_empty() && groups.iter().all(|(_, current, max, unlimited)| !*unlimited && *max > 0 && *current >= *max)
@@ -103,6 +106,13 @@ mod tests {
 
     fn lookup(pairs: &[(&'static str, &'static str)]) -> HashMap<&'static str, &'static str> {
         pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn member_above_its_limit_does_not_hide_free_alias_slots() {
+        let g = lookup(&[("root", "input"), ("alias", "input")]);
+        assert!(!is_exhausted([slot("root", 1, 3), slot("alias", 2, 0)], &g));
+        assert!(is_exhausted([slot("root", 1, 3), slot("alias", 2, 2)], &g));
     }
 
     #[test]
