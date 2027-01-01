@@ -155,7 +155,8 @@ impl HlsProxyManager {
     /// Initializes HLS workers with the same loaded connect setting as the HTTP clients.
     pub fn from_config(config: &Config, default_rewrite_secret: &[u8]) -> Self {
         let proxy = config.reverse_proxy.as_ref();
-        let secret = proxy.map_or(default_rewrite_secret, |proxy| proxy.rewrite_secret.as_slice());
+        let secret =
+            proxy.and_then(|proxy| proxy.rewrite_secret.as_ref()).map_or(default_rewrite_secret, <[u8; 16]>::as_slice);
         Self::from_hls_cache_settings(
             proxy.and_then(|proxy| proxy.hls_cache.as_ref()),
             secret,
@@ -347,7 +348,8 @@ impl HlsProxyManager {
             let rewrite_secret = config
                 .reverse_proxy
                 .as_ref()
-                .map_or(app_config.encrypt_secret, |reverse_proxy| reverse_proxy.rewrite_secret);
+                .and_then(|reverse_proxy| reverse_proxy.rewrite_secret)
+                .unwrap_or(app_config.encrypt_secret);
             let hls_config =
                 config.reverse_proxy.as_ref().and_then(|reverse_proxy| reverse_proxy.hls_cache.as_ref()).cloned();
             let enabled = hls_config.is_some();

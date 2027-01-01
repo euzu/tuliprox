@@ -881,7 +881,7 @@ mod test {
                 catchup.source.as_deref(),
                 Some("https://HOST:8443/prefix/CHANNEL/archive-{utc}-{duration}.m3u8?token=a%2Fb+%3D&auth=secret")
             );
-            let rewrite = build_m3u_catchup_rewrite(&[7; 16], "http://proxy", "alice", 7, 42, live_url, catchup)?
+            let rewrite = build_m3u_catchup_rewrite(&[7; 16], "http://proxy", "alice", "pw", 7, 42, live_url, catchup)?
                 .ok_or("rewrite")?;
             assert_eq!(rewrite.mode.as_ref(), "default");
             assert!(rewrite.source.contains("v0={utc}&v1={duration}"));

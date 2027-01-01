@@ -34,7 +34,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
     let config = Config {
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(stream),

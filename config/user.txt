@@ -1,2 +1,5 @@
-test: $argon2id$v=19$m=19456,t=2,p=1$S21mQmhrczJxbGNONmFCY0hqU20zVXU1bU42MkRXRlJGcHNYZnJXRWtOek05ejFxMGh1NjRMbTVmVTZQRGFyQg$MOybv7fXMILqkpc7CnGRxQvvez57HpaimFOI2xT5koQ
-nobody: $argon2id$v=19$m=19456,t=2,p=1$d3pmWFBQbXdiWGtybm5BMXlGcEpId3BxeUhSQjZSaDBIZHRkRGZFaks4ZXpBUHlyb2dkc3JENHNvVzNwb0JMSQ$sIEu5aJkR5boMmZTAeHFQGRKI8rIVVbpxD+faDWQCm0
+# Web UI users: username:argon2_hash[:group1,group2,...]
+# Users without groups default to the built-in admin role.
+# Generate password hashes locally with: tuliprox --genpwd
+# Example:
+# admin:$argon2id$v=19$m=19456,t=2,p=1$...

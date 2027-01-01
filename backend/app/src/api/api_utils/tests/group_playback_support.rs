@@ -807,11 +807,7 @@ impl GroupPlaybackEnv {
         let secret = self.app_state.get_encrypt_secret();
         let token = crate::iptv::m3u::encode_m3u_catchup_token(
             &secret,
-            &crate::iptv::m3u::M3uCatchupToken {
-                username: "viewer".into(),
-                target_id: self.target.id,
-                virtual_id: vid,
-            },
+            &crate::iptv::m3u::M3uCatchupToken::new(&secret, "viewer", "secret", self.target.id, vid),
         )
         .expect("token");
         let uri = format!("/m3u-catchup/{token}?v0={utc}&v1={duration}");
@@ -1275,7 +1271,7 @@ impl GroupPlaybackEnvBuilder {
             failover_groups: self.failover_groups.clone().unwrap_or_default(),
             reverse_proxy: Some(crate::model::ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: crate::model::ResourceRetryConfig::default(),
                 disabled_header: None,
                 stream: Some(StreamConfig { admission_strategies: self.admission, ..StreamConfig::default() }),

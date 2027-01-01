@@ -447,7 +447,7 @@ async fn provider_exhausted_tail_answers_capacity_and_keeps_the_holders_slot() {
     config.config = Arc::new(ArcSwap::from_pointee(crate::model::Config {
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(crate::model::StreamConfig {

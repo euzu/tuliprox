@@ -84,6 +84,8 @@ regexes = [
     '''^7f4c1c2a-record-morning-match$''',
     # Synthetic web authentication key in the provider account info endpoint test
     '''^test-secret-0123456789abcdef0123$''',
+    # Synthetic replacement web authentication key in the config masking test
+    '''^fedcba9876543210fedcba9876543210$''',
 ]
 
 [[allowlists]]

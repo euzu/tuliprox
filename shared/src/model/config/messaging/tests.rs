@@ -171,6 +171,30 @@ fn a_returned_mask_restores_the_stored_secret() {
 }
 
 #[test]
+fn a_mask_without_a_stored_value_is_reported() {
+    let mut incoming = MessagingConfigDto {
+        telegram: Some(TelegramMessagingConfigDto { bot_token: REDACTED_SECRET.to_string(), ..Default::default() }),
+        ..Default::default()
+    };
+    incoming.restore_redacted_secrets(&MessagingConfigDto {
+        telegram: Some(TelegramMessagingConfigDto::default()),
+        ..Default::default()
+    });
+    assert_eq!(incoming.telegram.as_ref().expect("telegram").bot_token, REDACTED_SECRET);
+    assert!(incoming.has_redacted_secret());
+
+    let header = MessagingConfigDto {
+        rest: Some(RestMessagingConfigDto {
+            headers: vec![format!("Authorization: {REDACTED_SECRET}")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(header.has_redacted_secret());
+    assert!(!MessagingConfigDto::default().has_redacted_secret());
+}
+
+#[test]
 fn a_genuinely_changed_secret_is_written_through() {
     let stored = MessagingConfigDto {
         telegram: Some(TelegramMessagingConfigDto { bot_token: "old".to_string(), ..Default::default() }),

@@ -65,7 +65,7 @@ web_ui:
   auth:
     enabled: true
     issuer: tuliprox
-    secret: ef9ab256a8c0abe5de92c2e05ca92baa810472ab702ff1674e9248308ceeec92
+    secret: ${env:TULIPROX_WEB_SECRET} # set at least 32 random characters (e.g. openssl rand -hex 32)
     userfile: user.txt
 
 video:

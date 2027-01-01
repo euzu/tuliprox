@@ -5,12 +5,9 @@ path, while authentication mode, MAC address, MAG preset, and endpoint preferenc
 
 ## Login user credentials
 
-The `user.txt` file uses the format `username:argon2_hash[:group1,group2,...]`:
-
-- `test:test.secret` (no groups = defaults to `admin`)
-- `nobody:nobody.secret`
-
-Generate password hashes with `tuliprox --genpwd`.
+The `user.txt` file uses the format `username:argon2_hash[:group1,group2,...]` (no groups defaults to `admin`).
+`config/user.txt` ships with comments only and no default accounts. Generate password hashes locally with
+`tuliprox --genpwd`.
 
 ## RBAC groups
 

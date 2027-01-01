@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Security: empty or invalid `reverse_proxy.rewrite_secret` when `resource_rewrite_disabled: true` now falls back to
+  the random per-process encryption secret instead of 16 zero bytes; `web_ui.auth.secret` values that are shorter than
+  32 bytes or hold an unresolved `${env:VAR}` reference are replaced at runtime with a random per-process secret and an
+  error in the log; `GET /api/v1/config` now masks `web_ui.auth.secret` and `reverse_proxy.rewrite_secret`, so
+  `ConfigRead` users see only the mask, and restores them when saved back unchanged; a mask without a stored value is
+  rejected on save; sample `config/config.yml` and `config/user.txt` no longer ship usable secrets or default accounts.
+- Security (breaking): M3U catch-up and STRM resolve links are now bound to the user's credentials. After this update
+  all previously issued links stop working: reload M3U playlists and run the STRM update again. Later links stop working
+  after a password change or a user rename. STRM resolve links are signed with `reverse_proxy.rewrite_secret`; without
+  a valid one they use a random key per process and break on every restart, so set a stable 32-character hex
+  `rewrite_secret` before running the STRM update.
+
 - Security: setup mode now requires a one-time `setup_token` logged at startup (and sent via `X-Setup-Token` on
   setup API routes), removes permissive CORS headers from the setup router, reduces `/healthcheck` in setup mode to
   `status` and `mode` only, restricts `template_path` inside the config directory, and creates setup config and user

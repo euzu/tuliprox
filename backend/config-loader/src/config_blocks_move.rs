@@ -726,4 +726,19 @@ mod tests {
         assert_eq!(after_modified, modified);
         assert!(!backup.exists());
     }
+
+    #[test]
+    fn sample_config_and_userfile_ship_no_usable_credentials() {
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let config_yaml = std::fs::read_to_string(config_dir.join("config.yml")).expect("sample config.yml");
+        // Parsed without env resolution, so the result does not depend on the test environment.
+        let parsed: ConfigDto = shared::utils::yaml_from_reader(config_yaml.as_bytes()).expect("sample config parses");
+        let secret = parsed.web_ui.and_then(|ui| ui.auth).map(|auth| auth.secret);
+        assert_eq!(secret.as_deref(), Some("${env:TULIPROX_WEB_SECRET}"));
+
+        let user_txt = std::fs::read_to_string(config_dir.join("user.txt")).expect("sample user.txt");
+        let active_lines: Vec<&str> =
+            user_txt.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
+        assert!(active_lines.is_empty(), "sample user.txt must not ship active accounts: {active_lines:?}");
+    }
 }

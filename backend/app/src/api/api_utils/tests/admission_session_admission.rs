@@ -65,7 +65,7 @@ async fn shared_admission_rejection_does_not_leak_meter_registration() {
     config.config = Arc::new(ArcSwap::from_pointee(Config {
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(crate::model::StreamConfig { metrics_enabled: true, ..crate::model::StreamConfig::default() }),
@@ -189,7 +189,7 @@ async fn activate_session_before_stream_open_marks_pending_provider_for_grace_ho
         user_access_control: true,
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(stream_cfg),

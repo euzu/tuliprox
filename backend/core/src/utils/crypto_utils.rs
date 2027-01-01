@@ -1,15 +1,11 @@
-/// Length-checked, branch-free byte comparison.
-///
-/// Lives here rather than in `auth` because the configuration model compares
-/// credentials with it, and `model` must not depend on `auth`.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 use aes::Aes128;
 use base64::{engine::general_purpose, Engine as _};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use rand::{rngs::SysRng, TryRng};
+pub use shared::utils::{
+    constant_time_eq, credential_fingerprint, deobscure_authenticated_bytes, obscure_authenticated_bytes,
+    CREDENTIAL_FINGERPRINT_LEN,
+};
 use shared::{error::TuliproxError, utils::encode_base64_string};
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
@@ -47,8 +43,6 @@ fn authenticated_token_mac(secret: &[u8; 16], domain: &[u8], data: &[u8]) -> bla
     let mac_key = derive_authenticated_token_mac_key(secret, domain);
     blake3::keyed_hash(&mac_key, data)
 }
-
-pub use shared::utils::{deobscure_authenticated_bytes, obscure_authenticated_bytes};
 
 pub fn obscure_text(secret: &[u8; 16], url: &str) -> Result<String, TuliproxError> {
     let mut iv = [0u8; 16];

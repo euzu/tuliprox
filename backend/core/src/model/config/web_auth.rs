@@ -1,19 +1,26 @@
 use crate::{model::macros, utils};
 use log::{debug, error, trace, warn};
+use rand::RngExt;
 use shared::{
-    defaults::{is_blank_or_default_user_file_path, is_blank_or_default_user_group_file_path},
+    defaults::{
+        generate_default_access_secret, is_blank_or_default_user_file_path, is_blank_or_default_user_group_file_path,
+    },
     error::TuliproxError,
     model::{
         permission::{permission_from_name, PermissionSet, PERM_ALL},
         WebAuthConfigDto,
     },
+    utils::hex_encode,
 };
 use std::{
     fmt,
     fs::File,
     io::{BufRead, ErrorKind},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
+
+const MIN_JWT_SECRET_LEN: usize = 32;
 
 #[derive(Clone)]
 pub struct WebUiUser {
@@ -81,7 +88,26 @@ impl From<&WebAuthConfig> for WebAuthConfigDto {
 }
 
 impl WebAuthConfig {
+    fn process_fallback_jwt_secret() -> &'static str {
+        static FALLBACK_JWT_SECRET: OnceLock<String> = OnceLock::new();
+        FALLBACK_JWT_SECRET.get_or_init(|| {
+            let bytes = generate_default_access_secret().unwrap_or_else(|_| {
+                let mut out = [0u8; 32];
+                rand::rng().fill(&mut out);
+                out
+            });
+            hex_encode(&bytes).to_lowercase()
+        })
+    }
+
     pub fn prepare(&mut self, config_path: &str) -> Result<(), TuliproxError> {
+        // An unresolved reference is public text, whatever its length.
+        if self.secret.trim().len() < MIN_JWT_SECRET_LEN || self.secret.contains("${env:") {
+            error!(
+                "web_ui.auth.secret is empty, shorter than {MIN_JWT_SECRET_LEN} bytes or an unresolved env reference; set at least {MIN_JWT_SECRET_LEN} random characters in config.yml. Using a random per-process secret instead (Web UI sessions will end on restart)."
+            );
+            self.secret = Self::process_fallback_jwt_secret().to_string();
+        }
         let has_custom_userfile = !is_blank_or_default_user_file_path(&self.userfile);
         let has_custom_groupfile = !is_blank_or_default_user_group_file_path(&self.groupfile);
         let userfile_name = if has_custom_userfile {
@@ -773,5 +799,43 @@ mod tests {
         assert!(debug.contains("alice"));
         assert!(debug.contains("*****"));
         assert!(!debug.contains("secret-hash"));
+    }
+
+    #[test]
+    fn prepare_replaces_unusable_jwt_secret_and_keeps_32_byte_secret() {
+        let tempdir = tempfile::tempdir().expect("create temp dir");
+        let config_path = tempdir.path().join("config");
+        std::fs::create_dir_all(&config_path).expect("create config dir");
+        std::fs::write(config_path.join("user.txt"), "alice:hash\n").expect("write user file");
+
+        for configured in ["", "short", "${env:TULIPROX_TEST_UNSET_WEB_UI_SECRET}"] {
+            let mut config = WebAuthConfig {
+                enabled: true,
+                issuer: "tuliprox".to_string(),
+                secret: configured.to_string(),
+                token_ttl_mins: 60,
+                userfile: Some("user.txt".to_string()),
+                groupfile: None,
+                t_users: None,
+                t_groups: None,
+            };
+            config.prepare(config_path.to_str().expect("config path utf-8")).expect("prepare config");
+            assert_ne!(config.secret, configured, "secret '{configured}' must not be used");
+            assert!(config.secret.len() >= 32, "effective secret must be 32+ bytes, got {}", config.secret.len());
+        }
+
+        let valid_secret = "0123456789abcdef0123456789abcdef";
+        let mut valid_config = WebAuthConfig {
+            enabled: true,
+            issuer: "tuliprox".to_string(),
+            secret: valid_secret.to_string(),
+            token_ttl_mins: 60,
+            userfile: Some("user.txt".to_string()),
+            groupfile: None,
+            t_users: None,
+            t_groups: None,
+        };
+        valid_config.prepare(config_path.to_str().expect("config path utf-8")).expect("prepare config");
+        assert_eq!(valid_config.secret, valid_secret);
     }
 }

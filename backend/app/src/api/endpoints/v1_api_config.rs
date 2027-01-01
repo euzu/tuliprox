@@ -361,6 +361,12 @@ fn filter_app_config_by_permissions(
         subsonic.scrobbling.lastfm.redact_secrets();
         subsonic.artist_images.redact_secrets();
     }
+    if let Some(auth) = app_config.config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+        auth.redact_secrets();
+    }
+    if let Some(reverse_proxy) = app_config.config.reverse_proxy.as_mut() {
+        reverse_proxy.redact_secrets();
+    }
     // And the same rule for a redirect signing secret: literals are masked,
     // an `${env:VAR}` reference stays visible. `save_config_sources` puts a
     // returned mask back from the stored value.
@@ -742,11 +748,36 @@ fn restore_subsonic_secrets_from_written(incoming: &mut ConfigDto, written: &Con
         let echoes_resolved = is_env_reference(written_secret.trim())
             && incoming_value.as_deref() == Some(tuliprox_core::utils::resolve_env_var(written_secret).as_str());
         let sends_mask = incoming_value.as_deref().is_some_and(|value| value.trim() == shared::model::REDACTED_SECRET);
-        if echoes_resolved || sends_mask {
+        // A blank stored value is nothing to restore; the mask stays and is refused.
+        if echoes_resolved || (sends_mask && !written_secret.trim().is_empty()) {
             *incoming_value = Some(written_secret.clone());
         }
     }
 }
+
+/// The first secret of the config that still holds the mask.
+fn masked_field_without_stored_value(cfg: &ConfigDto) -> Option<&'static str> {
+    let is_mask = |value: &str| value.trim() == shared::model::REDACTED_SECRET;
+    let subsonic = cfg.subsonic.as_ref().is_some_and(|subsonic| {
+        let lastfm = &subsonic.scrobbling.lastfm;
+        let images = &subsonic.artist_images;
+        [&lastfm.api_key, &lastfm.api_secret, &images.theaudiodb_api_key, &images.fanart_api_key]
+            .into_iter()
+            .any(|value| value.as_deref().is_some_and(is_mask))
+    });
+    let jwt = cfg.web_ui.as_ref().and_then(|ui| ui.auth.as_ref()).is_some_and(|auth| is_mask(&auth.secret));
+    let rewrite = cfg.reverse_proxy.as_ref().is_some_and(|proxy| is_mask(&proxy.rewrite_secret));
+    let messaging = cfg.messaging.as_ref().is_some_and(shared::model::MessagingConfigDto::has_redacted_secret);
+    [
+        (subsonic, "a subsonic secret"),
+        (messaging, "a messaging secret"),
+        (jwt, "web_ui.auth.secret"),
+        (rewrite, "reverse_proxy.rewrite_secret"),
+    ]
+    .into_iter()
+    .find_map(|(masked, field)| masked.then_some(field))
+}
+
 /// Visits the text of every checked field that holds a reference, with the name of the field.
 fn for_each_checked_field_ref(cfg: &mut ConfigDto, mut visit: impl FnMut(&'static str, &mut String)) {
     let mut visit = |field: &'static str, text: &mut String| {
@@ -1186,6 +1217,15 @@ async fn save_config_main(
                 restore_written_plugin_lists(&mut cfg, &written);
                 restore_subsonic_secrets_from_written(&mut cfg, &written);
                 restore_written_filters(&mut cfg, &written);
+                if let (Some(incoming), Some(stored)) = (
+                    cfg.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()),
+                    written.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()),
+                ) {
+                    incoming.restore_redacted_secrets(stored);
+                }
+                if let (Some(incoming), Some(stored)) = (cfg.reverse_proxy.as_mut(), written.reverse_proxy.as_ref()) {
+                    incoming.restore_redacted_secrets(stored);
+                }
             }
             Ok(Err(err)) => {
                 error!("Failed to read config.yml '{file_path}': {err}");
@@ -1200,21 +1240,9 @@ async fn save_config_main(
 
     // A mask with no stored value to restore from must not be
     // written over the file as if it were the credential.
-    let lastfm_masked_without_stored = cfg.subsonic.as_ref().is_some_and(|subsonic| {
-        let lastfm = &subsonic.scrobbling.lastfm;
-        let images = &subsonic.artist_images;
-        [&lastfm.api_key, &lastfm.api_secret, &images.theaudiodb_api_key, &images.fanart_api_key]
-            .iter()
-            .any(|value| value.as_deref().is_some_and(|secret| secret.trim() == shared::model::REDACTED_SECRET))
-    });
-    if lastfm_masked_without_stored {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(json!({
-                "error": "a subsonic secret was sent redacted without a stored value; please re-enter the secret"
-            })),
-        )
-            .into_response();
+    if let Some(field) = masked_field_without_stored_value(&cfg) {
+        let error = format!("{field} was sent redacted without a stored value; please re-enter the secret");
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": error}))).into_response();
     }
 
     // Fields that are checked strictly on save are checked on a copy with
@@ -6542,5 +6570,227 @@ mod tests {
         assert_eq!(entry.observed_at, Some(1_700_000_200));
         assert_eq!(entry.last_check_at, Some(1_700_000_100));
         assert_eq!(entry.last_check_error, None);
+    }
+
+    #[test]
+    fn a_mask_over_a_blank_stored_secret_is_reported_for_every_field() {
+        use shared::model::{
+            ArtistImagesConfigDto, ReverseProxyConfigDto, SubsonicConfigDto, WebAuthConfigDto, WebUiConfigDto,
+            REDACTED_SECRET,
+        };
+
+        let with_key = |key: &str| ConfigDto {
+            subsonic: Some(SubsonicConfigDto {
+                artist_images: ArtistImagesConfigDto { fanart_api_key: Some(key.to_string()), ..Default::default() },
+                ..Default::default()
+            }),
+            ..ConfigDto::default()
+        };
+        let mut subsonic = with_key(REDACTED_SECRET);
+        super::restore_subsonic_secrets_from_written(&mut subsonic, &with_key(""));
+        assert_eq!(super::masked_field_without_stored_value(&subsonic), Some("a subsonic secret"));
+
+        let jwt = ConfigDto {
+            web_ui: Some(WebUiConfigDto {
+                auth: Some(WebAuthConfigDto { secret: REDACTED_SECRET.to_string(), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..ConfigDto::default()
+        };
+        assert_eq!(super::masked_field_without_stored_value(&jwt), Some("web_ui.auth.secret"));
+
+        let rewrite = ConfigDto {
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                rewrite_secret: REDACTED_SECRET.to_string(),
+                ..Default::default()
+            }),
+            ..ConfigDto::default()
+        };
+        assert_eq!(super::masked_field_without_stored_value(&rewrite), Some("reverse_proxy.rewrite_secret"));
+        assert_eq!(super::masked_field_without_stored_value(&ConfigDto::default()), None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn config_get_masks_jwt_and_rewrite_secrets_and_save_restores_or_updates() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::{
+            model::{ReverseProxyConfigDto, UserId, WebAuthConfigDto, WebUiConfigDto, REDACTED_SECRET},
+            utils::HEADER_CONFIG_MAIN_REVISION,
+        };
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config.yml");
+        let sources_file = dir.path().join("source.yml");
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        let backup_dir = dir.path().join("backup");
+        tokio::fs::create_dir_all(&backup_dir).await.unwrap();
+        tokio::fs::write(&sources_file, "inputs: []\nsources: []\n").await.unwrap();
+        tokio::fs::write(&api_proxy_file, "").await.unwrap();
+
+        let stored_jwt_secret = "0123456789abcdef0123456789abcdef";
+        let stored_rewrite_secret = "00112233445566778899aabbccddeeff";
+        let initial_dto = ConfigDto {
+            api: shared::model::ConfigApiDto {
+                host: "127.0.0.1".to_string(),
+                port: 8901,
+                web_root: dir.path().join("web").to_string_lossy().into_owned(),
+            },
+            storage_dir: Some(dir.path().to_string_lossy().into_owned()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            web_ui: Some(WebUiConfigDto {
+                enabled: true,
+                auth: Some(WebAuthConfigDto {
+                    enabled: true,
+                    issuer: "tuliprox".to_string(),
+                    secret: stored_jwt_secret.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            reverse_proxy: Some(ReverseProxyConfigDto {
+                rewrite_secret: stored_rewrite_secret.to_string(),
+                ..Default::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&initial_dto).unwrap()).await.unwrap();
+
+        let app = crate::api::model::create_test_app_state(crate::model::Config::from(&initial_dto));
+        let mut paths = (*app.app_config.paths.load_full()).clone();
+        paths.home_path = dir.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let web_auth = app.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        let read_token = crate::auth::create_jwt_web_user(
+            &web_auth,
+            "viewer",
+            Permission::ConfigRead.into(),
+            0,
+            UserId::from("web:viewer"),
+        )
+        .unwrap();
+        let write_token = crate::auth::create_jwt_web_user(
+            &web_auth,
+            "admin",
+            Permission::ConfigRead | Permission::ConfigWrite,
+            0,
+            UserId::from("web:admin"),
+        )
+        .unwrap();
+
+        let router = super::v1_api_config_register_with_permissions(&app).with_state(Arc::clone(&app));
+
+        // 1. ConfigRead response contains REDACTED_SECRET, not the raw secrets.
+        let get_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/config")
+                    .header("Authorization", format!("Bearer {read_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let revision = get_resp.headers()[HEADER_CONFIG_MAIN_REVISION].to_str().unwrap().to_string();
+        let get_bytes = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+        let get_text = String::from_utf8(get_bytes.to_vec()).unwrap();
+        assert!(!get_text.contains(stored_jwt_secret), "JWT secret leaked in response: {get_text}");
+        assert!(!get_text.contains(stored_rewrite_secret), "rewrite_secret leaked in response: {get_text}");
+        let shown: AppConfigDto = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(shown.config.web_ui.as_ref().unwrap().auth.as_ref().unwrap().secret, REDACTED_SECRET);
+        assert_eq!(shown.config.reverse_proxy.as_ref().unwrap().rewrite_secret, REDACTED_SECRET);
+
+        // 2. Saving with the mask preserves the stored values on disk.
+        let save_masked = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("Authorization", format!("Bearer {write_token}"))
+                    .header("Content-Type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&shown.config).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_masked.status(), StatusCode::OK);
+        let new_revision = save_masked.headers()[HEADER_CONFIG_MAIN_REVISION].to_str().unwrap().to_string();
+        let persisted_after_mask = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(persisted_after_mask.contains(stored_jwt_secret), "{persisted_after_mask}");
+        assert!(persisted_after_mask.contains(stored_rewrite_secret), "{persisted_after_mask}");
+        assert!(!persisted_after_mask.contains(REDACTED_SECRET), "{persisted_after_mask}");
+
+        // 3. Saving new values stores the new values on disk.
+        let new_jwt_secret = "fedcba9876543210fedcba9876543210";
+        let new_rewrite_secret = "ffeeddccbbaa99887766554433221100";
+        let mut updated = shown.config;
+        updated.web_ui.as_mut().unwrap().auth.as_mut().unwrap().secret = new_jwt_secret.to_string();
+        updated.reverse_proxy.as_mut().unwrap().rewrite_secret = new_rewrite_secret.to_string();
+        let save_new = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("Authorization", format!("Bearer {write_token}"))
+                    .header("Content-Type", "application/json")
+                    .header(HEADER_IF_MATCH, new_revision)
+                    .body(Body::from(serde_json::to_vec(&updated).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_new.status(), StatusCode::OK);
+        let persisted_after_update = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert!(persisted_after_update.contains(new_jwt_secret), "{persisted_after_update}");
+        assert!(persisted_after_update.contains(new_rewrite_secret), "{persisted_after_update}");
+
+        // 4. A mask typed where nothing is stored is refused and never written.
+        let revision = super::read_file_revision(&config_file.to_string_lossy()).await.unwrap();
+        updated.messaging = Some(shared::model::MessagingConfigDto {
+            telegram: Some(shared::model::TelegramMessagingConfigDto {
+                bot_token: REDACTED_SECRET.to_string(),
+                chat_ids: vec!["1".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let save_unknown = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("Authorization", format!("Bearer {write_token}"))
+                    .header("Content-Type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&updated).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_unknown.status(), StatusCode::BAD_REQUEST);
+        let answer = to_bytes(save_unknown.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
+            serde_json::json!({
+                "error": "a messaging secret was sent redacted without a stored value; please re-enter the secret"
+            })
+        );
+        assert_eq!(tokio::fs::read_to_string(&config_file).await.unwrap(), persisted_after_update);
     }
 }

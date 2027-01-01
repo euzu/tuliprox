@@ -698,7 +698,7 @@ async fn xtream_hls_then_ts_uses_distinct_tokens_and_evicts_old_hls_session() {
         user_access_control: true,
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(crate::model::StreamConfig {

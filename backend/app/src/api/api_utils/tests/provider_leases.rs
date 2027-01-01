@@ -498,7 +498,7 @@ async fn dash_stream_request_remains_redirect_and_preserves_provider_affinity() 
     app_cfg.config = Arc::new(ArcSwap::from_pointee(Config {
         reverse_proxy: Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: None,

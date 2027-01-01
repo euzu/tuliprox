@@ -528,8 +528,8 @@ The repository ships demo placeholder configuration only - nothing here is a rea
   take precedence over a local `.env` file.
 - Provider credentials, webhook secrets, API keys, and tokens can therefore stay outside
   version-controlled configuration; configuration API responses mask sensitive values.
-- `config/user.txt` holds sample Argon2 hashes for demo accounts only - replace them with hashes
-  generated locally using `tuliprox --genpwd`, and pin `web_ui.auth.secret` across restarts so
+- `config/user.txt` ships with comments only and no default accounts - add accounts locally
+  using `tuliprox --genpwd`, and pin `web_ui.auth.secret` (at least 32 random characters) so
   logins survive a restart.
 - See [Secrets and Environment Variables](docs/src/configuration/secrets.md) for the full guide.
 

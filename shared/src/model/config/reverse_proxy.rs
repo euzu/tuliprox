@@ -86,6 +86,12 @@ impl ReverseProxyConfigDto {
             && self.trusted_proxies.as_ref().is_none_or(|list| list.iter().all(|entry| entry.trim().is_empty()))
     }
 
+    pub fn redact_secrets(&mut self) { super::redact_secret_value(&mut self.rewrite_secret); }
+
+    pub fn restore_redacted_secrets(&mut self, current: &Self) {
+        super::restore_redacted_secret_value(&mut self.rewrite_secret, &current.rewrite_secret);
+    }
+
     pub fn clean(&mut self) {
         if let Some(disabled) = self.disabled_header.as_mut() {
             disabled.clean();
@@ -139,7 +145,10 @@ impl ReverseProxyConfigDto {
                     "rewrite_secret is required when resource rewrite is enabled".to_string(),
                 ));
             }
-            hex_to_u8_16(&self.rewrite_secret).map_err(TuliproxError::ConfigReverseProxy)?;
+            // A client copy of the config holds the mask; saving restores or rejects it.
+            if self.rewrite_secret != super::REDACTED_SECRET {
+                hex_to_u8_16(&self.rewrite_secret).map_err(TuliproxError::ConfigReverseProxy)?;
+            }
         }
 
         if let Some(stream) = self.stream.as_mut() {
@@ -283,6 +292,15 @@ mod tests {
         ByteSize, HlsCacheConfigDto, HlsSegmentRepairConfigDto, HlsSegmentRepairMode, QosAggregationConfigDto,
         ReverseProxyConfigDto, StreamHistoryConfigDto,
     };
+
+    #[test]
+    fn prepare_accepts_the_masked_rewrite_secret_with_rewrite_enabled() {
+        let mut dto =
+            ReverseProxyConfigDto { rewrite_secret: crate::model::REDACTED_SECRET.to_string(), ..Default::default() };
+
+        assert_eq!(dto.prepare("/tmp").map_err(|err| err.to_string()), Ok(()));
+        assert_eq!(dto.rewrite_secret, crate::model::REDACTED_SECRET);
+    }
 
     #[test]
     fn serializing_stream_history_under_reverse_proxy_uses_nested_yaml_shape() {

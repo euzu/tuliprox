@@ -505,10 +505,12 @@ fn render_template(segments: &[TemplateSegment], collectors: &[(usize, String)])
     Ok(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_m3u_catchup_rewrite(
     secret: &[u8; 16],
     base_url: &str,
     username: &str,
+    password: &str,
     target_id: u16,
     virtual_id: u32,
     source_url: &str,
@@ -521,7 +523,7 @@ pub fn build_m3u_catchup_rewrite(
         return Ok(None);
     };
     let token =
-        encode_m3u_catchup_token(secret, &M3uCatchupToken { username: username.to_string(), target_id, virtual_id })?;
+        encode_m3u_catchup_token(secret, &M3uCatchupToken::new(secret, username, password, target_id, virtual_id))?;
     let segments = parse_template(template.as_ref());
     let placeholders = collect_placeholders(&segments);
     let append_mode = catchup
@@ -768,6 +770,7 @@ mod tests {
             &[7; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "https://provider.example/channel/mono.m3u8?token=secret",
@@ -782,6 +785,7 @@ mod tests {
             &[7; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "https://provider.example/channel/mono.m3u8",
@@ -794,6 +798,7 @@ mod tests {
             &[7; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "https://provider.example/channel/mpegts",
@@ -920,6 +925,7 @@ mod tests {
             &[7u8; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "http://provider.example/live/42.m3u8",
@@ -944,6 +950,7 @@ mod tests {
             &[7u8; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "http://provider.example/live/42.ts",
@@ -1071,6 +1078,7 @@ mod tests {
             &[7u8; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "http://provider.example/live/42.ts",
@@ -1289,6 +1297,7 @@ mod tests {
             &[7u8; 16],
             "http://proxy.example",
             "alice",
+            "pw",
             7,
             42,
             "http://provider.example/ch/index.m3u8",

@@ -1409,12 +1409,14 @@ fn build_provider_resolve_url(
     let cluster = str_item_info.item_type.cluster();
     let token = encode_provider_resolve_playlist_item_token(
         secret,
-        &ProviderResolvePlaylistItemToken {
-            username: user.username.clone(),
+        &ProviderResolvePlaylistItemToken::new(
+            secret,
+            &user.username,
+            &user.password,
             target_id,
-            virtual_id: str_item_info.virtual_id,
+            str_item_info.virtual_id,
             cluster,
-        },
+        ),
     )
     .map_err(|err| format!("Failed to create STRM provider resolve token: {err}"))?;
 
@@ -1695,12 +1697,13 @@ mod tests {
         let prefix = format!("http://proxy.example.com{PROVIDER_RESOLVE_ROUTE_PREFIX}/");
         assert!(url.starts_with(&prefix));
         let token = &url[prefix.len()..];
-        assert!(token.len() < 100, "token too long: {}", token.len());
+        assert!(token.len() < 120, "token too long: {}", token.len());
         let decoded = decode_provider_resolve_token(&secret, token).unwrap();
         let ProviderResolveToken::PlaylistItem(decoded) = decoded;
         assert_eq!(decoded.username, "alice");
         assert_eq!(decoded.target_id, 17);
         assert_eq!(decoded.virtual_id, 1);
+        assert!(decoded.matches_credentials(&secret, &user.username, &user.password));
     }
 
     #[test]

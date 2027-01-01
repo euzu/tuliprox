@@ -1,16 +1,5 @@
 use super::{MessagingConfigDto, REDACTED_SECRET};
-
-fn redact(value: &mut String) {
-    if !value.trim().is_empty() {
-        *value = REDACTED_SECRET.to_string();
-    }
-}
-
-fn restore(incoming: &mut String, stored: &str) {
-    if incoming.trim() == REDACTED_SECRET {
-        *incoming = stored.to_string();
-    }
-}
+use crate::model::config::{redact_secret_value as redact, restore_redacted_secret_value as restore};
 
 /// Header names whose value is a credential.
 fn is_sensitive_header(name: &str) -> bool {
@@ -94,5 +83,20 @@ impl MessagingConfigDto {
                 }
             }
         }
+    }
+
+    /// Whether a secret is still the mask, so there is no value to write for it.
+    #[must_use]
+    pub fn has_redacted_secret(&self) -> bool {
+        let secrets = [
+            self.telegram.as_ref().map(|c| c.bot_token.as_str()),
+            self.pushover.as_ref().map(|c| c.token.as_str()),
+            self.pushover.as_ref().map(|c| c.user.as_str()),
+            self.ntfy.as_ref().and_then(|c| c.token.as_deref()),
+            self.gotify.as_ref().map(|c| c.token.as_str()),
+            self.rest.as_ref().and_then(|c| c.signing_secret.as_deref()),
+        ];
+        let headers = self.rest.iter().flat_map(|c| &c.headers).filter_map(|h| h.split_once(':').map(|(_, v)| v));
+        secrets.into_iter().flatten().chain(headers).any(|value| value.trim() == REDACTED_SECRET)
     }
 }

@@ -1650,7 +1650,7 @@ mod tests {
         };
         config.reverse_proxy = Some(crate::model::ReverseProxyConfig {
             resource_rewrite_disabled: false,
-            rewrite_secret: [0; 16],
+            rewrite_secret: None,
             resource_retry: crate::model::ResourceRetryConfig::default(),
             disabled_header: None,
             stream: Some(crate::model::StreamConfig { hls_session_ttl_secs: 3, ..Default::default() }),
@@ -2221,7 +2221,7 @@ mod tests {
             user_access_control: true,
             reverse_proxy: Some(crate::model::ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: crate::model::ResourceRetryConfig::default(),
                 disabled_header: None,
                 stream: Some(crate::model::StreamConfig { grace_period_millis: 2000, ..Default::default() }),
@@ -3481,7 +3481,7 @@ mod tests {
             user_access_control: true,
             reverse_proxy: Some(crate::model::ReverseProxyConfig {
                 resource_rewrite_disabled: false,
-                rewrite_secret: [0; 16],
+                rewrite_secret: None,
                 resource_retry: crate::model::ResourceRetryConfig::default(),
                 disabled_header: None,
                 stream: Some(crate::model::StreamConfig {
