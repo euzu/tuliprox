@@ -82,6 +82,8 @@ regexes = [
     '''^test_secret_at_least_32_characters_long_for_hs256$''',
     '''^test_secret_01234567890123456789$''',
     '''^7f4c1c2a-record-morning-match$''',
+    # Synthetic web authentication key in the provider account info endpoint test
+    '''^test-secret-0123456789abcdef0123$''',
 ]
 
 [[allowlists]]
