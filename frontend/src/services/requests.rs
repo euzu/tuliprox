@@ -283,7 +283,7 @@ fn extract_setup_token_from_query(search: &str) -> (Option<String>, String) {
             if key == "setup_token" {
                 let decoded = decode_query_component(value);
                 let trimmed = decoded.trim();
-                if extracted.is_none() && !trimmed.is_empty() {
+                if extracted.is_none() && is_valid_setup_token(trimmed) {
                     extracted = Some(trimmed.to_string());
                 }
                 continue;
@@ -297,18 +297,25 @@ fn extract_setup_token_from_query(search: &str) -> (Option<String>, String) {
     (extracted, remaining)
 }
 
+/// The server issues URL-safe tokens; anything else is not a header value and is treated as missing.
+fn is_valid_setup_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn get_setup_token() -> Option<String> {
     let cached = SETUP_TOKEN.with(|slot| slot.borrow().clone());
-    if let Some(token) = cached.filter(|t| !t.trim().is_empty()) {
+    if let Some(token) = cached.filter(|t| is_valid_setup_token(t)) {
         return Some(token);
     }
-    let stored = get_session_storage_item(SETUP_TOKEN_KEY).filter(|t| !t.trim().is_empty())?;
+    let stored = get_session_storage_item(SETUP_TOKEN_KEY).filter(|t| is_valid_setup_token(t))?;
     SETUP_TOKEN.with(|slot| *slot.borrow_mut() = Some(stored.clone()));
     Some(stored)
 }
 
 pub fn set_setup_token(token: Option<&str>) {
-    if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(token) = token.map(str::trim).filter(|t| is_valid_setup_token(t)) {
         SETUP_TOKEN.with(|slot| *slot.borrow_mut() = Some(token.to_string()));
         set_session_storage_item(SETUP_TOKEN_KEY, token);
     } else {
@@ -1165,9 +1172,12 @@ mod tests {
             (Some("abc123".to_string()), String::new())
         );
         assert_eq!(
-            super::extract_setup_token_from_query("?foo=1&setup_token=tok%201&bar=2"),
-            (Some("tok 1".to_string()), "?foo=1&bar=2".to_string())
+            super::extract_setup_token_from_query("?foo=1&setup_token=tok_1-a&bar=2"),
+            (Some("tok_1-a".to_string()), "?foo=1&bar=2".to_string())
         );
+        // A value that is not a valid header value is dropped but still removed from the URL.
+        assert_eq!(super::extract_setup_token_from_query("?setup_token=abc%0Adef&foo=1"), (None, "?foo=1".to_string()));
+        assert_eq!(super::extract_setup_token_from_query("?setup_token=tok%201"), (None, String::new()));
         assert_eq!(super::extract_setup_token_from_query("?foo=1&bar=2"), (None, "?foo=1&bar=2".to_string()));
         assert_eq!(super::extract_setup_token_from_query(""), (None, String::new()));
     }

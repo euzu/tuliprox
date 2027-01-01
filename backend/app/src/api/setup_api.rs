@@ -1081,11 +1081,9 @@ pub(super) async fn run_setup_server(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::setup_complete_inner;
     use super::{
-        api_proxy_or_default, setup_complete, setup_router, SetupCompleteRequestDto, SetupModeState,
-        SetupWebUserCredentialDto,
+        api_proxy_or_default, setup_complete, setup_complete_inner, setup_router, SetupCompleteRequestDto,
+        SetupModeState, SetupWebUserCredentialDto,
     };
     use axum::{
         body::{to_bytes, Body},
@@ -1100,9 +1098,7 @@ mod tests {
             Arc,
         },
     };
-    #[cfg(unix)]
-    use tokio::sync::oneshot;
-    use tokio::sync::{Mutex, RwLock};
+    use tokio::sync::{oneshot, Mutex, RwLock};
     use tower::ServiceExt;
 
     #[test]
