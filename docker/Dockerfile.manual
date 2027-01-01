@@ -16,7 +16,7 @@ RUN case "${TARGETARCH}" in \
     esac
 
 # Final container (Ubuntu + hardware-capable FFmpeg)
-FROM docker.io/linuxserver/ffmpeg:version-9.0-cli@sha256:a7182d4fe498feea393622b43513cfaecb3fd073dcd3c7f38e9d74a10a4e8702 AS final
+FROM docker.io/linuxserver/ffmpeg:version-9.1-cli@sha256:03edd818f750c2b144872eac9de11396efec9502fecebe4ad3491c84382dd07d AS final
 
 ARG TZ=UTC
 ENV TZ=${TZ}
