@@ -662,6 +662,16 @@ fn exec_update_on_boot(app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>,
     }
 }
 
+/// The status and log sockets serve the Web UI only. Without the Web UI there is no web auth, so
+/// they are not mounted at all instead of falling back to the handlers without auth.
+fn websocket_routes(web_ui_enabled: bool, web_auth_enabled: bool, web_ui_path: &str) -> axum::Router<Arc<AppState>> {
+    if web_ui_enabled {
+        ws_api_register(web_auth_enabled, web_ui_path).merge(log_ws_api_register(web_auth_enabled, web_ui_path))
+    } else {
+        axum::Router::new()
+    }
+}
+
 pub(crate) fn is_web_auth_enabled(cfg: &Config, web_ui_enabled: bool) -> bool {
     if web_ui_enabled {
         if let Some(web_auth) = &cfg.web_ui.as_ref().and_then(|c| c.auth.as_ref()) {
@@ -872,8 +882,7 @@ pub async fn start_server(
         .route("/healthcheck", axum::routing::get(healthcheck))
         .route("/ready", axum::routing::get(ready))
         .nest_service("/.well-known", ServeDir::new(web_dir_path.join("static/.well-known")))
-        .merge(ws_api_register(web_auth_enabled, web_ui_path.as_str()))
-        .merge(log_ws_api_register(web_auth_enabled, web_ui_path.as_str()));
+        .merge(websocket_routes(web_ui_enabled, web_auth_enabled, web_ui_path.as_str()));
     if web_ui_enabled {
         router = router
             .nest_service(
@@ -1191,6 +1200,24 @@ async fn wait_for_shutdown_signal() -> Result<&'static str, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::load_persisted_recording_state;
+
+    #[tokio::test]
+    async fn status_and_log_sockets_are_not_mounted_without_the_web_ui() {
+        use tower::ServiceExt as _;
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        for (web_ui_enabled, expect_mounted) in [(false, false), (true, true)] {
+            let router = super::websocket_routes(web_ui_enabled, false, "").with_state(std::sync::Arc::clone(&state));
+            for path in ["/ws", "/ws/logs"] {
+                let request = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+                let status = router.clone().oneshot(request).await.unwrap().status();
+                assert_eq!(
+                    status != axum::http::StatusCode::NOT_FOUND,
+                    expect_mounted,
+                    "web_ui_enabled={web_ui_enabled} path={path} status={status}"
+                );
+            }
+        }
+    }
     use crate::api::model::RecordingQueue;
     use std::{
         path::PathBuf,
