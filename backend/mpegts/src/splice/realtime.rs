@@ -17,6 +17,9 @@ pub struct RealtimeMeter {
     bucket_media: Duration,
     bucket_waited: Duration,
     streak_start: Option<Instant>,
+    /// Media and waiting time since `streak_start`.
+    streak_media: Duration,
+    streak_waited: Duration,
 }
 
 impl RealtimeMeter {
@@ -30,6 +33,8 @@ impl RealtimeMeter {
             bucket_media: Duration::ZERO,
             bucket_waited: Duration::ZERO,
             streak_start: None,
+            streak_media: Duration::ZERO,
+            streak_waited: Duration::ZERO,
         }
     }
 
@@ -54,20 +59,39 @@ impl RealtimeMeter {
             return false;
         }
         self.bucket_waited += waited;
+        let mut underrun = false;
         let bucket_start = *self.bucket_start.get_or_insert(now);
         if now.saturating_duration_since(bucket_start) >= BUCKET {
-            let slow = self.bucket_waited >= MIN_BUCKET_WAIT
-                && self.bucket_media.as_micros() * 100 < u128::from(self.ratio_pct) * self.bucket_waited.as_micros();
+            let slow = self.bucket_waited >= MIN_BUCKET_WAIT && self.is_slow(self.bucket_media, self.bucket_waited);
             if slow {
                 self.streak_start.get_or_insert(bucket_start);
-            } else {
-                self.streak_start = None;
+            }
+            if let Some(start) = self.streak_start {
+                self.streak_media += self.bucket_media;
+                self.streak_waited += self.bucket_waited;
+                // A good second alone does not end the streak: a source that stops for a moment again
+                // and again is fast enough in between. It ends once the source has caught up.
+                if self.is_slow(self.streak_media, self.streak_waited) {
+                    underrun = slow && now.saturating_duration_since(start) >= self.window;
+                } else {
+                    self.end_streak();
+                }
             }
             self.bucket_start = Some(now);
             self.bucket_media = Duration::ZERO;
             self.bucket_waited = Duration::ZERO;
         }
-        self.streak_start.is_some_and(|start| now.saturating_duration_since(start) >= self.window)
+        underrun
+    }
+
+    fn is_slow(&self, media: Duration, waited: Duration) -> bool {
+        media.as_micros() * 100 < u128::from(self.ratio_pct) * waited.as_micros()
+    }
+
+    fn end_streak(&mut self) {
+        self.streak_start = None;
+        self.streak_media = Duration::ZERO;
+        self.streak_waited = Duration::ZERO;
     }
 
     /// Starts measuring a new member: its PCR may run on another PID than the previous one's.
@@ -85,6 +109,6 @@ impl RealtimeMeter {
         self.bucket_start = Some(now);
         self.bucket_media = Duration::ZERO;
         self.bucket_waited = Duration::ZERO;
-        self.streak_start = None;
+        self.end_streak();
     }
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: `failover_groups.failover.slow_source_pct` now also catches a source that keeps stopping for a moment. One
+  second at full speed reset the check, so such a source was never replaced; now it is reset once the source has
+  caught up. When no other member can take over, playback goes on with the slow member instead of ending.
 - Fixed: a live failover group member that answers with a short clip file instead of a live stream is skipped, and the
   length of the first member's body is no longer sent to the client, which stopped playback after a switch.
 - Fixed: human-readable byte sizes and kbps rates now promote to the next unit when two-decimal rounding reaches the unit
