@@ -7,6 +7,8 @@
   `status` and `mode` only, restricts `template_path` inside the config directory, and creates setup config and user
   files with mode `0600` on Unix.
 
+- Fixed: on phones, number fields such as the plan expiry picker open the digit keyboard, and the picker buttons are
+  larger.
 - Changed: clip detection on Live failover group members is now opt-in per input via `clip_detection.rules`
   (with optional channel filter and `content_length`, `header`, and `payload` conditions) and a Web UI tab in the
   input editor; before, every live failover member with a TS payload and a `Content-Length` up to 64 MiB was treated as
