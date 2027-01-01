@@ -659,6 +659,14 @@ pub(crate) async fn allowed_library_roots(app_state: &Arc<AppState>) -> Vec<Allo
     roots
 }
 
+/// Whether `url` is a `file://` URL of an existing file inside a library scan directory.
+pub(crate) async fn is_library_file_url(app_state: &Arc<AppState>, url: &str) -> bool {
+    let Some(path) = url::Url::parse(url).ok().and_then(|url| url.to_file_path().ok()) else { return false };
+    let Ok(canonical) = tokio::fs::canonicalize(&path).await else { return false };
+    let requested = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    is_library_path_allowed(&requested, &canonical, &allowed_library_roots(app_state).await)
+}
+
 /// A library scan directory as seen by the local stream path check.
 #[derive(Debug)]
 pub(crate) struct AllowedLibraryRoot {

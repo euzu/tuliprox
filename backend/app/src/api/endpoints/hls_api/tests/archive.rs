@@ -1,11 +1,12 @@
 use super::{
-    access_lease_id_from_variant_uri, cache_test_m3u_hls_item, configure_default_test_server, enable_hls_cache,
-    get_response, hls_api_register, m3u_archive_epg_reference_ts, m3u_catchup_epg_reference_from_session_token,
-    manifest_media_sequence, path_has_extension, proxy_session_id_from_variant_uri, regression_origin_manifest,
-    resolve_leaked_hls_relative_origin, response_body, single_variant_master_playlist, spawn_test_binary_origin,
-    store_test_sources_with_target, test_addr, test_app_state, test_app_state_with_inputs, test_fingerprint,
-    test_hls_access_context, test_hls_entry_stream_context, test_hls_input, test_hls_share_target, test_m3u_hls_item,
-    test_m3u_hls_share_target, TestBinaryOriginResponse, TestSegmentOrigin,
+    access_lease_id_from_variant_uri, cache_test_m3u_hls_item, configure_default_test_server,
+    create_active_hls_user_session, enable_hls_cache, get_response, hls_api_register, m3u_archive_epg_reference_ts,
+    m3u_catchup_epg_reference_from_session_token, manifest_media_sequence, path_has_extension,
+    proxy_session_id_from_variant_uri, regression_origin_manifest, resolve_leaked_hls_relative_origin, response_body,
+    single_variant_master_playlist, spawn_test_binary_origin, store_test_sources_with_target, test_addr,
+    test_app_state, test_app_state_with_inputs, test_fingerprint, test_hls_access_context,
+    test_hls_entry_stream_context, test_hls_input, test_hls_share_target, test_m3u_hls_item, test_m3u_hls_share_target,
+    TestBinaryOriginResponse, TestSegmentOrigin,
 };
 use crate::{
     api::model::{
@@ -13,6 +14,7 @@ use crate::{
         ProxySessionId,
     },
     model::{ConfigInput, ProxyUserCredentials, TargetUser},
+    processing::parser::hls::{create_hls_resource_token, HlsResourceKind},
 };
 use axum::{
     body::Body,
@@ -125,6 +127,147 @@ fn leaked_dvr_relative_joins_against_media_playlist_and_dvr_session_root() {
         None
     );
     assert_eq!(resolve_leaked_hls_relative_origin("http://cdn.example/live.m3u8", "./dvr-2026/a.ts", None), None);
+}
+
+#[test]
+fn leaked_relative_path_cannot_leave_the_session_origin() {
+    let session = "http://cdn.example/big/aa_1/media.m3u8";
+    let tls_session = "https://cdn.example/big/aa_1/media.m3u8";
+    for (session_url, relative_path) in [
+        (session, r"\\169.254.169.254/latest/x#/dvr-a"),
+        (session, r"dvr-2026\a.ts"),
+        (session, " //169.254.169.254/latest/dvr-a"),
+        (tls_session, "http:/169.254.169.254/latest/dvr-a"),
+        (session, "file:/etc/dvr-a"),
+    ] {
+        assert_eq!(resolve_leaked_hls_relative_origin(session_url, relative_path, None), None, "{relative_path:?}");
+    }
+    assert_eq!(
+        resolve_leaked_hls_relative_origin(tls_session, "dvr-2026/07/26/15/30/59-06000.ts", Some("token=abc")),
+        Some("https://cdn.example/big/aa_1/dvr-2026/07/26/15/30/59-06000.ts?token=abc".to_string())
+    );
+}
+
+fn set_test_library(app_state: &AppState, directory: &std::path::Path) {
+    let mut config = app_state.app_config.config.load().as_ref().clone();
+    config.library = Some(crate::model::LibraryConfig::from(&shared::model::LibraryConfigDto {
+        enabled: true,
+        scan_directories: vec![shared::model::LibraryScanDirectoryDto {
+            enabled: true,
+            path: directory.to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    app_state.app_config.config.store(Arc::new(config));
+}
+
+#[tokio::test]
+async fn hls_manifest_download_reads_files_only_from_library_directories() {
+    let library = tempfile::tempdir().expect("library dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    tokio::fs::write(library.path().join("index.m3u8"), "#EXTM3U\n").await.expect("write library playlist");
+    tokio::fs::write(outside.path().join("secret"), "# secret\n").await.expect("write outside file");
+    let app_state = test_app_state();
+    set_test_library(&app_state, library.path());
+
+    let mut results = Vec::new();
+    for url in [
+        format!("file://{}/secret#.m3u8", outside.path().display()),
+        format!("file://{}/index.m3u8", library.path().display()),
+    ] {
+        let input = crate::model::InputSource {
+            name: Arc::from("test-input"),
+            url,
+            provider: None,
+            username: None,
+            password: None,
+            method: shared::model::InputFetchMethod::GET,
+            headers: std::collections::HashMap::new(),
+            route: crate::model::InputRoute::default(),
+        };
+        let result = super::super::download_legacy_hls_manifest(&app_state, &input, &HeaderMap::new()).await;
+        results.push(result.map(|(content, _, _)| content).map_err(|error| error.kind()));
+    }
+
+    assert_eq!(results, [Err(std::io::ErrorKind::PermissionDenied), Ok("#EXTM3U\n".to_string())]);
+}
+
+#[tokio::test]
+async fn hls_segment_route_serves_file_urls_only_from_library_directories() {
+    let library = tempfile::tempdir().expect("library dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let library_file = library.path().join("clip.ts");
+    let outside_file = outside.path().join("secret.ts");
+    tokio::fs::write(&library_file, b"library media").await.expect("write library file");
+    tokio::fs::write(&outside_file, b"secret").await.expect("write outside file");
+
+    for (with_library, path, expected) in [
+        (false, &outside_file, StatusCode::NOT_FOUND),
+        (true, &outside_file, StatusCode::FORBIDDEN),
+        (true, &library_file, StatusCode::OK),
+    ] {
+        let app_state = test_app_state();
+        if with_library {
+            set_test_library(&app_state, library.path());
+        }
+        let user = app_state.app_config.get_user_credentials("hls-user").expect("configured HLS test user");
+        let input = test_hls_input();
+        let target = test_hls_share_target(false);
+        store_test_sources_with_target(&app_state, input.clone(), target.clone());
+        create_active_hls_user_session(&app_state).await;
+        let token = create_hls_resource_token(
+            &app_state.get_encrypt_secret(),
+            Some("hls-session-token"),
+            &format!("file://{}", path.display()),
+            Some(HlsResourceKind::Media),
+            Some("origin-provider"),
+            None,
+        );
+
+        let response = super::super::hls_api_stream_resolved(
+            test_fingerprint(),
+            HeaderMap::new(),
+            Arc::clone(&app_state),
+            user,
+            Arc::new(target),
+            input.id,
+            12345,
+            token,
+            false,
+        )
+        .await;
+
+        assert_eq!(response.status(), expected, "library={with_library} path={}", path.display());
+    }
+}
+
+#[test]
+fn leaked_relative_path_cannot_leave_the_stream_root() {
+    let playlist = "http://cdn.example/live/u/p/aa_1/media.m3u8";
+    let dvr_segment = "http://cdn.example/live/u/p/aa_1/dvr-2026/07/26/15/30/59-06000.ts";
+    let date_segment = "http://cdn.example/live/u/p/aa_1/2026/07/26/15/30/59-06000.ts";
+    for (session_url, relative_path) in [
+        (playlist, "dvr-2026/%2e%2e/%2e%2e/other/x.m3u8"),
+        (playlist, "dvr-2026/.%2e/%2E./other/x.m3u8"),
+        (playlist, "dvr-2026/.\t./.\n./other/x.m3u8"),
+        (playlist, "dvr-2026/%2e%2e/.. "),
+        (playlist, "dvr-2026/%2e%2e/..#x"),
+        (playlist, "dvr-2026/%2e%2e%2f%2e%2e%2fother/x.m3u8"),
+        (playlist, "dvr-2026/%2e%2e%5C%2e%2e/other/x.m3u8"),
+        (dvr_segment, "dvr-2026/%2e%2e/%2e%2e/other/x.m3u8"),
+        (date_segment, "x/dvr-a/%2e%2e/%2e%2e/%2e%2e/other.ts"),
+    ] {
+        assert_eq!(resolve_leaked_hls_relative_origin(session_url, relative_path, None), None, "{relative_path:?}");
+    }
+    assert_eq!(
+        resolve_leaked_hls_relative_origin(dvr_segment, "dvr-2026/07/26/15/31/05-06000.ts", None),
+        Some("http://cdn.example/live/u/p/aa_1/dvr-2026/07/26/15/31/05-06000.ts".to_string())
+    );
+    assert_eq!(
+        resolve_leaked_hls_relative_origin(date_segment, "2026/07/26/15/31/dvr-05.ts", None),
+        Some("http://cdn.example/live/u/p/aa_1/2026/07/26/15/31/dvr-05.ts".to_string())
+    );
 }
 
 #[test]

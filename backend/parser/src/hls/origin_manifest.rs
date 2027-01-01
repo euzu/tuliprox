@@ -535,7 +535,7 @@ impl<'a> OriginManifestParser<'a> {
             return Err(OriginManifestTransientReason::ExtXKey);
         }
         Ok(Some(ParsedOriginEncryption {
-            resolved_origin_uri: resolve_uri(self.final_manifest_url, uri),
+            resolved_origin_uri: resolve_uri(self.final_manifest_url, uri)?,
             iv,
             key_format,
             key_format_versions,
@@ -552,7 +552,7 @@ impl<'a> OriginManifestParser<'a> {
             return Err(parser_feature("map_without_uri"));
         };
 
-        let resolved_origin_uri = resolve_uri(self.final_manifest_url, uri);
+        let resolved_origin_uri = resolve_uri(self.final_manifest_url, uri)?;
         let byte_range = parse_attribute(line, "BYTERANGE").map(parse_map_byterange).transpose()?;
         let map_id = self.maps.len();
         self.maps.push(ParsedOriginMap { map_id, resolved_origin_uri, byte_range });
@@ -563,7 +563,7 @@ impl<'a> OriginManifestParser<'a> {
         let Some(duration_ms) = self.pending_extinf_duration_ms.take() else {
             return Err(parser_feature("segment_uri_without_extinf"));
         };
-        let resolved_origin_url = resolve_uri(self.final_manifest_url, line);
+        let resolved_origin_url = resolve_uri(self.final_manifest_url, line)?;
         let origin_byte_range = self.resolve_pending_byte_range(&resolved_origin_url)?;
         self.segments_without_seq.push(ParsedOriginSegment {
             origin_seq: 0,
@@ -787,11 +787,8 @@ fn parse_attribute<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
 }
 
-fn resolve_uri(base: &str, reference: &str) -> String {
-    match rewrite_hls_url(base, reference) {
-        Cow::Borrowed(value) => value.to_string(),
-        Cow::Owned(value) => value,
-    }
+fn resolve_uri(base: &str, reference: &str) -> Result<String, OriginManifestTransientReason> {
+    rewrite_hls_url(base, reference).map(Cow::into_owned).ok_or_else(|| parser_feature("unsupported_uri_scheme"))
 }
 
 fn parser_feature(feature: &str) -> OriginManifestTransientReason {
@@ -823,6 +820,18 @@ mod tests {
 
         assert_eq!(manifest.origin_manifest_sequence, 0);
         assert_eq!(manifest.segments[0].origin_seq, 0);
+    }
+
+    #[test]
+    fn local_file_segment_never_enters_the_normal_timeline() {
+        assert_eq!(
+            parse_origin_media_manifest("#EXTM3U\n#EXTINF:4,\nfile:///etc/passwd\n", BASE_URL),
+            OriginManifestParseOutcome::TransientPassthrough {
+                reason: OriginManifestTransientReason::ParserUnsupportedFeature {
+                    feature: "unsupported_uri_scheme".to_string()
+                }
+            }
+        );
     }
 
     #[test]
