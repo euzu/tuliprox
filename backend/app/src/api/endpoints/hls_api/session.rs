@@ -609,7 +609,10 @@ pub(super) fn hls_soft_overlap_capacity_for_target_duration(
 pub(super) fn hls_origin_input_account_connection_capacity(app_state: &Arc<AppState>, input: &ConfigInput) -> u32 {
     let capacities = app_state.active_provider.provider_capacities_for_input(&input.name);
     if capacities.is_empty() {
-        return hls_configured_origin_input_account_connection_capacity(input);
+        return hls_configured_origin_input_account_connection_capacity(
+            input,
+            Some(app_state.provider_account_info.snapshot().as_ref()),
+        );
     }
     capacities
         .into_iter()
@@ -618,8 +621,24 @@ pub(super) fn hls_origin_input_account_connection_capacity(app_state: &Arc<AppSt
         .max(1)
 }
 
-pub(super) fn hls_configured_origin_input_account_connection_capacity(input: &ConfigInput) -> u32 {
-    let input_capacity = if input.max_connections == 0 { 1 } else { u32::from(input.max_connections) };
+pub(super) fn hls_configured_origin_input_account_connection_capacity(
+    input: &ConfigInput,
+    account_info: Option<&crate::repository::ProviderAccountInfoSnapshot>,
+) -> u32 {
+    let auto_lower = input
+        .options
+        .as_ref()
+        .is_some_and(|opts| opts.flags.contains(crate::model::ConfigInputFlags::AutoLowerMaxConnections));
+    let root_provider_max = account_info.and_then(|snap| {
+        crate::repository::provider_max_connections_for_account(
+            snap,
+            &input.name,
+            &input.name,
+            input.account_identity(),
+        )
+    });
+    let root_effective = crate::model::clamp_max_connections(input.max_connections, root_provider_max, auto_lower);
+    let input_capacity = if root_effective == 0 { 1 } else { u32::from(root_effective) };
     input
         .aliases
         .as_ref()
@@ -627,7 +646,23 @@ pub(super) fn hls_configured_origin_input_account_connection_capacity(input: &Co
             aliases
                 .iter()
                 .filter(|alias| alias.enabled)
-                .map(|alias| if alias.max_connections == 0 { 1 } else { u32::from(alias.max_connections) })
+                .map(|alias| {
+                    let alias_provider_max = account_info.and_then(|snap| {
+                        crate::repository::provider_max_connections_for_account(
+                            snap,
+                            &input.name,
+                            &alias.name,
+                            alias.account_identity(),
+                        )
+                    });
+                    let effective =
+                        crate::model::clamp_max_connections(alias.max_connections, alias_provider_max, auto_lower);
+                    if effective == 0 {
+                        1
+                    } else {
+                        u32::from(effective)
+                    }
+                })
                 .fold(0u32, u32::saturating_add)
         })
         .saturating_add(input_capacity)
@@ -2077,4 +2112,122 @@ pub(super) async fn prepare_hls_transient_origin_io_for_authorized_resource_work
         (session.start_origin_work(), count)
     };
     Ok(Some(HlsTransientOriginIoGuard::new(Arc::clone(session), active_count, origin_io, lease_guard, generation)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        hls_configured_origin_input_account_connection_capacity, hls_origin_input_account_connection_capacity,
+    };
+    use crate::{
+        api::model::{create_test_app_state, update_app_state_sources},
+        model::{Config, ConfigInput, ConfigInputAlias, ConfigInputFlags, ConfigInputOptions, SourcesConfig},
+        repository::{provider_account_identity_hash, ProviderAccountInfoSnapshot, StoredProviderAccountInfo},
+    };
+    use shared::model::{ProviderAccountIdentity, ProviderAccountInfoSource, ProxyUserStatus};
+    use std::sync::Arc;
+
+    #[test]
+    fn hls_configured_capacity_clamps_downward_for_input_and_aliases() {
+        let mut opts = ConfigInputOptions::defaults().clone();
+        opts.flags.set(ConfigInputFlags::AutoLowerMaxConnections);
+
+        let root_id = ProviderAccountIdentity::new("http://provider.test", Some("ru"), Some("rp"));
+        let alias_id = ProviderAccountIdentity::new("http://provider.test", Some("au"), Some("ap"));
+
+        let input = ConfigInput {
+            name: Arc::from("prov"),
+            url: "http://provider.test".to_string(),
+            username: Some("ru".to_string()),
+            password: Some("rp".to_string()),
+            max_connections: 5,
+            enabled: true,
+            options: Some(opts),
+            aliases: Some(vec![ConfigInputAlias {
+                id: 2,
+                name: Arc::from("alias-1"),
+                url: "http://provider.test".to_string(),
+                username: Some("au".to_string()),
+                password: Some("ap".to_string()),
+                priority: 0,
+                max_connections: 0,
+                exp_date: None,
+                enabled: true,
+                account_disabled_reason: None,
+                stalker: None,
+            }]),
+            ..ConfigInput::default()
+        };
+
+        let mut snapshot = ProviderAccountInfoSnapshot::new();
+        snapshot.insert(
+            ("prov".to_string(), "prov".to_string()),
+            StoredProviderAccountInfo {
+                identity_hash: provider_account_identity_hash(root_id),
+                max_connections: Some(2),
+                ..StoredProviderAccountInfo::default()
+            },
+        );
+        snapshot.insert(
+            ("prov".to_string(), "alias-1".to_string()),
+            StoredProviderAccountInfo {
+                identity_hash: provider_account_identity_hash(alias_id),
+                max_connections: Some(3),
+                ..StoredProviderAccountInfo::default()
+            },
+        );
+
+        // 5->2 plus 0->3 = 5.
+        assert_eq!(hls_configured_origin_input_account_connection_capacity(&input, Some(&snapshot)), 5);
+
+        // Option off restores configured (5 + 1 = 6, since alias max=0 defaults to 1 in HLS).
+        let mut input_off = input.clone();
+        input_off.options = None;
+        assert_eq!(hls_configured_origin_input_account_connection_capacity(&input_off, Some(&snapshot)), 6);
+    }
+
+    #[tokio::test]
+    async fn hls_origin_capacity_uses_clamped_active_provider_and_store_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app_state = create_test_app_state(Config {
+            storage_dir: dir.path().to_string_lossy().to_string(),
+            ..Config::default()
+        });
+        let mut opts = ConfigInputOptions::defaults().clone();
+        opts.flags.set(ConfigInputFlags::AutoLowerMaxConnections);
+
+        let input = Arc::new(ConfigInput {
+            name: Arc::from("prov-hls"),
+            url: "http://provider.test".to_string(),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            max_connections: 5,
+            enabled: true,
+            options: Some(opts),
+            ..ConfigInput::default()
+        });
+        update_app_state_sources(
+            &app_state,
+            SourcesConfig { inputs: vec![Arc::clone(&input)], ..SourcesConfig::default() },
+            None,
+        )
+        .await
+        .unwrap();
+
+        app_state.record_provider_account_observation(
+            Some("prov-hls"),
+            "prov-hls",
+            input.account_identity(),
+            crate::repository::ProviderAccountObservationCommit {
+                status: Some(ProxyUserStatus::Active),
+                exp_date: None,
+                max_connections: Some(2),
+                active_connections: Some(0),
+                source: ProviderAccountInfoSource::Panel,
+                observed_at: 100,
+            },
+        );
+
+        assert_eq!(hls_origin_input_account_connection_capacity(&app_state, &input), 2);
+    }
 }

@@ -3,8 +3,8 @@
 use serde::Deserialize;
 use shared::model::{
     JobDto, JobLaneDto, JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState,
-    PluginTaskRunDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
-    JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
+    PluginTaskRunDto, JOB_LANE_ALIAS_ACCOUNT_CHECK, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+    JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
 };
 
 /// The i18n key of a lane's name; `None` for a lane this Web UI does not know.
@@ -15,6 +15,7 @@ pub fn job_lane_title_key(lane: &str) -> Option<&'static str> {
         JOB_LANE_GEOIP_UPDATE => Some("JOBS.LANE.GEOIP_UPDATE"),
         JOB_LANE_IMDB_RATINGS_UPDATE => Some("JOBS.LANE.IMDB_RATINGS_UPDATE"),
         JOB_LANE_PLUGIN_TASK => Some("JOBS.LANE.PLUGIN_TASK"),
+        JOB_LANE_ALIAS_ACCOUNT_CHECK => Some("JOBS.LANE.ALIAS_ACCOUNT_CHECK"),
         _ => None,
     }
 }
@@ -32,16 +33,21 @@ pub fn job_lane_icon(lane: &str) -> &'static str {
         JOB_LANE_GEOIP_UPDATE => "Globe",
         JOB_LANE_IMDB_RATINGS_UPDATE => "Metadata",
         JOB_LANE_PLUGIN_TASK => "Plugin",
+        JOB_LANE_ALIAS_ACCOUNT_CHECK => "UserAdd",
         _ => "TaskDone",
     }
 }
 
 /// Whether a lane runs one job at a time whatever `max_parallel` says: each maintenance job
-/// works on one database, so a second one beside it would only wait for the first.
+/// works on one database, so a second one beside it would only wait for the first. The alias
+/// account check also sends one login at a time.
 ///
 /// The plugin task lane is not serial: different tasks run side by side up to `max_parallel`.
 pub fn job_lane_is_serial(lane: &str) -> bool {
-    matches!(lane, JOB_LANE_LIBRARY_SCAN | JOB_LANE_GEOIP_UPDATE | JOB_LANE_IMDB_RATINGS_UPDATE)
+    matches!(
+        lane,
+        JOB_LANE_LIBRARY_SCAN | JOB_LANE_GEOIP_UPDATE | JOB_LANE_IMDB_RATINGS_UPDATE | JOB_LANE_ALIAS_ACCOUNT_CHECK
+    )
 }
 
 /// Whether the Web UI should offer Cancel for a job: it has not finished, the server says it
@@ -450,6 +456,7 @@ mod tests {
         assert!(!job_lane_is_serial(JOB_LANE_PLAYLIST_UPDATE));
         assert!(job_lane_is_serial(JOB_LANE_LIBRARY_SCAN));
         assert!(job_lane_is_serial(JOB_LANE_GEOIP_UPDATE));
+        assert!(job_lane_is_serial(JOB_LANE_ALIAS_ACCOUNT_CHECK));
         assert!(job_lane_is_serial(JOB_LANE_IMDB_RATINGS_UPDATE));
         assert!(!job_lane_is_serial(JOB_LANE_PLUGIN_TASK), "different plugin tasks run side by side");
         assert!(!job_lane_is_serial("epg_refresh"));

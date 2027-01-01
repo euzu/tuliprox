@@ -3,6 +3,7 @@ use super::{ActiveProviderManager, ConnectionKind, PlaybackLeaseRef};
 mod admission;
 mod behavior;
 mod capacity_probe;
+mod config_update;
 mod eof_release;
 mod lifecycle;
 mod retry;

@@ -275,7 +275,9 @@ async fn ready(
         let status = if sources.inputs.iter().any(|input| input.enabled) { "initializing" } else { "exhausted" };
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(ReadyResponse { status }));
     };
-    let slots = build_provider_slots(&sources.inputs, &connections);
+    let slots = build_provider_slots(&sources.inputs, &connections, |name| {
+        app_state.active_provider.effective_max_connections(name)
+    });
     // No enabled input or alias left means no capacity can ever be served.
     let exhausted = slots.is_empty() || is_exhausted(slots, &sources.group_lookup);
     let status_label = if exhausted { "exhausted" } else { "ready" };
@@ -418,8 +420,14 @@ async fn create_shared_data(
 
     let cache = Arc::new(ArcSwapOption::from(create_cache(&config)));
     let event_manager = Arc::new(EventManager::with_capacity(config.event_channel_capacity as usize));
+    let provider_account_info =
+        Arc::new(tuliprox_repository::ProviderAccountInfoStore::open_or_in_memory(&config.storage_dir));
+    if let Err(err) = provider_account_info.prune_for_sources(&app_config.sources) {
+        warn!("Failed to prune provider account info store on startup: {err}");
+    }
     let active_provider = Arc::new(ActiveProviderManager::new(app_config, &event_manager));
     active_provider.bind_event_manager(&event_manager);
+    active_provider.bind_provider_account_info(&provider_account_info, app_config);
     let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
     let hls_proxy = Arc::new(HlsProxyManager::from_config(&config, &app_config.encrypt_secret));
     active_provider.set_shared_stream_manager(&shared_stream_manager);
@@ -519,6 +527,7 @@ async fn create_shared_data(
             app_config,
             Some(subsonic_shutdown.clone()),
         ),
+        provider_account_info,
         auth: AuthState::new(token_revocations),
         playlist_updates: PlaylistUpdateControl::new(forced_targets, lanes.playlist_update_submit),
         jobs: lanes.registry,
@@ -1539,6 +1548,7 @@ mod tests {
                 radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
                 tv: Arc::new(crate::api::model::TvRegistry::new(4)),
                 subsonic_users,
+                provider_account_info: Arc::new(tuliprox_repository::ProviderAccountInfoStore::in_memory()),
                 auth: crate::api::model::AuthState::for_tests(),
                 jobs: tuliprox_jobs::JobRegistry::new(),
                 system_jobs: crate::api::model::SystemJobs::unavailable(),
@@ -1592,6 +1602,56 @@ mod tests {
             let (status, label) = call_ready(state).await;
             assert_eq!(status, axum::http::StatusCode::OK);
             assert_eq!(label, "ready");
+            drop(allocation);
+        }
+
+        #[tokio::test]
+        async fn ready_counts_the_limit_lowered_by_the_provider() {
+            use crate::api::model::{create_test_app_state, update_app_state_sources};
+            use shared::model::{
+                ConfigInputDto, ConfigInputOptionsDto, ProviderAccountIdentity, ProviderAccountInfoSource,
+                SourcesConfigDto,
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Config::default() };
+            let state = create_test_app_state(config);
+            let dto = SourcesConfigDto {
+                inputs: vec![ConfigInputDto {
+                    name: "prov".into(),
+                    input_type: shared::model::InputType::Xtream,
+                    url: "http://prov.example".to_string(),
+                    username: Some("user".to_string()),
+                    password: Some("pass".to_string()),
+                    max_connections: 5,
+                    enabled: true,
+                    options: Some(ConfigInputOptionsDto { auto_lower_max_connections: true, ..Default::default() }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            update_app_state_sources(&state, SourcesConfig::try_from(&dto).expect("sources"), None)
+                .await
+                .expect("update sources");
+            state.record_provider_account_observation(
+                Some("prov"),
+                "prov",
+                ProviderAccountIdentity::new("http://prov.example", Some("user"), Some("pass")),
+                crate::repository::ProviderAccountObservationCommit {
+                    status: None,
+                    exp_date: None,
+                    max_connections: Some(1),
+                    active_connections: None,
+                    source: ProviderAccountInfoSource::PlaylistLogin,
+                    observed_at: 100,
+                },
+            );
+            let allocation = acquire(&state, "prov", "127.0.0.1:45103");
+
+            let (status, label) = call_ready(state).await;
+
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(label, "exhausted");
             drop(allocation);
         }
 

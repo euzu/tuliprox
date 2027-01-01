@@ -6,16 +6,18 @@ use shared::{
     error::TuliproxError,
     model::{
         EventMessage, EventSink, InputType, PlaylistEntry, PlaylistGroup, PlaylistItem, PlaylistItemType,
-        ProviderAccountEvent, ProviderAccountIdentity, ProviderAccountState, ProviderId, ProxyUserStatus,
-        SeriesStreamProperties, StreamProperties, UpdateQualityPolicy, VideoStreamProperties, XtreamCluster,
-        XtreamLoginInfo, XtreamPlaylistItem, XtreamSeriesInfo, XtreamVideoInfo, XtreamVideoInfoDoc,
+        ProviderAccountEvent, ProviderAccountIdentity, ProviderAccountInfoSource, ProviderAccountObservationPayload,
+        ProviderAccountState, ProviderId, ProxyUserStatus, SeriesStreamProperties, StreamProperties,
+        UpdateQualityPolicy, VideoStreamProperties, XtreamCluster, XtreamLoginInfo, XtreamPlaylistItem,
+        XtreamSeriesInfo, XtreamVideoInfo, XtreamVideoInfoDoc,
     },
     utils::{
-        get_i64_from_serde_value, get_string_from_serde_value, resolve_container_extension_with_ledger,
-        sampled_container_extension, sanitize_sensitive_info, Internable, PROVIDER_SCHEME_PREFIX,
+        get_i64_from_serde_value, get_string_from_serde_value, get_u16_from_serde_value, get_u32_from_serde_value,
+        resolve_container_extension_with_ledger, sampled_container_extension, sanitize_sensitive_info, Internable,
+        PROVIDER_SCHEME_PREFIX,
     },
 };
-use std::{collections::HashMap, future::Future, io::Error, str::FromStr, sync::Arc};
+use std::{collections::HashMap, future::Future, io::Error, str::FromStr, sync::Arc, time::Duration};
 // Moved to `model::playlist_key`; re-exported for this module's callers.
 pub use tuliprox_core::model::get_xtream_stream_url_base;
 use tuliprox_core::{
@@ -448,6 +450,68 @@ pub fn login_account_identity(
     })
 }
 
+pub fn parse_xtream_user_info(content: &serde_json::Value) -> Option<XtreamLoginInfo> {
+    let user_info = content.get("user_info").filter(|value| value.is_object())?;
+    Some(XtreamLoginInfo {
+        status: user_info
+            .get("status")
+            .and_then(get_string_from_serde_value)
+            .and_then(|status| ProxyUserStatus::from_str(&status).ok()),
+        exp_date: user_info.get("exp_date").and_then(get_i64_from_serde_value),
+        max_connections: user_info.get("max_connections").and_then(get_u16_from_serde_value),
+        active_connections: user_info.get("active_cons").and_then(get_u32_from_serde_value),
+    })
+}
+
+fn parse_xtream_login_info(content: &serde_json::Value) -> XtreamLoginInfo {
+    parse_xtream_user_info(content).unwrap_or_default()
+}
+
+/// A login response is a few hundred bytes; anything far larger is not one.
+const MAX_LOGIN_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Upper bound for the whole single login, including a response body that never ends.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The account details of a login the provider accepted.
+fn parse_accepted_login(content: &serde_json::Value) -> Result<XtreamLoginInfo, TuliproxError> {
+    let rejected = |reason: &str| TuliproxError::RepositoryNetwork(format!("Xtream login {reason}"));
+    let info = parse_xtream_user_info(content).ok_or_else(|| rejected("response missing user_info"))?;
+    if content.pointer("/user_info/auth").and_then(get_i64_from_serde_value) == Some(0) {
+        return Err(rejected("rejected by the provider"));
+    }
+    if info.is_empty() {
+        return Err(rejected("response has no account details"));
+    }
+    Ok(info)
+}
+
+/// Sends a single Xtream login request without fallback, retries, or account-ban side effects.
+pub async fn xtream_login_once(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    input: &InputSource,
+) -> Result<XtreamLoginInfo, TuliproxError> {
+    let options = request::TextContentFetchOptions::new(
+        request::RequestFetchOptions::default().without_retries(),
+        request::TextContentBodyOptions::default().with_max_decoded_bytes(MAX_LOGIN_RESPONSE_BYTES),
+    );
+    let request = Box::pin(request::download_text_content_with_headers_and_options(
+        app_config, client, input, None, false, options,
+    ));
+    let (content, ..) = tokio::time::timeout(LOGIN_DEADLINE, request)
+        .await
+        .map_err(|_| TuliproxError::RepositoryNetwork("Xtream login request timed out".to_string()))?
+        .map_err(|err| {
+            TuliproxError::RepositoryNetwork(format!(
+                "Xtream login request failed: {}",
+                sanitize_sensitive_info(&err.to_string())
+            ))
+        })?;
+    let content = serde_json::from_str::<serde_json::Value>(&content)
+        .map_err(|err| TuliproxError::RepositoryNetwork(format!("Invalid Xtream login response: {err}")))?;
+    parse_accepted_login(&content)
+}
+
 pub async fn xtream_login<E: EventSink>(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
@@ -472,48 +536,43 @@ pub async fn xtream_login<E: EventSink>(
         }
     };
 
-    let mut login_info = XtreamLoginInfo { status: None, exp_date: None };
+    let login_info = parse_xtream_login_info(&content);
 
-    if let Some(user_info) = content.get("user_info") {
-        if let Some(status_value) = user_info.get("status") {
-            if let Some(status) = get_string_from_serde_value(status_value) {
-                if let Ok(cur_status) = ProxyUserStatus::from_str(&status) {
-                    login_info.status = Some(cur_status);
-                    if !matches!(cur_status, ProxyUserStatus::Active | ProxyUserStatus::Trial) {
-                        warn!("User status for user {username} is {cur_status:?}");
-                        let text = format!("User status for user {username} is {cur_status:?}");
-                        events.emit(EventMessage::ProviderAccount(ProviderAccountEvent {
-                            state: ProviderAccountState::StatusChanged,
-                            username: username.to_string(),
-                            provider: input.name.to_string(),
-                            status: Some(format!("{cur_status:?}")),
-                            expires_at: None,
-                            message: text,
-                        }));
-                    }
-                }
-            }
-        }
-
-        if let Some(exp_value) = user_info.get("exp_date") {
-            if let Some(expiration_timestamp) = get_i64_from_serde_value(exp_value) {
-                login_info.exp_date = Some(expiration_timestamp);
-                let warn_days = app_config.config.load().expiry_warn_days();
-                notify_account_expire(login_info.exp_date, events, username, &input.name, warn_days);
-            }
+    if let Some(cur_status) = login_info.status {
+        if !cur_status.is_usable() {
+            warn!("User status for user {username} is {cur_status:?}");
+            let text = format!("User status for user {username} is {cur_status:?}");
+            events.emit(EventMessage::ProviderAccount(ProviderAccountEvent {
+                state: ProviderAccountState::StatusChanged,
+                username: username.to_string(),
+                provider: input.name.to_string(),
+                status: Some(format!("{cur_status:?}")),
+                expires_at: None,
+                message: text,
+            }));
         }
     }
 
-    if login_info.exp_date.is_some() || login_info.status.is_some() {
-        if let Some((name, identity)) = account {
-            events.observe_provider_account(name, identity, login_info.status, login_info.exp_date);
-        }
+    if login_info.exp_date.is_some() {
+        let warn_days = app_config.config.load().expiry_warn_days();
+        notify_account_expire(login_info.exp_date, events, username, &input.name, warn_days);
     }
-    if login_info.exp_date.is_none() && login_info.status.is_none() {
-        Ok(None)
-    } else {
-        Ok(Some(login_info))
+
+    if login_info.is_empty() {
+        return Ok(None);
     }
+    if let Some((name, identity)) = account {
+        events.observe_provider_account(ProviderAccountObservationPayload {
+            name,
+            identity,
+            status: login_info.status,
+            exp_date: login_info.exp_date,
+            max_connections: login_info.max_connections,
+            active_connections: login_info.active_connections,
+            source: ProviderAccountInfoSource::PlaylistLogin,
+        });
+    }
+    Ok(Some(login_info))
 }
 
 /// Publish the account-expiry state for `username` on `input_name`.
@@ -1999,5 +2058,47 @@ mod tests {
     #[test]
     fn create_vod_info_keeps_tuliprox_virtual_stream_id_for_reverse_users() {
         assert_vod_info_keeps_tuliprox_virtual_stream_id(ProxyType::Reverse(None));
+    }
+
+    #[test]
+    fn parse_xtream_login_info_handles_connection_limits_matrix() {
+        let cases: &[(&str, Value, Option<u16>, Option<u32>)] = &[
+            ("number", serde_json::json!({"max_connections": 2, "active_cons": 1}), Some(2), Some(1)),
+            ("numeric_string", serde_json::json!({"max_connections": "2", "active_cons": "1"}), Some(2), Some(1)),
+            ("padded_string", serde_json::json!({"max_connections": " 2 ", "active_cons": "\t1\n"}), Some(2), Some(1)),
+            ("zero_number", serde_json::json!({"max_connections": 0, "active_cons": 0}), Some(0), Some(0)),
+            ("zero_string", serde_json::json!({"max_connections": "0", "active_cons": "0"}), Some(0), Some(0)),
+            ("missing", serde_json::json!({}), None, None),
+            ("null", serde_json::json!({"max_connections": null, "active_cons": null}), None, None),
+            ("empty_string", serde_json::json!({"max_connections": "", "active_cons": "   "}), None, None),
+            ("negative_number", serde_json::json!({"max_connections": -1, "active_cons": -5}), None, None),
+            ("negative_string", serde_json::json!({"max_connections": "-1", "active_cons": "-5"}), None, None),
+            ("non_numeric", serde_json::json!({"max_connections": "abc", "active_cons": "+2"}), None, None),
+            (
+                "overflow_number",
+                serde_json::json!({"max_connections": 65_536_u64, "active_cons": 4_294_967_296_u64}),
+                None,
+                None,
+            ),
+            (
+                "overflow_string",
+                serde_json::json!({"max_connections": "65536", "active_cons": "4294967296"}),
+                None,
+                None,
+            ),
+            (
+                "huge_string",
+                serde_json::json!({"max_connections": "99999999999999999999999", "active_cons": "99999999999999999999999"}),
+                None,
+                None,
+            ),
+        ];
+
+        for (label, user_info, expected_max, expected_active) in cases {
+            let content = serde_json::json!({ "user_info": user_info });
+            let parsed = super::parse_xtream_login_info(&content);
+            assert_eq!(parsed.max_connections, *expected_max, "max_connections case {label}");
+            assert_eq!(parsed.active_connections, *expected_active, "active_connections case {label}");
+        }
     }
 }

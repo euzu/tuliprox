@@ -82,6 +82,7 @@ const NOTIFIABLE_KINDS: EventKindMask = EventKindMask::new()
     .with(EventKind::ProviderAccountStatus)
     .with(EventKind::ProviderAccountExpiring)
     .with(EventKind::ProviderAccountExpired)
+    .with(EventKind::ProviderAccountMismatch)
     .with(EventKind::ProviderFetchFailed)
     .with(EventKind::ProviderPoolExhausted)
     .with(EventKind::ProviderPriorityFallback)
@@ -303,6 +304,12 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
                 .with_severity(message.severity())
                 // Re-evaluated on every playlist refresh; without this an
                 // expiring account notifies on each one for three days.
+                .with_dedup_key(event.dedup_key())
+                .with_fields(event),
+        ),
+        EventMessage::ProviderAccountMismatch(event) => Some(
+            NotificationEvent::new(id, event.message.clone(), event.message.clone())
+                .with_severity(message.severity())
                 .with_dedup_key(event.dedup_key())
                 .with_fields(event),
         ),
@@ -552,10 +559,11 @@ mod tests {
         ActiveUserConnectionChange, AuthAuditEvent, AuthAuditOutcome, ConfigReloadFailure, ConfigType,
         ConnectionDenied, DiskAlert, DiskAlertLevel, EventKind, LibraryScanProgressEvent, LibraryScanSummary,
         LibraryScanSummaryStatus, MetadataUpdateFailure, MsgKind, NotificationDeadLetter, PlaylistUpdateProgressEvent,
-        PlaylistUpdateState, PlaylistUpdateSummary, ProviderAccountEvent, ProviderAccountState, ProviderFailureKind,
-        ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback, RecordingLifecycleMessage,
-        ScheduledTaskFailure, ServerLifecycleEvent, StreamProbeFailure, StreamProbeFailureReason, SystemInfo,
-        UserLifecycleEvent, UserLifecycleState, WatchChanges, WatchDisabled, WatchDisabledReason, WatchUnmatched,
+        PlaylistUpdateState, PlaylistUpdateSummary, ProviderAccountEvent, ProviderAccountInfoSource,
+        ProviderAccountMismatchEvent, ProviderAccountState, ProviderFailureKind, ProviderFetchFailure,
+        ProviderPoolExhausted, ProviderPriorityFallback, RecordingLifecycleMessage, ScheduledTaskFailure,
+        ServerLifecycleEvent, StreamProbeFailure, StreamProbeFailureReason, SystemInfo, UserLifecycleEvent,
+        UserLifecycleState, WatchChanges, WatchDisabled, WatchDisabledReason, WatchUnmatched,
     };
     use std::sync::Arc;
 
@@ -688,6 +696,14 @@ mod tests {
             provider_account(ProviderAccountState::StatusChanged),
             provider_account(ProviderAccountState::Expiring),
             provider_account(ProviderAccountState::Expired),
+            EventMessage::ProviderAccountMismatch(ProviderAccountMismatchEvent {
+                input_name: "i".to_string(),
+                account_name: "a".to_string(),
+                configured_max_connections: 5,
+                provider_max_connections: Some(2),
+                source: ProviderAccountInfoSource::PlaylistLogin,
+                message: "mismatch".to_string(),
+            }),
             user_lifecycle(UserLifecycleState::Created),
             user_lifecycle(UserLifecycleState::Updated),
             user_lifecycle(UserLifecycleState::Deleted),

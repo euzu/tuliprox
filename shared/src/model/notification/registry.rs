@@ -28,6 +28,7 @@ pub const RECORDING_FAILED: EventId = EventId::new("recording.failed");
 pub const PROVIDER_ACCOUNT_STATUS: EventId = EventId::new("provider.account.status_changed");
 pub const PROVIDER_ACCOUNT_EXPIRING: EventId = EventId::new("provider.account.expiring");
 pub const PROVIDER_ACCOUNT_EXPIRED: EventId = EventId::new("provider.account.expired");
+pub const PROVIDER_ACCOUNT_MISMATCH: EventId = EventId::new("provider.account.mismatch");
 pub const PROVIDER_FETCH_FAILED: EventId = EventId::new("provider.fetch.failed");
 pub const PROVIDER_POOL_EXHAUSTED: EventId = EventId::new("provider.pool.exhausted");
 pub const PROVIDER_PRIORITY_FALLBACK: EventId = EventId::new("provider.priority.fallback");
@@ -155,6 +156,11 @@ pub const ALL: &[EventDescriptor] = &[
             id: PROVIDER_ACCOUNT_EXPIRED,
             severity: Severity::Error,
             description: "A provider account has expired.",
+        },
+        EventDescriptor {
+            id: PROVIDER_ACCOUNT_MISMATCH,
+            severity: Severity::Warn,
+            description: "A provider account connection limit differs from configuration.",
         },
         EventDescriptor {
             id: PROVIDER_FETCH_FAILED,

@@ -30,6 +30,7 @@ reqwest = { workspace = true, features = ["default", "json", "stream", "rustls",
 serde_json.workspace = true
 thiserror.workspace = true
 lru.workspace = true
+parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time", "macros", "sync"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["io", "io-util"] }

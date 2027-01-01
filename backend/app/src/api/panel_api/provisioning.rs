@@ -208,7 +208,7 @@ pub(super) async fn try_renew_expired_account(
             )
             .await
             .ok()
-            .flatten();
+            .and_then(|info| info.exp_date);
         }
     }
     candidates.sort_by_key(|a| a.exp_date.unwrap_or(i64::MAX));
@@ -254,7 +254,7 @@ pub(super) async fn try_renew_expired_account(
                 )
                 .await
                 .ok()
-                .flatten();
+                .and_then(|info| info.exp_date);
 
                 if let Some(new_exp) = refreshed_exp.or(acct.exp_date) {
                     if is_batch {
@@ -457,7 +457,7 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
         panel_client_info(app_state, panel_cfg, &input_route, active_username.as_str(), active_password.as_str(), None)
             .await
             .ok()
-            .flatten();
+            .and_then(|info| info.exp_date);
     let exp_date = if credentials_changed { refreshed_exp_date } else { refreshed_exp_date.or(input.exp_date) };
 
     if is_batch {
@@ -579,8 +579,10 @@ pub(super) async fn try_create_new_account(
                 }
             }
 
-            let exp_date =
-                panel_client_info(app_state, panel_cfg, &input_route, &username, &password, None).await.ok().flatten();
+            let exp_date = panel_client_info(app_state, panel_cfg, &input_route, &username, &password, None)
+                .await
+                .ok()
+                .and_then(|info| info.exp_date);
 
             if !wait_for_panel_api_account_ready(
                 app_state,

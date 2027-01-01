@@ -18,7 +18,10 @@ use crate::{
     utils::request::download_text_content,
 };
 use axum::{
-    http::{header::IF_MATCH, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{
+        header::{CACHE_CONTROL, IF_MATCH},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
     response::IntoResponse,
     Router,
 };
@@ -30,7 +33,7 @@ use shared::{
         permission::{Permission, PermissionSet},
         resolve_scan_directory_names_lenient, ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto,
         ConfigType, EventMessage, InputFetchMethod, LibraryDirectoryInfoDto, PlansConfigDto, PlaylistUpdateScopeDto,
-        SourcesConfigDto, XtreamLoginRequest,
+        ProviderAccountInfoDto, SourcesConfigDto, XtreamLoginRequest,
     },
     utils::{
         parse_provider_scheme_url_parts, HEADER_CONFIG_API_PROXY_REVISION, HEADER_CONFIG_MAIN_REVISION,
@@ -2100,11 +2103,36 @@ async fn save_config_plans(
     StatusCode::OK.into_response()
 }
 
+async fn get_provider_account_info(
+    axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+) -> impl IntoResponse + Send {
+    let snapshot = app_state.provider_account_info.snapshot();
+    let entries: Vec<ProviderAccountInfoDto> = snapshot
+        .iter()
+        .map(|((input_name, account_name), record)| ProviderAccountInfoDto {
+            input_name: input_name.clone(),
+            account_name: account_name.clone(),
+            status: record.status,
+            exp_date: record.exp_date,
+            max_connections: record.max_connections,
+            active_connections: record.active_connections,
+            source: record.source,
+            observed_at: record.observed_at,
+            last_check_at: record.last_check_at,
+            last_check_error: record.last_check_error.clone(),
+        })
+        .collect();
+    let mut response = axum::Json(entries).into_response();
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
+}
+
 pub fn v1_api_config_register(router: Router<Arc<AppState>>) -> axum::Router<Arc<AppState>> {
     router
         .route("/config", axum::routing::get(config_unprotected))
         .route("/config/batchContent/{input_id}", axum::routing::get(config_batch_content))
         .route("/config/xtream/login-info", axum::routing::post(get_xtream_login_info))
+        .route("/config/provider-account-info", axum::routing::get(get_provider_account_info))
         .route("/config/main", axum::routing::post(save_config_main))
         .route("/config/sources", axum::routing::post(save_config_sources))
         .route(
@@ -2123,6 +2151,7 @@ pub fn v1_api_config_register_with_permissions(app_state: &Arc<AppState>) -> Rou
     let source_read = Router::new()
         .route("/config/batchContent/{input_id}", axum::routing::get(config_batch_content))
         .route("/config/xtream/login-info", axum::routing::post(get_xtream_login_info))
+        .route("/config/provider-account-info", axum::routing::get(get_provider_account_info))
         .layer(permission_layer!(app_state, Permission::SourceRead));
 
     let source_write = Router::new()
@@ -6350,5 +6379,168 @@ mod tests {
         assert!(text.contains("${env:REPAIR_BOT}"), "bot reference lost: {text}");
         assert!(!text.contains("repair-bot-token"), "resolved token written: {text}");
         std::env::remove_var("REPAIR_BOT");
+    }
+
+    /// Configures an Xtream input with one alias and stores one alias check observation for it.
+    fn seed_alias_observation(app: &crate::api::model::AppState) {
+        use shared::model::{ProviderAccountIdentity, ProviderAccountInfoSource, ProxyUserStatus};
+        use tuliprox_core::model::{ConfigInput, ConfigInputAlias, SourcesConfig};
+        use tuliprox_repository::ProviderAccountObservationCommit;
+
+        let alias = ConfigInputAlias {
+            id: 2,
+            name: Arc::from("backup_alias"),
+            url: "http://provider.example".to_string(),
+            username: Some("secret-user".to_string()),
+            password: Some("secret-pass".to_string()),
+            priority: 1,
+            max_connections: 3,
+            exp_date: Some(1_800_000_000),
+            enabled: true,
+            account_disabled_reason: None,
+            stalker: None,
+        };
+        let input = Arc::new(ConfigInput {
+            id: 1,
+            name: Arc::from("xtream_main"),
+            url: "http://provider.example".to_string(),
+            username: Some("root-user".to_string()),
+            password: Some("root-pass".to_string()),
+            max_connections: 2,
+            enabled: true,
+            aliases: Some(vec![alias]),
+            ..Default::default()
+        });
+        let sources = SourcesConfig { inputs: vec![input], ..Default::default() };
+        app.app_config.sources.store(Arc::new(sources));
+
+        let alias_identity =
+            ProviderAccountIdentity::new("http://provider.example", Some("secret-user"), Some("secret-pass"));
+        assert!(app
+            .provider_account_info
+            .mark_alias_check_attempt(
+                &app.app_config.sources,
+                "xtream_main",
+                "backup_alias",
+                alias_identity,
+                1_700_000_100
+            )
+            .unwrap());
+        let outcome = app
+            .provider_account_info
+            .commit_observation(
+                &app.app_config.sources,
+                Some("xtream_main"),
+                "backup_alias",
+                alias_identity,
+                ProviderAccountObservationCommit {
+                    status: Some(ProxyUserStatus::Active),
+                    exp_date: Some(1_800_000_500),
+                    max_connections: Some(1),
+                    active_connections: Some(1),
+                    source: ProviderAccountInfoSource::AliasCheck,
+                    observed_at: 1_700_000_200,
+                },
+            )
+            .unwrap();
+        assert!(outcome.committed);
+    }
+
+    async fn provider_account_info_request(
+        router: axum::Router,
+        method: &str,
+        token: &str,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri("/config/provider-account-info")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        router.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn provider_account_info_endpoint_returns_fields_without_credentials_or_head_side_effects() {
+        use crate::auth::create_jwt_web_user;
+        use axum::body::to_bytes;
+        use shared::model::{
+            ProviderAccountInfoDto, ProviderAccountInfoSource, ProxyUserStatus, UserId, WebAuthConfigDto,
+            WebUiConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let app = config_endpoint_app(temp.path(), CONFIG_ENDPOINT_SOURCE_YAML).await;
+
+        let web_ui_dto = WebUiConfigDto {
+            enabled: true,
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "tuliprox-test".to_string(),
+                secret: "test-secret-0123456789abcdef0123".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let web_ui: tuliprox_core::model::WebUiConfig = (&web_ui_dto).into();
+        let web_auth = web_ui.auth.as_ref().unwrap().clone();
+        let mut cfg = (*app.app_config.config.load_full()).clone();
+        cfg.web_ui = Some(web_ui);
+        app.app_config.config.store(Arc::new(cfg));
+
+        seed_alias_observation(&app);
+        let snapshot_before = app.provider_account_info.snapshot();
+
+        let source_token =
+            create_jwt_web_user(&web_auth, "reader", Permission::SourceRead.into(), 0, UserId::from("web:reader"))
+                .unwrap();
+        let playlist_token = create_jwt_web_user(
+            &web_auth,
+            "playlist",
+            Permission::PlaylistRead.into(),
+            0,
+            UserId::from("web:playlist"),
+        )
+        .unwrap();
+
+        let router = super::v1_api_config_register_with_permissions(&app).with_state(Arc::clone(&app));
+
+        let forbidden = provider_account_info_request(router.clone(), "GET", &playlist_token).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let head_resp = provider_account_info_request(router.clone(), "HEAD", &source_token).await;
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        let head_body = to_bytes(head_resp.into_body(), usize::MAX).await.unwrap();
+        assert!(head_body.is_empty());
+        assert_eq!(app.provider_account_info.snapshot(), snapshot_before);
+
+        let ok_resp = provider_account_info_request(router, "GET", &source_token).await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let bytes = to_bytes(ok_resp.into_body(), usize::MAX).await.unwrap();
+        let raw_json = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!raw_json.contains("identity_hash"));
+        assert!(!raw_json.contains("secret-user"));
+        assert!(!raw_json.contains("secret-pass"));
+        assert!(!raw_json.contains("root-pass"));
+
+        let parsed: Vec<ProviderAccountInfoDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let entry = &parsed[0];
+        assert_eq!(entry.input_name, "xtream_main");
+        assert_eq!(entry.account_name, "backup_alias");
+        assert_eq!(entry.status, Some(ProxyUserStatus::Active));
+        assert_eq!(entry.exp_date, Some(1_800_000_500));
+        assert_eq!(entry.max_connections, Some(1));
+        assert_eq!(entry.active_connections, Some(1));
+        assert_eq!(entry.source, Some(ProviderAccountInfoSource::AliasCheck));
+        assert_eq!(entry.observed_at, Some(1_700_000_200));
+        assert_eq!(entry.last_check_at, Some(1_700_000_100));
+        assert_eq!(entry.last_check_error, None);
     }
 }

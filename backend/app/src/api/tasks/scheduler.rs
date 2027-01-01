@@ -15,7 +15,7 @@ use cron::Schedule;
 use shared::{
     model::{
         EventMessage, JobSourceDto, JobSourceKind, JobState, ScheduleTaskType, ScheduledTaskFailure,
-        JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+        JOB_LANE_ALIAS_ACCOUNT_CHECK, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
     },
     utils::{interner_gc, interner_len},
 };
@@ -55,7 +55,9 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
         if let Some(schedules) = &config.schedules { schedules.clone() } else { vec![] };
     for schedule in schedules {
         let task_enabled = match schedule.task_type {
-            ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => true,
+            ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate | ScheduleTaskType::AliasAccountCheck => {
+                true
+            }
             ScheduleTaskType::LibraryScan => config.library.as_ref().is_some_and(|library| library.enabled),
             ScheduleTaskType::GeoIpUpdate => config
                 .reverse_proxy
@@ -110,7 +112,8 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
             ScheduleTaskType::LibraryScan
             | ScheduleTaskType::GeoIpUpdate
             | ScheduleTaskType::ImdbRatingsUpdate
-            | ScheduleTaskType::PluginTask => {
+            | ScheduleTaskType::PluginTask
+            | ScheduleTaskType::AliasAccountCheck => {
                 tokio::spawn(async move {
                     start_scheduler(expression.as_str(), task_type, plugin_task, app_state_clone, cancel_token).await;
                 });
@@ -210,6 +213,9 @@ async fn start_scheduler(
                             if let Some((plugin, task)) = &plugin_task {
                                 run_scheduled_plugin_task(&app_state, plugin, task, datetime.timestamp(), expression);
                             }
+                        }
+                        ScheduleTaskType::AliasAccountCheck => {
+                            run_alias_account_check(&app_state, expression);
                         }
                     }
                 }
@@ -353,6 +359,16 @@ fn run_imdb_ratings_update(app_state: &Arc<AppState>, schedule: &str) {
         ScheduleTaskType::ImdbRatingsUpdate,
         JOB_LANE_IMDB_RATINGS_UPDATE,
         SystemJobs::schedule_imdb_update,
+    );
+}
+
+fn run_alias_account_check(app_state: &Arc<AppState>, schedule: &str) {
+    run_scheduled_maintenance_job(
+        app_state,
+        schedule,
+        ScheduleTaskType::AliasAccountCheck,
+        JOB_LANE_ALIAS_ACCOUNT_CHECK,
+        SystemJobs::schedule_alias_account_check,
     );
 }
 

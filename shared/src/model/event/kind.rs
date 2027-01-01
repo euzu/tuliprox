@@ -89,6 +89,8 @@ pub enum EventKind {
     UserExpired,
     /// Appended last for the same reason.
     AccountExpirySummary,
+    /// Appended last so existing bit positions do not shift.
+    ProviderAccountMismatch,
 }
 
 impl EventKind {
@@ -96,7 +98,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -156,6 +158,7 @@ impl EventKind {
         Self::UserExpiring,
         Self::UserExpired,
         Self::AccountExpirySummary,
+        Self::ProviderAccountMismatch,
     ];
 
     /// This kind's bit position.
@@ -219,6 +222,7 @@ impl EventKind {
             | Self::ProviderAccountStatus
             | Self::ProviderAccountExpiring
             | Self::ProviderAccountExpired
+            | Self::ProviderAccountMismatch
             | Self::ProviderFetchFailed
             | Self::ProviderPoolExhausted
             | Self::ProviderPriorityFallback
@@ -364,6 +368,7 @@ impl EventKind {
             Self::UserExpiring => "user.expiring",
             Self::UserExpired => "user.expired",
             Self::AccountExpirySummary => "account.expiry.summary",
+            Self::ProviderAccountMismatch => "provider.account.mismatch",
         }
     }
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added: Xtream provider-reported `max_connections`, `active_cons`, `status`, and `exp_date` visibility across
+  playlist logins, `panel_api`, and an opt-in `AliasAccountCheck` schedule task (`options.alias_account_check`, default
+  off, at most one login per run and one per account per 24 h), with `provider.account.mismatch` notifications,
+  optional downward-only runtime connection clamping (`options.auto_lower_max_connections`), a
+  `GET /api/v1/config/provider-account-info` endpoint, and Web UI indicators in the playlist inputs table and source
+  editor.
 - Fixed: a live failover group member that answers with a short clip file instead of a live stream is skipped, and the
   length of the first member's body is no longer sent to the client, which stopped playback after a switch.
 - Fixed: human-readable byte sizes and kbps rates now promote to the next unit when two-decimal rounding reaches the unit

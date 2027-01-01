@@ -11,6 +11,10 @@ metrics.
 | `geoip_update`        | GeoIP database downloads | `system.read` / `system.write`     |
 | `imdb_ratings_update` | IMDb ratings downloads   | `system.read` / `system.write`     |
 | `plugin_task`         | Plugin task runs         | `system.read` / `system.write`     |
+| `alias_account_check` | Alias account checks     | `system.read` / `system.write`     |
+
+The `alias_account_check` lane runs the scheduled [alias account checks](config.md#task-types). It sends one login at a
+time, whatever `max_parallel` says.
 
 Every playlist update goes through `playlist_update`, whoever starts it:
 
@@ -53,6 +57,7 @@ jobs:
   imdb_ratings_update: {}
   plugin_task:
     max_parallel: 4       # the one lane whose default is not 1
+  alias_account_check: {}
 ```
 
 | Key                  | Type | Default | Range          | Description                                                                                                                                                                                                                                |

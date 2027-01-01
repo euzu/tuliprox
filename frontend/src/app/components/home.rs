@@ -19,7 +19,7 @@ use crate::{
         },
         context::{ConfigContext, FailoverGroupsNavigation, PlaylistContext, StatusContext},
     },
-    hooks::{use_server_status, use_service_context},
+    hooks::{use_server_status, use_service_context, Services},
     html_if,
     i18n::use_translation,
     model::{EventMessage, ViewType},
@@ -35,8 +35,8 @@ use log::error;
 use shared::{
     model::{
         permission::{Permission, PERM_ALL},
-        ApiProxyConfigDto, AppConfigDto, ConfigType, LibraryScanSummaryStatus, PlaylistUpdateState, StatusCheck,
-        SystemInfo,
+        ApiProxyConfigDto, AppConfigDto, ConfigType, LibraryScanSummaryStatus, PlaylistUpdateState,
+        ProviderAccountInfoDto, StatusCheck, SystemInfo,
     },
     utils::Internable,
 };
@@ -195,6 +195,13 @@ fn resolve_visible_home_view(
     }
 }
 
+fn refresh_provider_account_info(services: &Services) {
+    let config = Rc::clone(&services.config);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = config.get_provider_account_info().await;
+    });
+}
+
 #[component]
 pub fn Home() -> Html {
     let services = use_service_context();
@@ -202,6 +209,7 @@ pub fn Home() -> Html {
     let translate = use_translation();
     let config = use_state(|| None::<Rc<AppConfigDto>>);
     let api_proxy_config = use_state(|| None::<Rc<ApiProxyConfigDto>>);
+    let provider_account_info = use_state(|| None::<Rc<Vec<ProviderAccountInfoDto>>>);
     let status = use_state(|| None::<Rc<StatusCheck>>);
     let system_info = use_state(|| None::<Rc<SystemInfo>>);
     let view_visible = use_state(|| {
@@ -284,12 +292,21 @@ pub fn Home() -> Html {
                 EventMessage::PlaylistUpdate(update) => match update.state {
                     PlaylistUpdateState::Success => {
                         services_ctx_clone.toastr.success(translate_clone.t("MESSAGES.PLAYLIST_UPDATE.SUCCESS_FINISH"));
+                        if !setup_mode {
+                            refresh_provider_account_info(&services_ctx_clone);
+                        }
                     }
                     PlaylistUpdateState::Failure => {
                         services_ctx_clone.toastr.error(translate_clone.t("MESSAGES.PLAYLIST_UPDATE.FAIL_FINISH"));
+                        if !setup_mode {
+                            refresh_provider_account_info(&services_ctx_clone);
+                        }
                     }
                     PlaylistUpdateState::Partial => {
                         services_ctx_clone.toastr.warning(translate_clone.t("MESSAGES.PLAYLIST_UPDATE.PARTIAL_FINISH"));
+                        if !setup_mode {
+                            refresh_provider_account_info(&services_ctx_clone);
+                        }
                     }
                 },
                 EventMessage::LibraryScanProgress(progress) => match progress.summary.status {
@@ -340,6 +357,18 @@ pub fn Home() -> Html {
                 })
                 .await;
         });
+
+        let services_ctx = services.clone();
+        let provider_account_info_state = provider_account_info.clone();
+        let _ = use_future(|| async move {
+            services_ctx
+                .config
+                .provider_account_info_subscribe(&mut |info| {
+                    provider_account_info_state.set(info.clone());
+                    future::ready(())
+                })
+                .await;
+        });
     }
 
     {
@@ -359,6 +388,7 @@ pub fn Home() -> Html {
     let playlist_context = PlaylistContext {
         sources: sources.clone(),
         revision: config.as_ref().and_then(|cfg| services.config.playlist_scope_for(cfg)),
+        provider_account_info: (*provider_account_info).clone(),
     };
 
     // combine_views_stats_streams=true means embed streams in stats (no separate page), so show_streams_page = !combine_views_stats_streams.

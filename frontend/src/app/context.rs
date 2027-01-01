@@ -4,8 +4,8 @@ use crate::{
     utils::set_location_hash,
 };
 use shared::model::{
-    ApiProxyConfigDto, AppConfigDto, ConfigTargetDto, PlaylistRequest, ProxyUserCredentialsDto, SearchRequest,
-    StatusCheck, SystemInfo, TargetUserDto, UiPlaylistCategories,
+    ApiProxyConfigDto, AppConfigDto, ConfigTargetDto, PlaylistRequest, ProviderAccountInfoDto, ProxyUserCredentialsDto,
+    SearchRequest, StatusCheck, SystemInfo, TargetUserDto, UiPlaylistCategories,
 };
 use std::{cell::RefCell, rc::Rc};
 use yew::{Callback, UseStateHandle};
@@ -16,6 +16,7 @@ type SingleSource = (Vec<Rc<InputRow>>, Vec<Rc<ConfigTargetDto>>);
 pub struct PlaylistContext {
     pub sources: Rc<Option<Rc<Vec<SingleSource>>>>,
     pub revision: Option<String>,
+    pub provider_account_info: Option<Rc<Vec<ProviderAccountInfoDto>>>,
 }
 
 #[derive(Clone)]

@@ -10,6 +10,8 @@ pub struct ChipProps {
     pub label: String,
     #[prop_or(None)]
     pub class: Option<String>,
+    #[prop_or_default]
+    pub title: Option<String>,
     #[prop_or(false)]
     pub removable: bool,
     #[prop_or_else(Callback::noop)]
@@ -41,7 +43,7 @@ pub fn Chip(props: &ChipProps) -> Html {
     };
 
     html! {
-         <span class={classes!("tp__chip", props.class.clone())}>
+         <span class={classes!("tp__chip", props.class.clone())} title={props.title.clone()}>
             <span class="tp__chip__label">{ &props.label }</span>
            { remove_button }
         </span>

@@ -454,7 +454,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "list_jobs",
-        description: "The background job queue: per lane (playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task) the waiting jobs in start order with their position, the running jobs, recent history newest first, the lane settings and its metrics (counts, queue depth, wait/run avg and p95, success rate). Only lanes the caller may read are listed. Use the job id from update_playlists (its run id) with get_job to follow one job.",
+        description: "The background job queue: per lane (playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task, alias_account_check) the waiting jobs in start order with their position, the running jobs, recent history newest first, the lane settings and its metrics (counts, queue depth, wait/run avg and p95, success rate). Only lanes the caller may read are listed. Use the job id from update_playlists (its run id) with get_job to follow one job.",
         input_schema: NO_ARGUMENTS,
         method: McpToolMethod::Get,
         path: "/jobs",
@@ -468,7 +468,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     McpTool {
         name: "get_job",
         description: "One background job, waiting, running or recently finished: state (queued, running, succeeded, partial, failed, cancelled, expired), position while waiting, wait and run times, error and result. 404 for an unknown id or a lane the caller may not read.",
-        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task"],"description":"The job's lane."},"id":{"type":"string","description":"Job id; for a playlist update its run id."}},"required":["lane","id"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task","alias_account_check"],"description":"The job's lane."},"id":{"type":"string","description":"Job id; for a playlist update its run id."}},"required":["lane","id"],"additionalProperties":false}"#,
         method: McpToolMethod::Get,
         path: "/jobs/{lane}/{id}",
         kind: McpToolKind::Read,
@@ -481,7 +481,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     McpTool {
         name: "cancel_job",
         description: "Cancel a waiting background job, or ask a running one to stop. Answers the job as it is now: a waiting job comes back cancelled; a running one comes back with cancel_requested true and finishes later (follow it with get_job). 409 when the job already finished or cannot be stopped while it runs (library scans and GeoIP/IMDb downloads).",
-        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task"],"description":"The job's lane."},"id":{"type":"string","description":"Job id from list_jobs."}},"required":["lane","id"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task","alias_account_check"],"description":"The job's lane."},"id":{"type":"string","description":"Job id from list_jobs."}},"required":["lane","id"],"additionalProperties":false}"#,
         method: McpToolMethod::Delete,
         path: "/jobs/{lane}/{id}",
         kind: McpToolKind::Write,
@@ -494,7 +494,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     McpTool {
         name: "promote_job",
         description: "Move a waiting background job to the front of its lane's queue. Answers the job with its new position; 409 when it is not waiting.",
-        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task"],"description":"The job's lane."},"id":{"type":"string","description":"Job id from list_jobs."}},"required":["lane","id"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task","alias_account_check"],"description":"The job's lane."},"id":{"type":"string","description":"Job id from list_jobs."}},"required":["lane","id"],"additionalProperties":false}"#,
         method: McpToolMethod::Post,
         path: "/jobs/{lane}/{id}/promote",
         kind: McpToolKind::Write,
@@ -507,7 +507,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     McpTool {
         name: "pause_job_lane",
         description: "Pause one lane of the background job queue: running jobs finish, waiting and new ones stay queued until resume_job_lane. The pause survives a restart. list_jobs shows it as `paused`.",
-        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task"],"description":"The lane."}},"required":["lane"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task","alias_account_check"],"description":"The lane."}},"required":["lane"],"additionalProperties":false}"#,
         method: McpToolMethod::Post,
         path: "/jobs/{lane}/pause",
         kind: McpToolKind::Write,
@@ -520,7 +520,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     McpTool {
         name: "resume_job_lane",
         description: "Resume a paused lane of the background job queue; its waiting jobs start again.",
-        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task"],"description":"The lane."}},"required":["lane"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"lane":{"type":"string","enum":["playlist_update","library_scan","geoip_update","imdb_ratings_update","plugin_task","alias_account_check"],"description":"The lane."}},"required":["lane"],"additionalProperties":false}"#,
         method: McpToolMethod::Post,
         path: "/jobs/{lane}/resume",
         kind: McpToolKind::Write,

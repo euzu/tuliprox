@@ -4,4 +4,5 @@
 mod format;
 mod metadata_queue_view;
 
+pub use format::format_age_secs;
 pub use metadata_queue_view::MetadataQueueView;

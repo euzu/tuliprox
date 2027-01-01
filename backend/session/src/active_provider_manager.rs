@@ -62,9 +62,16 @@ pub struct ManagedProviderHandle {
     handle: Option<ProviderHandle>,
 }
 
+pub(crate) type ProviderAccountObservationHook = dyn Fn(&ActiveProviderManagerCore, &tuliprox_core::model::ProviderAccountObservation, &crate::EventManager)
+    + Send
+    + Sync;
+
 pub struct ActiveProviderManagerCore {
     // Serializes capacity transitions across counters, allocation indices and leases.
     capacity_transition: std::sync::Mutex<()>,
+    // Serializes lineup rebuilds so a slower one cannot install older sources over newer ones.
+    // Taken before `capacity_transition`, never while it is held.
+    config_update: parking_lot::Mutex<()>,
     is_shutting_down: AtomicBool,
     shutdown_token: CancellationToken,
     pub(crate) providers: ProviderLineupManager,
@@ -73,6 +80,7 @@ pub struct ActiveProviderManagerCore {
     next_allocation_id: AtomicU64,
     // Wakes the capacity waiters of a provider when one of its slots or leases is freed.
     capacity: ProviderCapacityNotifier,
+    pub(crate) account_info_hook: OnceLock<Arc<ProviderAccountObservationHook>>,
 }
 
 #[derive(Debug)]
@@ -95,6 +103,7 @@ pub struct ActiveProviderManager {
 mod tests;
 
 mod account_health;
+pub use account_health::commit_and_apply_provider_account_info;
 mod allocation;
 mod capacity;
 mod capacity_probe;

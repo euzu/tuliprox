@@ -772,6 +772,7 @@ mod tests {
             radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
             tv: Arc::new(crate::api::model::TvRegistry::new(4)),
             subsonic_users: crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None),
+            provider_account_info: Arc::new(tuliprox_repository::ProviderAccountInfoStore::in_memory()),
             auth: crate::api::model::AuthState::for_tests(),
             jobs: tuliprox_jobs::JobRegistry::new(),
             system_jobs: crate::api::model::SystemJobs::unavailable(),

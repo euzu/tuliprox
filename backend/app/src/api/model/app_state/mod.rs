@@ -115,6 +115,8 @@ pub struct AppState {
     pub tv: Arc<TvRegistry>,
     /// Per-user Subsonic state: stars, ratings, plays, playlists, queue, bookmarks.
     pub subsonic_users: Arc<SubsonicUserState>,
+    /// Persistent provider-reported account limits, status, and mismatch state.
+    pub provider_account_info: Arc<tuliprox_repository::ProviderAccountInfoStore>,
     pub auth: AuthState,
     pub playlist_updates: PlaylistUpdateControl,
     /// Every background job lane, for the jobs API.
@@ -217,6 +219,25 @@ impl AppState {
     pub fn should_use_manual_redirects(&self) -> bool { crate::model::should_use_manual_redirects(&self.app_config) }
 
     pub fn get_encrypt_secret(&self) -> [u8; 16] { self.app_config.get_encrypt_secret() }
+
+    pub fn record_provider_account_observation(
+        &self,
+        input_name: Option<&str>,
+        account_name: &str,
+        identity: shared::model::ProviderAccountIdentity,
+        observation: tuliprox_repository::ProviderAccountObservationCommit,
+    ) {
+        tuliprox_session::commit_and_apply_provider_account_info(
+            &self.provider_account_info,
+            &self.app_config,
+            &self.event_manager,
+            &self.active_provider,
+            input_name,
+            account_name,
+            identity,
+            observation,
+        );
+    }
 }
 
 #[derive(Clone)]

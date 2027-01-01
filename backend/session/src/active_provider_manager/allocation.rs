@@ -234,6 +234,7 @@ impl ActiveProviderManager {
         Self {
             core: Arc::new(ActiveProviderManagerCore {
                 capacity_transition: std::sync::Mutex::new(()),
+                config_update: parking_lot::Mutex::new(()),
                 is_shutting_down: AtomicBool::new(false),
                 shutdown_token: CancellationToken::new(),
                 providers: ProviderLineupManager::new(inputs, grace_period_options, event_manager),
@@ -241,6 +242,7 @@ impl ActiveProviderManager {
                 leases: std::sync::RwLock::new(ProviderLeaseTable::with_affinity_ttl(Self::get_affinity_ttl(cfg))),
                 next_allocation_id: AtomicU64::new(1),
                 capacity: ProviderCapacityNotifier::default(),
+                account_info_hook: OnceLock::new(),
             }),
             shared_stream_manager: OnceLock::new(),
         }
@@ -250,6 +252,41 @@ impl ActiveProviderManager {
     /// Only the first binding wins, so test or auxiliary managers cannot hijack the runtime one.
     pub fn bind_event_manager(&self, event_manager: &EventManager) {
         let _ = event_manager.account_provider.set(Arc::downgrade(&self.core));
+    }
+
+    /// Binds the persistent provider account info store and config so observations and lineup
+    /// updates share the same runtime limits.
+    pub fn bind_provider_account_info(
+        &self,
+        store: &Arc<tuliprox_repository::ProviderAccountInfoStore>,
+        app_config: &Arc<AppConfig>,
+    ) {
+        self.core.providers.set_provider_account_info(store.snapshot_handle());
+        let store_ref = Arc::clone(store);
+        let config_weak = Arc::downgrade(app_config);
+        let hook: Arc<super::ProviderAccountObservationHook> = Arc::new(move |core, observation, event_manager| {
+            let Some(source) = observation.source else { return };
+            let Some(app_config) = config_weak.upgrade() else { return };
+            super::commit_and_apply_provider_account_info(
+                &store_ref,
+                &app_config,
+                event_manager,
+                core,
+                None,
+                &observation.name,
+                observation.identity,
+                tuliprox_repository::ProviderAccountObservationCommit {
+                    status: observation.status,
+                    exp_date: observation.exp_date,
+                    max_connections: observation.max_connections,
+                    active_connections: observation.active_connections,
+                    source,
+                    observed_at: chrono::Utc::now().timestamp(),
+                },
+            );
+        });
+        let _ = self.core.account_info_hook.set(hook);
+        self.core.update_config(app_config);
     }
 
     /// Closes provider admission and releases all physical allocations and leases.
@@ -273,15 +310,28 @@ impl ActiveProviderManager {
         self.providers.reconcile_connections(HashMap::new());
     }
 
-    fn get_config_inputs(cfg: &AppConfig) -> Vec<Arc<ConfigInput>> {
+    fn get_config_inputs(cfg: &AppConfig) -> Vec<Arc<ConfigInput>> { ActiveProviderManagerCore::get_config_inputs(cfg) }
+
+    pub fn update_config(&self, cfg: &AppConfig) { self.core.update_config(cfg); }
+
+    pub fn reconcile_connections(&self) { self.core.reconcile_connections(); }
+
+    pub(super) fn prune_expired_leases(leases: &mut ProviderLeaseTable) { leases.prune(TokioInstant::now()); }
+}
+
+impl ActiveProviderManagerCore {
+    pub(super) fn get_config_inputs(cfg: &AppConfig) -> Vec<Arc<ConfigInput>> {
         cfg.sources.load().inputs.iter().filter(|i| i.enabled).map(Arc::clone).collect()
     }
 
     pub fn update_config(&self, cfg: &AppConfig) {
-        let grace_period_options = Self::get_grace_options(cfg);
+        let _update = self.config_update.lock();
+        let grace_period_options = cfg.config.load().get_grace_options();
         let inputs = Self::get_config_inputs(cfg);
         self.providers.update_config(inputs, &grace_period_options);
-        self.write_leases().set_affinity_ttl(Self::get_affinity_ttl(cfg));
+        self.write_leases().set_affinity_ttl(crate::provider_leases::ProviderAffinityTtl(
+            cfg.config.load().get_provider_affinity_ttl_secs(),
+        ));
         self.reconcile_connections();
     }
 
@@ -308,9 +358,9 @@ impl ActiveProviderManager {
 
         self.providers.reconcile_connections(counts);
     }
+}
 
-    pub(super) fn prune_expired_leases(leases: &mut ProviderLeaseTable) { leases.prune(TokioInstant::now()); }
-
+impl ActiveProviderManager {
     /// A provisional lease only pins its provider while its allocation is active.
     /// Once an unstarted request releases its slot, the next attempt may use another alias.
     pub fn should_reuse_playback_provider(&self, session_owner: &str, provider_name: &Arc<str>) -> bool {
@@ -997,6 +1047,11 @@ impl ActiveProviderManager {
     pub fn active_connections(&self) -> Option<HashMap<Arc<str>, usize>> { self.providers.active_connections() }
 
     pub fn is_exhausted(&self, provider_name: &Arc<str>) -> bool { self.providers.is_exhausted(provider_name) }
+
+    /// The connection limit the lineup enforces for an account, `0` meaning unlimited.
+    pub fn effective_max_connections(&self, provider_name: &Arc<str>) -> Option<usize> {
+        self.providers.provider_capacity(provider_name).map(|(_, max)| max)
+    }
 
     pub fn register_body_owner(&self, alloc_id: AllocationId) -> bool {
         let _transition = self.lock_capacity_transition();

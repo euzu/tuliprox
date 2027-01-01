@@ -52,6 +52,9 @@ fn invalidate_account(
                     identity: config.account_identity(),
                     status: Some(shared::model::ProxyUserStatus::Banned),
                     exp_date: None,
+                    max_connections: None,
+                    active_connections: None,
+                    source: None,
                 })
                 .is_some());
         }
@@ -794,6 +797,9 @@ async fn healthy_full_account_keeps_binding_and_cancelled_prepare_leaks_no_slot(
         identity: config.account_identity(),
         status: Some(shared::model::ProxyUserStatus::Banned),
         exp_date: None,
+        max_connections: None,
+        active_connections: None,
+        source: None,
     });
     let lock = Arc::clone(&session.read().await.origin_account_prepare_lock);
     let guard = lock.lock().await;
@@ -1126,6 +1132,9 @@ impl tuliprox_hls::api::HlsOriginAccountRuntime for BlockAccountBeforeAcquire {
                     identity: provider.account_identity(),
                     status: Some(shared::model::ProxyUserStatus::Banned),
                     exp_date: None,
+                    max_connections: None,
+                    active_connections: None,
+                    source: None,
                 });
             }
             Ok(prepared)

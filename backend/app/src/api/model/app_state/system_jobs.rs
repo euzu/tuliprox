@@ -18,8 +18,8 @@ use crate::{
     processing::{geoip::GeoIpUpdateError, imdb::ImdbUpdateError},
 };
 use shared::model::{
-    JobDto, JobSourceDto, JobState, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
-    JOB_LANE_PLUGIN_TASK,
+    JobDto, JobSourceDto, JobState, JOB_LANE_ALIAS_ACCOUNT_CHECK, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+    JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLUGIN_TASK,
 };
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
@@ -233,6 +233,30 @@ impl JobExecutor for ImdbRatingsUpdateExecutor {
     fn decode(&self, _value: serde_json::Value) -> Option<()> { Some(()) }
 }
 
+// ---------------------------------------------------------------------------
+// Alias account check
+// ---------------------------------------------------------------------------
+
+pub struct AliasAccountCheckExecutor(AppStateBinding);
+
+impl JobExecutor for AliasAccountCheckExecutor {
+    type Payload = ();
+
+    async fn run(&self, (): (), ctx: JobContext) -> JobOutcome {
+        let Some(app_state) = self.0.app_state().await else {
+            return JobOutcome::failed("The server is shutting down").without_retry();
+        };
+        ctx.report_progress("Checking alias provider account info");
+        crate::api::tasks::run_alias_account_check(&app_state, &ctx).await
+    }
+
+    fn retry_payload(&self, (): &()) -> Option<()> { None }
+
+    fn encode(&self, (): &()) -> Option<serde_json::Value> { Some(serde_json::Value::Null) }
+
+    fn decode(&self, _value: serde_json::Value) -> Option<()> { Some(()) }
+}
+
 /// Maps a finished `IMDb` job back to the result the synchronous endpoint answers with.
 pub fn imdb_job_result(job: Option<&JobDto>) -> Result<usize, ImdbUpdateError> {
     let Some(job) = job else {
@@ -346,6 +370,7 @@ pub struct SystemJobs {
     geoip_update: Option<JobLane<GeoIpUpdateExecutor>>,
     imdb_ratings_update: Option<JobLane<ImdbRatingsUpdateExecutor>>,
     plugin_task: Option<JobLane<PluginTaskExecutor>>,
+    alias_account_check: Option<JobLane<AliasAccountCheckExecutor>>,
 }
 
 fn closed() -> JobRejection {
@@ -476,6 +501,17 @@ impl SystemJobs {
                 )
                 .await,
             ),
+            alias_account_check: Some(
+                start_lane(
+                    JOB_LANE_ALIAS_ACCOUNT_CHECK,
+                    AliasAccountCheckExecutor(binding.clone()),
+                    settings(JOB_LANE_ALIAS_ACCOUNT_CHECK, &jobs.alias_account_check),
+                    &events,
+                    &store,
+                    paused,
+                )
+                .await,
+            ),
         }
     }
 
@@ -491,6 +527,9 @@ impl SystemJobs {
             registry.register(Arc::new(lane.clone()));
         }
         if let Some(lane) = &self.plugin_task {
+            registry.register(Arc::new(lane.clone()));
+        }
+        if let Some(lane) = &self.alias_account_check {
             registry.register(Arc::new(lane.clone()));
         }
     }
@@ -542,6 +581,14 @@ impl SystemJobs {
         self.imdb_ratings_update.as_ref().ok_or_else(closed)?.submit_and_wait(imdb_update_request(source))
     }
 
+    /// Queues a scheduled alias account check; concurrent calls fold into the active job.
+    pub fn schedule_alias_account_check(
+        &self,
+        source: JobSourceDto,
+    ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        self.alias_account_check.as_ref().ok_or_else(closed)?.submit_and_wait(alias_account_check_request(source))
+    }
+
     /// Queues a run of a plugin task.
     ///
     /// Every run of one task holds the same resource, so it never runs twice
@@ -587,9 +634,17 @@ impl SystemJobs {
             JOB_LANE_GEOIP_UPDATE => wait(self.geoip_update.as_ref(), id),
             JOB_LANE_IMDB_RATINGS_UPDATE => wait(self.imdb_ratings_update.as_ref(), id),
             JOB_LANE_PLUGIN_TASK => wait(self.plugin_task.as_ref(), id),
+            JOB_LANE_ALIAS_ACCOUNT_CHECK => wait(self.alias_account_check.as_ref(), id),
             _ => Box::pin(std::future::ready(None)),
         }
     }
+}
+
+fn alias_account_check_request(source: JobSourceDto) -> JobRequest<()> {
+    JobRequest::new((), source, "Alias account check")
+        .with_resources(JobResources::Exclusive)
+        .with_dedupe_key(JOB_LANE_ALIAS_ACCOUNT_CHECK)
+        .reusing_running()
 }
 
 fn geoip_update_request(source: JobSourceDto) -> JobRequest<()> {

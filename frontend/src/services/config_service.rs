@@ -13,7 +13,7 @@ use shared::{
     foundation::{get_filter, prepare_templates, MapperScript},
     model::{
         permission::Permission, ApiProxyConfigDto, AppConfigDto, ConfigDto, ConfigInputDto, IpCheckDto, LibraryStatus,
-        PlansConfigDto, SourcesConfigDto, TargetOutputDto, XtreamLoginInfo, XtreamLoginRequest,
+        PlansConfigDto, ProviderAccountInfoDto, SourcesConfigDto, TargetOutputDto, XtreamLoginInfo, XtreamLoginRequest,
     },
     utils::{
         concat_path, concat_path_leading_slash, HEADER_CONFIG_API_PROXY_REVISION, HEADER_CONFIG_MAIN_REVISION,
@@ -53,9 +53,11 @@ pub struct ConfigService {
     auth: Rc<AuthService>,
     pub server_config: RefCell<Option<Rc<AppConfigDto>>>,
     pub api_proxy_config: RefCell<Option<Rc<ApiProxyConfigDto>>>,
+    pub provider_account_info: RefCell<Option<Rc<Vec<ProviderAccountInfoDto>>>>,
     revisions: RefCell<ConfigRevisions>,
     config_channel: Mutable<Option<Rc<AppConfigDto>>>,
     api_proxy_config_channel: Mutable<Option<Rc<ApiProxyConfigDto>>>,
+    provider_account_info_channel: Mutable<Option<Rc<Vec<ProviderAccountInfoDto>>>>,
     fetch_lock: Mutex<()>,
     config_path: String,
     api_proxy_config_path: String,
@@ -64,6 +66,7 @@ pub struct ConfigService {
     ip_check_path: String,
     batch_input_content_path: String,
     xtream_login_info_path: String,
+    provider_account_info_path: String,
     geoip_path: String,
     library_path: String,
     setup_complete_path: String,
@@ -81,9 +84,11 @@ impl ConfigService {
             auth,
             server_config: RefCell::new(None),
             api_proxy_config: RefCell::new(None),
+            provider_account_info: RefCell::new(None),
             revisions: RefCell::new(ConfigRevisions::default()),
             config_channel: Mutable::new(None),
             api_proxy_config_channel: Mutable::new(None),
+            provider_account_info_channel: Mutable::new(None),
             fetch_lock: Mutex::new(()),
             config_path: config_path.clone(),
             api_proxy_config_path: api_config("apiproxy"),
@@ -91,6 +96,7 @@ impl ConfigService {
             sources_path: api_config("sources"),
             batch_input_content_path: api_config("batchContent"),
             xtream_login_info_path: api_config("xtream/login-info"),
+            provider_account_info_path: api_config("provider-account-info"),
             ip_check_path: api("ipinfo"),
             geoip_path: api("geoip/update"),
             library_path: api("library"),
@@ -115,6 +121,35 @@ impl ConfigService {
     {
         let fut = self.api_proxy_config_channel.signal_cloned().for_each(callback);
         fut.await;
+    }
+
+    pub async fn provider_account_info_subscribe<F, U>(&self, callback: &mut F)
+    where
+        U: Future<Output = ()>,
+        F: FnMut(Option<Rc<Vec<ProviderAccountInfoDto>>>) -> U,
+    {
+        let fut = self.provider_account_info_channel.signal_cloned().for_each(callback);
+        fut.await;
+    }
+
+    pub async fn get_provider_account_info(&self) -> Option<Rc<Vec<ProviderAccountInfoDto>>> {
+        if !self.auth.has_permission(Permission::SourceRead) {
+            self.provider_account_info.replace(None);
+            self.provider_account_info_channel.set(None);
+            return None;
+        }
+        let info = match request_get::<Vec<ProviderAccountInfoDto>>(&self.provider_account_info_path, None, None).await
+        {
+            Ok(list) => list.map(Rc::new),
+            Err(Error::Forbidden(_)) => None,
+            Err(err) => {
+                error!("{err}");
+                self.provider_account_info.borrow().clone()
+            }
+        };
+        self.provider_account_info.replace(info.clone());
+        self.provider_account_info_channel.set(info.clone());
+        info
     }
 
     pub async fn get_server_config(&self) -> (Option<Rc<AppConfigDto>>, Option<Rc<ApiProxyConfigDto>>) {
@@ -318,6 +353,7 @@ impl ConfigService {
         self.config_channel.set(config_result);
         self.api_proxy_config.replace(api_proxy_result.clone());
         self.api_proxy_config_channel.set(api_proxy_result);
+        let _ = self.get_provider_account_info().await;
     }
 
     pub async fn get_plans_config(&self) -> Option<Rc<PlansConfigDto>> {

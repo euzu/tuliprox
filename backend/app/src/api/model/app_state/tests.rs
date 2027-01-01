@@ -473,3 +473,177 @@ async fn imdb_config_change_detection() {
     assert!(changes.flags.contains(UpdateChangesFlags::Imdb));
     assert!(changes.flags.contains(UpdateChangesFlags::Scheduler));
 }
+
+#[tokio::test]
+async fn source_reload_prunes_provider_account_info_and_storage_dir_change_reopens_store() {
+    use crate::{api::model::update_app_state_sources, model::SourcesConfig};
+    use shared::model::{
+        ConfigInputAliasDto, ConfigInputDto, ProviderAccountIdentity, ProviderAccountInfoSource, ProxyUserStatus,
+        SourcesConfigDto,
+    };
+
+    let dir_a = tempfile::TempDir::new().unwrap();
+    let dir_b = tempfile::TempDir::new().unwrap();
+    let storage_a = dir_a.path().to_string_lossy().to_string();
+    let storage_b = dir_b.path().to_string_lossy().to_string();
+    let config_a = Config { storage_dir: storage_a.clone(), ..Config::default() };
+    let app_state = super::create_test_app_state(config_a);
+
+    let make_sources = |include_alias_b: bool| {
+        let mut aliases = vec![ConfigInputAliasDto {
+            name: "alias-a".into(),
+            url: "http://provider.test".to_string(),
+            username: Some("ua".to_string()),
+            password: Some("pa".to_string()),
+            max_connections: 2,
+            enabled: true,
+            ..Default::default()
+        }];
+        if include_alias_b {
+            aliases.push(ConfigInputAliasDto {
+                name: "alias-b".into(),
+                url: "http://provider.test".to_string(),
+                username: Some("ub".to_string()),
+                password: Some("pb".to_string()),
+                max_connections: 2,
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        let dto = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: "prov-a".into(),
+                url: "http://provider.test".to_string(),
+                username: Some("ur".to_string()),
+                password: Some("pr".to_string()),
+                max_connections: 5,
+                enabled: true,
+                aliases: Some(aliases),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        SourcesConfig::try_from(&dto).unwrap()
+    };
+
+    update_app_state_sources(&app_state, make_sources(true), None).await.unwrap();
+    let id_b = ProviderAccountIdentity::new("http://provider.test", Some("ub"), Some("pb"));
+    app_state.record_provider_account_observation(
+        Some("prov-a"),
+        "alias-b",
+        id_b,
+        crate::repository::ProviderAccountObservationCommit {
+            status: Some(ProxyUserStatus::Active),
+            exp_date: None,
+            max_connections: Some(2),
+            active_connections: Some(1),
+            source: ProviderAccountInfoSource::Panel,
+            observed_at: 100,
+        },
+    );
+    assert!(app_state.provider_account_info.get("prov-a", "alias-b").is_some());
+
+    // Reloading without alias-b prunes its persisted key.
+    update_app_state_sources(&app_state, make_sources(false), None).await.unwrap();
+    assert!(app_state.provider_account_info.get("prov-a", "alias-b").is_none());
+
+    // Record alias-a in storage_a, then switch storage_dir to storage_b and back.
+    let id_a = ProviderAccountIdentity::new("http://provider.test", Some("ua"), Some("pa"));
+    app_state.record_provider_account_observation(
+        Some("prov-a"),
+        "alias-a",
+        id_a,
+        crate::repository::ProviderAccountObservationCommit {
+            status: Some(ProxyUserStatus::Active),
+            exp_date: None,
+            max_connections: Some(1),
+            active_connections: None,
+            source: ProviderAccountInfoSource::PlaylistLogin,
+            observed_at: 200,
+        },
+    );
+    assert!(app_state.provider_account_info.get("prov-a", "alias-a").is_some());
+
+    let config_b = Config { storage_dir: storage_b, ..Config::default() };
+    app_state.set_config(config_b).await.unwrap();
+    assert!(app_state.provider_account_info.get("prov-a", "alias-a").is_none(), "new storage_dir opens empty store");
+
+    let config_a_again = Config { storage_dir: storage_a, ..Config::default() };
+    app_state.set_config(config_a_again).await.unwrap();
+    let restored = app_state.provider_account_info.get("prov-a", "alias-a").expect("restored from storage_a");
+    assert_eq!(restored.max_connections, Some(1));
+    assert_eq!(restored.source, Some(ProviderAccountInfoSource::PlaylistLogin));
+}
+
+#[tokio::test]
+async fn playlist_login_observation_emits_mismatch_once_and_lowers_active_provider_limit() {
+    use crate::{api::model::update_app_state_sources, model::SourcesConfig};
+    use shared::model::{
+        ConfigInputDto, ConfigInputOptionsDto, EventMessage, EventSink, ProviderAccountIdentity,
+        ProviderAccountInfoSource, ProviderAccountObservationPayload, ProxyUserStatus, SourcesConfigDto,
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Config::default() };
+    let app_state = super::create_test_app_state(config);
+
+    let dto = SourcesConfigDto {
+        inputs: vec![ConfigInputDto {
+            name: "prov-x".into(),
+            input_type: shared::model::InputType::Xtream,
+            url: "http://provider.test".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            max_connections: 5,
+            enabled: true,
+            options: Some(ConfigInputOptionsDto { auto_lower_max_connections: true, ..Default::default() }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let sources = SourcesConfig::try_from(&dto).unwrap();
+    update_app_state_sources(&app_state, sources, None).await.unwrap();
+
+    let mut events = app_state.event_manager.get_event_channel();
+    let identity = ProviderAccountIdentity::new("http://provider.test", Some("alice"), Some("secret"));
+
+    app_state.event_manager.observe_provider_account(ProviderAccountObservationPayload {
+        name: "prov-x".into(),
+        identity,
+        status: Some(ProxyUserStatus::Active),
+        exp_date: None,
+        max_connections: Some(2),
+        active_connections: Some(1),
+        source: ProviderAccountInfoSource::PlaylistLogin,
+    });
+
+    // Effective limit in active_provider dropped from 5 to 2 immediately.
+    let caps = app_state.active_provider.provider_capacities_for_input(&"prov-x".into());
+    assert_eq!(caps, vec![("prov-x".into(), 0, 2)]);
+
+    let mismatches: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|ev| match ev {
+            EventMessage::ProviderAccountMismatch(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0].configured_max_connections, 5);
+    assert_eq!(mismatches[0].provider_max_connections, Some(2));
+    assert_eq!(mismatches[0].source, ProviderAccountInfoSource::PlaylistLogin);
+
+    // Repeating identical observation emits no second mismatch notification.
+    app_state.event_manager.observe_provider_account(ProviderAccountObservationPayload {
+        name: "prov-x".into(),
+        identity,
+        status: Some(ProxyUserStatus::Active),
+        exp_date: None,
+        max_connections: Some(2),
+        active_connections: Some(2),
+        source: ProviderAccountInfoSource::PlaylistLogin,
+    });
+    let repeated: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|ev| matches!(ev, EventMessage::ProviderAccountMismatch(_)))
+        .collect();
+    assert_eq!(repeated, [] as [EventMessage; 0]);
+}

@@ -612,6 +612,7 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         | EventMessage::PlaylistWatchUnmatched(_)
         | EventMessage::RecordingLifecycle(_)
         | EventMessage::ProviderAccount(_)
+        | EventMessage::ProviderAccountMismatch(_)
         // Names provider accounts and users, for channels only.
         | EventMessage::AccountExpirySummary(_)
         | EventMessage::ProviderFetchFailed(_)
@@ -837,10 +838,10 @@ mod tests {
         LibraryScanProgressEvent, LibraryScanSummary, LibraryScanSummaryStatus, MetadataUpdateFailure, MsgKind,
         Permission, PlaylistUpdateProgressEvent, PlaylistUpdateRunId, PlaylistUpdateRunOrder, PlaylistUpdateState,
         PlaylistUpdateSummary, ProtocolHandler, ProtocolHandlerMemory, ProtocolMessage, ProviderAccountEvent,
-        ProviderAccountState, ProviderFailureKind, ProviderFetchFailure, ProviderPoolExhausted,
-        ProviderPriorityFallback, RecordingLifecycleMessage, RoleSet, UserId, UserRole, WatchChanges, WatchDisabled,
-        WatchDisabledReason, WatchUnmatched, CURRENT_PERMISSION_SCHEMA_VERSION, PERM_ALL, PROTOCOL_VERSION,
-        TOKEN_NO_AUTH,
+        ProviderAccountInfoSource, ProviderAccountMismatchEvent, ProviderAccountState, ProviderFailureKind,
+        ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback, RecordingLifecycleMessage, RoleSet,
+        UserId, UserRole, WatchChanges, WatchDisabled, WatchDisabledReason, WatchUnmatched,
+        CURRENT_PERMISSION_SCHEMA_VERSION, PERM_ALL, PROTOCOL_VERSION, TOKEN_NO_AUTH,
     };
     use std::sync::Arc;
     use tokio::sync::broadcast::error::RecvError;
@@ -876,7 +877,7 @@ mod tests {
         // every notification-only kind against `expected = true` and the
         // test failed on `DiskAlert` - it has been red since the lifecycle
         // events joined the bus.
-        const NOT_ON_THE_WIRE: [EventKind; 38] = [
+        const NOT_ON_THE_WIRE: [EventKind; 39] = [
             EventKind::ConnectionDenied,
             EventKind::PluginUpdateAvailable,
             EventKind::PluginUpdateApplied,
@@ -901,6 +902,7 @@ mod tests {
             EventKind::ProviderAccountStatus,
             EventKind::ProviderAccountExpiring,
             EventKind::ProviderAccountExpired,
+            EventKind::ProviderAccountMismatch,
             EventKind::AccountExpirySummary,
             EventKind::UserCreated,
             EventKind::UserUpdated,
@@ -1097,6 +1099,14 @@ mod tests {
             provider_account(ProviderAccountState::StatusChanged),
             provider_account(ProviderAccountState::Expiring),
             provider_account(ProviderAccountState::Expired),
+            EventMessage::ProviderAccountMismatch(ProviderAccountMismatchEvent {
+                input_name: "i".to_string(),
+                account_name: "a".to_string(),
+                configured_max_connections: 5,
+                provider_max_connections: Some(2),
+                source: ProviderAccountInfoSource::PlaylistLogin,
+                message: "mismatch".to_string(),
+            }),
             user_lifecycle(UserLifecycleState::Created),
             user_lifecycle(UserLifecycleState::Updated),
             user_lifecycle(UserLifecycleState::Deleted),
