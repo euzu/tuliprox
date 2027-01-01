@@ -788,9 +788,10 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                 if maintenance && !slow_may_return {
                     break;
                 }
-                // The slow member returns only after a new round over the others found none or all of
-                // them are in maintenance: a stuttering picture is better than none.
-                let returned = if slow_may_return && (maintenance || retried_others) {
+                // The slow member returns only after a new round over the others found none: a stuttering
+                // picture is better than none. Each return needs its own round, so a slow member that fails
+                // to open again is not retried without a pause and recovered members get their turn.
+                let returned = if slow_may_return && retried_others {
                     acquire_slow_member(
                         &ctx,
                         mode.clone(),
@@ -813,6 +814,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                     round_pause = (round_pause * 2).min(NO_CANDIDATE_RETRY_MAX_INTERVAL);
                     continue;
                 };
+                retried_others = false;
                 acquired
             }
             Err(_) => break,
