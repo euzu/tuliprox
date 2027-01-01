@@ -8,6 +8,7 @@ use std::{
 };
 use tuliprox_core::{model::StripConfig, utils::format_hls_duration_ms};
 use tuliprox_parser::hls::{
+    is_player_resolved_hls_uri,
     origin_manifest::{parse_attribute_list, HlsManifestWindowPolicy},
     rewrite_hls_url, strip_low_latency_hls_tag,
 };
@@ -196,7 +197,10 @@ fn rewrite_transient_fragment(
             let Some(line) = strip_low_latency_hls_tag(line) else {
                 continue;
             };
-            let rewritten_line = rewrite_context.rewrite_line(&line, checkpoint.encryption_state.encrypted_media());
+            let encrypted_media = checkpoint.encryption_state.encrypted_media();
+            let Some(rewritten_line) = rewrite_context.rewrite_line(&line, encrypted_media) else {
+                continue;
+            };
             rewritten_body.push_str(&rewritten_line);
             rewritten_body.push_str(line_ending);
         }
@@ -355,10 +359,11 @@ struct TransientResourceRewriteContext<'a> {
 }
 
 impl TransientResourceRewriteContext<'_> {
-    fn rewrite_line(&mut self, line: &str, encrypted_media: bool) -> String {
+    /// `None` drops a line that names a URI the proxy must not use.
+    fn rewrite_line(&mut self, line: &str, encrypted_media: bool) -> Option<String> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return line.to_string();
+            return Some(line.to_string());
         }
 
         if trimmed.starts_with("#EXT-X-KEY:") {
@@ -376,19 +381,27 @@ impl TransientResourceRewriteContext<'_> {
             return self.rewrite_uri_attribute(line, encrypted_media, TransientResourceKind::Other);
         }
         if trimmed.starts_with('#') {
-            return line.to_string();
+            return Some(line.to_string());
         }
 
-        self.rewrite_resource_uri(trimmed, encrypted_media, TransientResourceKind::Segment).0
+        self.rewrite_resource_uri(trimmed, encrypted_media, TransientResourceKind::Segment).map(|(uri, _)| uri)
     }
 
-    fn rewrite_uri_attribute(&mut self, line: &str, encrypted_media: bool, kind: TransientResourceKind) -> String {
+    fn rewrite_uri_attribute(
+        &mut self,
+        line: &str,
+        encrypted_media: bool,
+        kind: TransientResourceKind,
+    ) -> Option<String> {
         let Some(caps) = CONSTANTS.re_hls_uri.captures(line) else {
-            return line.to_string();
+            return Some(line.to_string());
         };
         let uri = &caps[1];
-        let (proxy_uri, _) = self.rewrite_resource_uri(uri, encrypted_media, kind);
-        CONSTANTS.re_hls_uri.replace(line, format!(r#"URI="{proxy_uri}""#)).to_string()
+        if is_player_resolved_hls_uri(uri) {
+            return Some(line.to_string());
+        }
+        let (proxy_uri, _) = self.rewrite_resource_uri(uri, encrypted_media, kind)?;
+        Some(CONSTANTS.re_hls_uri.replace(line, format!(r#"URI="{proxy_uri}""#)).to_string())
     }
 
     fn rewrite_resource_uri(
@@ -396,9 +409,9 @@ impl TransientResourceRewriteContext<'_> {
         uri: &str,
         encrypted_media: bool,
         kind: TransientResourceKind,
-    ) -> (String, TransientResourceId) {
+    ) -> Option<(String, TransientResourceId)> {
         // Resolve against the final fetched manifest URL, not the configured provider:// entry or pre-redirect URL.
-        let resolved_origin_uri = rewrite_hls_url(self.final_manifest_url, uri).into_owned();
+        let resolved_origin_uri = rewrite_hls_url(self.final_manifest_url, uri)?.into_owned();
         let extension = extension_for_resource(&resolved_origin_uri, kind);
         let mut resource = TransientResourceRef::new(
             kind,
@@ -418,13 +431,13 @@ impl TransientResourceRewriteContext<'_> {
                 *existing = resource.clone();
             })
             .or_insert(resource);
-        (
+        Some((
             format!(
                 "/hls/shared/live/{}/{}/r/{}.{}",
                 self.proxy_session_id.0, HLS_ACCESS_LEASE_ID_PLACEHOLDER, resource_id.0, extension
             ),
             resource_id,
-        )
+        ))
     }
 }
 
@@ -981,6 +994,21 @@ mod tests {
         assert_eq!(segment.resolved_origin_uri, segment_uri);
         assert_eq!(segment.id, expected_segment_id);
         assert!(result.body.contains(&format!("/r/{}.ts", expected_segment_id.0)));
+    }
+
+    #[test]
+    fn local_file_references_are_dropped_from_transient_manifests() {
+        let result = rewrite(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://drm.example.com\"\n#EXT-X-MAP:URI=\"file:///etc/passwd\"\n#EXTINF:4.0,\nfile:///etc/passwd\n#EXTINF:4.0,\nseg.ts\n",
+        );
+
+        let origin_uris: Vec<&str> = result.resources.iter().map(|r| r.resolved_origin_uri.as_str()).collect();
+        assert_eq!(origin_uris, ["http://origin.example.com/live/final/seg.ts"]);
+        let uri_lines = result.body.lines().filter(|line| line.contains("/r/")).count();
+        assert_eq!(uri_lines, 1);
+        assert!(!result.body.contains("file:"));
+        assert!(!result.body.contains("#EXT-X-MAP"));
+        assert!(result.body.contains("\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://drm.example.com\"\n"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::{is_managed_channel_available, ManagedChannelsEditor};
+mod clip_detection;
 mod collection_groups;
 mod common;
 mod library;
@@ -13,6 +14,7 @@ pub(crate) use tv_channel::TvChannelDialog;
 mod xtream;
 
 use self::{
+    clip_detection::ClipDetectionForm,
     common::{InputOptionsForm, OptionsKind},
     library::LibraryInputForm,
     m3u::M3uInputForm,
@@ -43,10 +45,11 @@ use crate::{
 use shared::{
     error::TuliproxError,
     model::{
-        AccountDisableReason, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
-        ConfigInputUpdateQualityDto, ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, FlussonicHlsCatchup,
-        InputFetchMethod, InputType, MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy,
-        PluginSummaryDto, ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
+        AccountDisableReason, ClipDetectionDto, ClipDetectionRuleDto, ConfigInputAliasDto, ConfigInputDto,
+        ConfigInputOptionsDto, ConfigInputStagedDto, ConfigInputUpdateQualityDto, ConfigProviderDto,
+        EpgSmartMatchConfigDto, EpgSourceDto, FlussonicHlsCatchup, InputFetchMethod, InputType,
+        MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy, PluginSummaryDto,
+        ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
     },
     utils::{Internable, BATCH_SCHEME_PREFIX},
 };
@@ -143,6 +146,7 @@ const LABEL_UPDATE_QUALITY: &str = "LABEL.UPDATE_QUALITY";
 const LABEL_CACHE_DURATION: &str = "LABEL.CACHE_DURATION";
 const LABEL_MAIN: &str = "LABEL.MAIN_CONFIG";
 const LABEL_OPTIONS: &str = "LABEL.OPTIONS";
+const LABEL_CLIP_DETECTION: &str = "LABEL.CLIP_DETECTION";
 const LABEL_EPG: &str = "LABEL.EPG";
 const LABEL_ALIAS: &str = "LABEL.ALIAS";
 const LABEL_MANAGED_CHANNELS: &str = "LABEL.MANAGED_CHANNELS";
@@ -323,6 +327,7 @@ enum InputFormPage {
     Main,
     Device,
     Options,
+    ClipDetection,
     Libraries,
     Epg,
     Alias,
@@ -334,6 +339,7 @@ impl InputFormPage {
     const MAIN: &str = "Main";
     const DEVICE: &str = "Device";
     const OPTIONS: &str = "Options";
+    const CLIP_DETECTION: &str = "ClipDetection";
     const LIBRARIES: &str = "Libraries";
     const EPG: &str = "Epg";
     const ALIAS: &str = "Alias";
@@ -349,6 +355,7 @@ impl FromStr for InputFormPage {
             Self::MAIN => Ok(InputFormPage::Main),
             Self::DEVICE => Ok(InputFormPage::Device),
             Self::OPTIONS => Ok(InputFormPage::Options),
+            Self::CLIP_DETECTION => Ok(InputFormPage::ClipDetection),
             Self::LIBRARIES => Ok(InputFormPage::Libraries),
             Self::EPG => Ok(InputFormPage::Epg),
             Self::ALIAS => Ok(InputFormPage::Alias),
@@ -368,6 +375,7 @@ impl Display for InputFormPage {
                 InputFormPage::Main => Self::MAIN,
                 InputFormPage::Device => Self::DEVICE,
                 InputFormPage::Options => Self::OPTIONS,
+                InputFormPage::ClipDetection => Self::CLIP_DETECTION,
                 InputFormPage::Libraries => Self::LIBRARIES,
                 InputFormPage::Epg => Self::EPG,
                 InputFormPage::Alias => Self::ALIAS,
@@ -384,6 +392,7 @@ impl Internable for InputFormPage {
             Self::Main => Self::MAIN,
             Self::Device => Self::DEVICE,
             Self::Options => Self::OPTIONS,
+            Self::ClipDetection => Self::CLIP_DETECTION,
             Self::Libraries => Self::LIBRARIES,
             Self::Epg => Self::EPG,
             Self::Alias => Self::ALIAS,
@@ -408,6 +417,7 @@ fn input_form_pages(input_type: shared::model::InputType) -> Vec<InputFormPage> 
     }
     if !library_like && !input_type.is_media_server() {
         pages.push(InputFormPage::Options);
+        pages.push(InputFormPage::ClipDetection);
     }
     if !library_like && !input_type.is_staged() && !input_type.is_media_server() {
         pages.extend([InputFormPage::Epg, InputFormPage::Provider]);
@@ -591,6 +601,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
     let epg_sources_state = use_state(Vec::<EpgSourceDto>::new);
     let aliases_state = use_state(Vec::<ConfigInputAliasDto>::new);
     let headers_state = use_state(HashMap::<String, String>::new);
+    let clip_rules_state = use_state(Vec::<ClipDetectionRuleDto>::new);
     let providers_state = use_state(Vec::<ConfigProviderDto>::new);
     let providers_dirty_state = use_state(|| false);
     let apply_error = use_state(|| None::<&'static str>);
@@ -614,6 +625,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let headers_state = headers_state.clone();
+        let clip_rules_state = clip_rules_state.clone();
         let providers_state = providers_state.clone();
         let providers_dirty_state = providers_dirty_state.clone();
         let stalker_config_state = stalker_config_state.clone();
@@ -647,6 +659,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
 
                 // Load aliases
                 aliases_state.set(input.aliases.clone().unwrap_or_default());
+                clip_rules_state.set(input.clip_detection.as_ref().map(|cfg| cfg.rules.clone()).unwrap_or_default());
 
                 providers_state.set(display_providers(input.provider.as_deref(), &global_providers));
                 providers_dirty_state.set(false);
@@ -661,6 +674,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 epg_sources_state.set(Vec::new());
                 epg_smart_match_state.set(None);
                 aliases_state.set(Vec::new());
+                clip_rules_state.set(Vec::new());
                 providers_state.set(Vec::new());
                 providers_dirty_state.set(false);
                 stalker_config_state.set(StalkerInputConfigDto::default());
@@ -1405,6 +1419,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let input_form_state = input_form_state.clone();
         let input_options_state = input_options_state.clone();
         let headers_state = headers_state.clone();
+        let clip_rules_state = clip_rules_state.clone();
         let epg_sources_state = epg_sources_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
@@ -1458,6 +1473,17 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
             // Handle Aliases
             let aliases = (*aliases_state).clone();
             input.aliases = if aliases.is_empty() { None } else { Some(aliases) };
+
+            let clip_rules = (*clip_rules_state).clone();
+            let clip_supported = !input.input_type.is_library()
+                && !input.input_type.is_music_radio()
+                && !input.input_type.is_tv_channel()
+                && !input.input_type.is_media_server();
+            input.clip_detection = if !clip_supported || clip_rules.is_empty() {
+                None
+            } else {
+                Some(ClipDetectionDto { rules: clip_rules })
+            };
 
             // Handle Providers
             if *providers_dirty_state {
@@ -1542,6 +1568,16 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                   <Panel value={InputFormPage::Options.intern()} active={view_visible.intern()}>
                    {render_options()}
                   </Panel>
+                  <Panel value={InputFormPage::ClipDetection.intern()} active={view_visible.intern()}>
+                   <ClipDetectionForm
+                       rules={(*clip_rules_state).clone()}
+                       allow_write={props.allow_write}
+                       on_change={{
+                           let clip_rules_state = clip_rules_state.clone();
+                           Callback::from(move |rules: Vec<ClipDetectionRuleDto>| clip_rules_state.set(rules))
+                       }}
+                   />
+                  </Panel>
                     </>
                 })}
                 { html_if!(!library_input && !staged_input && !media_server_input, {
@@ -1581,6 +1617,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         }
         if options_input {
             sections.push(section(InputFormPage::Options, LABEL_OPTIONS, "Options"));
+            sections.push(section(InputFormPage::ClipDetection, LABEL_CLIP_DETECTION, "Shield"));
         }
         if has_accounts {
             sections.push(section(InputFormPage::Epg, LABEL_EPG, "Epg"));
@@ -1618,6 +1655,25 @@ mod tests {
     fn media_server_libraries_page_round_trips() {
         assert_eq!(InputFormPage::from_str(InputFormPage::LIBRARIES).ok(), Some(InputFormPage::Libraries));
         assert_eq!(InputFormPage::Libraries.to_string(), InputFormPage::LIBRARIES);
+    }
+
+    #[test]
+    fn clip_detection_page_round_trips_and_follows_options_visibility() {
+        assert_eq!(InputFormPage::from_str(InputFormPage::CLIP_DETECTION).ok(), Some(InputFormPage::ClipDetection));
+        assert_eq!(InputFormPage::ClipDetection.to_string(), InputFormPage::CLIP_DETECTION);
+        for input_type in [InputType::Xtream, InputType::M3u, InputType::Stalker, InputType::Staged] {
+            assert!(input_form_pages(input_type).contains(&InputFormPage::ClipDetection));
+        }
+        for input_type in [
+            InputType::Library,
+            InputType::MusicLibrary,
+            InputType::MusicRadio,
+            InputType::TvChannel,
+            InputType::Emby,
+            InputType::Plex,
+        ] {
+            assert!(!input_form_pages(input_type).contains(&InputFormPage::ClipDetection));
+        }
     }
 
     #[test]

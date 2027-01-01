@@ -42,8 +42,8 @@ fn load_env_scalar(yaml: &str) -> Option<Value> {
 }
 
 /// Every key a DTO reads under another name: serde aliases and the old flat
-/// keys of `ConfigDto`, plus the aliases nested under it and under
-/// `SourcesConfigDto`. `ApiProxyConfigDto` and its nested DTOs have none.
+/// keys of `ConfigDto`, plus the aliases nested under it, `SourcesConfigDto`,
+/// and `PlansConfigDto`. `ApiProxyConfigDto` and its nested DTOs have none.
 /// A path names one object; `*` stands for one list entry. The reference of
 /// the old key moves to the new place when the value there did not change.
 pub(crate) const ENV_RENAMES: &[(&[&str], &[&str])] = &[
@@ -80,6 +80,7 @@ pub(crate) const ENV_RENAMES: &[(&[&str], &[&str])] = &[
         &["sources", "*", "targets", "*", "curation", "trakt", "api", "key"],
         &["sources", "*", "targets", "*", "curation", "trakt", "api", "api_key"],
     ),
+    (&["plans", "*", "trial", "duration"], &["plans", "*", "expiry"]),
 ];
 
 /// The reference text of a marked or unmarkable raw value, without the mark.
@@ -678,18 +679,28 @@ fn keep_renamed_references(
     renames: &[(&[&str], &[&str])],
 ) -> Vec<String> {
     let mut renamed_keys = Vec::new();
-    let Some(fields) = raw.as_object() else { return renamed_keys };
+    if !raw.is_object() {
+        return renamed_keys;
+    }
     for (from, to) in renames {
-        if from.len() != path.len() + 1 || to.len() <= path.len() || !path_matches(&from[..path.len()], path) {
+        let prefix_len = path.len();
+        if from.len() <= prefix_len
+            || to.len() <= prefix_len
+            || !path_matches(&from[..prefix_len], path)
+            || !path_matches(&to[..prefix_len], path)
+            || from[prefix_len] == to[prefix_len]
+            || from[prefix_len..].contains(&"*")
+            || to[prefix_len..].contains(&"*")
+        {
             continue;
         }
-        let from_key = from[path.len()];
-        let Some(raw_value) = fields.get(from_key) else { continue };
-        renamed_keys.push(from_key.to_string());
+        let from_relative: Vec<String> = from[prefix_len..].iter().map(std::string::ToString::to_string).collect();
+        let Some(raw_value) = get_path(raw, &from_relative) else { continue };
+        renamed_keys.push(from[prefix_len].to_string());
         if !has_env_reference(raw_value) {
             continue;
         }
-        let to_relative: Vec<String> = to[path.len()..].iter().map(std::string::ToString::to_string).collect();
+        let to_relative: Vec<String> = to[prefix_len..].iter().map(std::string::ToString::to_string).collect();
         if to_relative.is_empty() || get_path(raw, &to_relative).is_some() {
             continue;
         }

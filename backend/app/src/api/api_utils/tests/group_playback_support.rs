@@ -414,6 +414,22 @@ async fn spawn_tracked_origin(mode: FakeOriginMode) -> TrackedOrigin {
                     let _ = socket.write_all(bytes).await;
                     let _ = socket.shutdown().await;
                 }
+                FakeOriginMode::BodyWithHeaders { content_type, headers, bytes } => {
+                    let mut extra = String::new();
+                    for (name, value) in headers {
+                        extra.push_str(name);
+                        extra.push_str(": ");
+                        extra.push_str(value);
+                        extra.push_str("\r\n");
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(bytes).await;
+                    let _ = socket.shutdown().await;
+                }
                 FakeOriginMode::Hls => {
                     if request_str.contains(".ts") {
                         let bytes = ts_fixture();
@@ -589,6 +605,9 @@ impl GroupPlaybackEnv {
             aliases: Vec::new(),
             user_agent_stream_index_inputs: std::collections::HashSet::new(),
             shared_burst_secs: HashMap::new(),
+            clip_detection: HashMap::new(),
+            group_name: None,
+            member_groups: Vec::new(),
             stream_history: false,
         }
     }
@@ -934,6 +953,9 @@ pub(crate) struct GroupPlaybackEnvBuilder {
     aliases: Vec<(String, String)>,
     user_agent_stream_index_inputs: std::collections::HashSet<String>,
     shared_burst_secs: HashMap<String, u64>,
+    clip_detection: HashMap<String, tuliprox_core::model::ClipDetectionConfig>,
+    group_name: Option<String>,
+    member_groups: Vec<Option<String>>,
     stream_history: bool,
 }
 
@@ -978,6 +1000,22 @@ impl GroupPlaybackEnvBuilder {
     /// Sets the `shared_burst_secs` option of `input`.
     pub fn shared_burst_secs(mut self, input: &str, secs: u64) -> Self {
         self.shared_burst_secs.insert(input.to_string(), secs);
+        self
+    }
+
+    /// Sets the `clip_detection` rules of `input`.
+    pub fn clip_detection(mut self, input: &str, cfg: tuliprox_core::model::ClipDetectionConfig) -> Self {
+        self.clip_detection.insert(input.to_string(), cfg);
+        self
+    }
+
+    pub fn group_name(mut self, name: &str) -> Self {
+        self.group_name = Some(name.to_string());
+        self
+    }
+
+    pub fn with_member_groups(mut self, groups: &[Option<&str>]) -> Self {
+        self.member_groups = groups.iter().map(|group| group.map(str::to_string)).collect();
         self
     }
 
@@ -1214,6 +1252,7 @@ impl GroupPlaybackEnvBuilder {
                         options
                     })
                 },
+                clip_detection: self.clip_detection.get(input_name).cloned(),
                 ..ConfigInput::default()
             });
             config_inputs.push(input);
@@ -1396,7 +1435,7 @@ impl GroupPlaybackEnvBuilder {
                 input_stream_id: "101".intern(),
                 name: "ZDF HD".intern(),
                 title: "ZDF HD".intern(),
-                group: "General".intern(),
+                group: self.group_name.as_deref().unwrap_or("General").intern(),
                 url: rep_url.as_str().intern(),
                 input_name: Arc::from(representative_input.as_str()),
                 item_type: if self.hls { PlaylistItemType::LiveHls } else { PlaylistItemType::Live },
@@ -1503,7 +1542,7 @@ impl GroupPlaybackEnvBuilder {
                     input_stream_id: (idx + 1).to_string().intern(),
                     name: format!("ZDF HD ({input_name})").intern(),
                     title: "ZDF HD".intern(),
-                    group: "General".intern(),
+                    group: self.member_groups.get(idx).and_then(Clone::clone).as_deref().unwrap_or("General").intern(),
                     url: member_url.as_str().intern(),
                     input_name: Arc::from(input_name.as_str()),
                     item_type: if self.hls { PlaylistItemType::LiveHls } else { PlaylistItemType::Live },
@@ -1522,7 +1561,7 @@ impl GroupPlaybackEnvBuilder {
 
         let mut playlist = vec![shared::model::PlaylistGroup {
             id: 1,
-            title: "General".intern(),
+            title: self.group_name.as_deref().unwrap_or("General").intern(),
             channels,
             xtream_cluster: XtreamCluster::Live,
         }];

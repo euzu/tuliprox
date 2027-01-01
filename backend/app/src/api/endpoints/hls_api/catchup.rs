@@ -75,7 +75,16 @@ pub(super) fn resolve_leaked_hls_relative_origin(
     request_query: Option<&str>,
 ) -> Option<String> {
     let rel = relative_path.trim_start_matches('/');
-    if rel.is_empty() || rel.contains("://") || rel.split('/').any(|segment| matches!(segment, "." | "..")) {
+    // `\` counts as `/` in http URLs, so `\\host` would name a new host. An origin may decode an escaped
+    // separator and then resolve the dot segments around it.
+    let lower = rel.to_ascii_lowercase();
+    if rel.is_empty()
+        || rel.contains("://")
+        || rel.contains('\\')
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || rel.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
         return None;
     }
     // Only recover archive-style relative paths (BitTV/Flussonic DVR or date trees).
@@ -87,28 +96,26 @@ pub(super) fn resolve_leaked_hls_relative_origin(
 
     // If the session URL is already inside a DVR/date tree, strip back to the stream root
     // so sibling relative segments do not nest under the previous segment directory.
-    let joined = if rel.starts_with("dvr-") {
-        if let Some(idx) = session_path.find("/dvr-") {
-            let mut joined = parsed.clone();
-            joined.set_path(&format!("{}{}", &session_path[..=idx], rel));
-            joined.set_query(None);
-            joined.into()
-        } else {
-            parsed.join(rel).ok()?.into()
-        }
-    } else if let Some(idx) = session_path.find("/202") {
+    let tree_start = if rel.starts_with("dvr-") { session_path.find("/dvr-") } else { session_path.find("/202") };
+    let stream_root = &session_path[..=tree_start.or_else(|| session_path.rfind('/'))?];
+    let joined = if tree_start.is_some() {
         let mut joined = parsed.clone();
-        joined.set_path(&format!("{}/{}", &session_path[..idx], rel));
+        joined.set_path(&format!("{stream_root}{rel}"));
         joined.set_query(None);
-        joined.into()
+        joined
     } else {
-        parsed.join(rel).ok()?.into()
+        parsed.join(rel).ok()?
     };
+    // `http:/host` or ` //host` replace the authority, and dot segments such as `%2e%2e` or `.<TAB>.`
+    // pass the literal check above and climb out of the stream root.
+    if !crate::api::api_utils::is_same_origin(session_stream_url, &joined) || !joined.path().starts_with(stream_root) {
+        return None;
+    }
 
     if let Some(query) = request_query.filter(|q| !q.is_empty()) {
         Some(format!("{joined}?{query}"))
     } else {
-        Some(joined)
+        Some(joined.into())
     }
 }
 

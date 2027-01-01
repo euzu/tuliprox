@@ -21,7 +21,7 @@ use tuliprox_session::{
 
 /// Result of opening a provider stream.
 pub enum ProviderStreamOpen {
-    Stream(ProviderStreamFactoryResponse),
+    Stream(Box<ProviderStreamFactoryResponse>),
     /// A finite HLS resource keeps the upstream error status and its range and retry headers
     /// instead of receiving a fallback body.
     UpstreamStatus {
@@ -38,7 +38,13 @@ pub async fn create_provider_stream(
 ) -> Option<ProviderStreamOpen> {
     let mut open_guard = ProviderOpenGuard { token: stream_options.get_completion_token(), handed_off: false };
     match get_provider_stream(ctx, client, &stream_options).await {
-        Ok(Some(ProviderStreamFactoryResponse { stream: init_stream, info, provider_session_headers, .. })) => {
+        Ok(Some(ProviderStreamFactoryResponse {
+            stream: init_stream,
+            info,
+            provider_session_headers,
+            raw_response_headers,
+            ..
+        })) => {
             let continue_signal = stream_options.get_reconnect_flag_clone();
             if let Some((_headers, _status, _response_url, Some(custom_video_type))) = &info {
                 let reason = match custom_video_type {
@@ -52,13 +58,14 @@ pub async fn create_provider_stream(
                 if let Some(reason) = reason {
                     record_provider_open_failure(ctx, &stream_options, reason, None, None);
                 }
-                return Some(ProviderStreamOpen::Stream(ProviderStreamFactoryResponse {
+                return Some(ProviderStreamOpen::Stream(Box::new(ProviderStreamFactoryResponse {
                     stream: ClientStream::new(init_stream, continue_signal, None, stream_options.get_url_as_str())
                         .boxed(),
                     info,
                     provider_session_headers,
+                    raw_response_headers,
                     has_upstream_owner: false,
-                }));
+                })));
             }
             let handle_cancel = stream_options.get_cancel_token();
             let completion_token = stream_options.get_completion_token();
@@ -106,13 +113,14 @@ pub async fn create_provider_stream(
             )
             .boxed();
 
-            Some(ProviderStreamOpen::Stream(ProviderStreamFactoryResponse {
+            Some(ProviderStreamOpen::Stream(Box::new(ProviderStreamFactoryResponse {
                 stream: ClientStream::new(stream, continue_signal.clone(), None, stream_options.get_url_as_str())
                     .boxed(),
                 info,
                 provider_session_headers,
+                raw_response_headers,
                 has_upstream_owner: true,
-            }))
+            })))
         }
         Ok(None) => None,
         Err(failure) => {
@@ -138,12 +146,13 @@ pub async fn create_provider_stream(
                 &get_response_headers(stream_options.get_headers()),
                 StatusCode::OK,
             ) {
-                return Some(ProviderStreamOpen::Stream(ProviderStreamFactoryResponse {
+                return Some(ProviderStreamOpen::Stream(Box::new(ProviderStreamFactoryResponse {
                     stream: boxed_provider_stream,
                     info: response_info,
                     provider_session_headers: ProviderSessionHeaders::default(),
+                    raw_response_headers: None,
                     has_upstream_owner: false,
-                }));
+                })));
             }
             None
         }

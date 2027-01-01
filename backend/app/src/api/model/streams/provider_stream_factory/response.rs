@@ -19,7 +19,7 @@ use tuliprox_hls::api::HlsOriginContentCodingObjectKind;
 use tuliprox_hls::api::{
     extract_hls_provider_session_headers, log_hls_origin_content_coding, HlsOriginContentCodingSource,
 };
-use tuliprox_session::response_headers::provider_response_headers;
+use tuliprox_session::response_headers::{provider_response_headers, raw_provider_response_headers};
 use url::Url;
 
 #[cfg(test)]
@@ -36,6 +36,7 @@ pub(super) async fn prepare_provider_stream_response(
             range_requested: false,
             hls_content_coding_object_kind: matches!(mode, ProviderContentRepresentationMode::Identity)
                 .then_some(HlsOriginContentCodingObjectKind::Other),
+            collect_raw_headers: false,
         },
         Duration::from_secs(STREAM_IDLE_TIMEOUT),
     )
@@ -57,6 +58,7 @@ pub(super) async fn prepare_provider_stream_response_with_idle_timeout(
             range_requested: false,
             hls_content_coding_object_kind: matches!(mode, ProviderContentRepresentationMode::Identity)
                 .then_some(HlsOriginContentCodingObjectKind::Other),
+            collect_raw_headers: false,
         },
         idle_timeout,
     )
@@ -114,6 +116,7 @@ pub(super) async fn prepare_provider_stream_response_for_request(
             response_head_availability: stream_options.response_head_availability,
             range_requested: stream_options.was_range_requested(),
             hls_content_coding_object_kind: stream_options.hls_content_coding_object_kind,
+            collect_raw_headers: stream_options.flags.contains(ProviderStreamFactoryFlags::GroupMember),
         },
         Duration::from_secs(STREAM_IDLE_TIMEOUT),
     )
@@ -135,12 +138,15 @@ async fn prepare_provider_stream_response_with_context(
                 });
             }
             let headers = provider_response_headers(response.headers(), context.representation)?;
+            let raw_response_headers =
+                context.collect_raw_headers.then(|| raw_provider_response_headers(response.headers()));
             let response_info = Some((headers, response.status(), Some(response.url().clone()), None));
             let stream = response.bytes_stream().map_err(|error| StreamError::reqwest(&error)).boxed();
             Ok(ProviderStreamFactoryResponse {
                 stream,
                 info: response_info,
                 provider_session_headers,
+                raw_response_headers,
                 has_upstream_owner: false,
             })
         }
@@ -179,12 +185,15 @@ async fn prepare_provider_stream_response_with_context(
                 );
             }
             let headers = provider_response_headers(&decoded.headers, context.representation)?;
+            let raw_response_headers =
+                context.collect_raw_headers.then(|| raw_provider_response_headers(&decoded.headers));
             let response_info = Some((headers, decoded.status, Some(decoded.final_url), None));
             let stream = ReaderStream::new(decoded.body).map_err(|error| provider_decoded_body_error(&error)).boxed();
             Ok(ProviderStreamFactoryResponse {
                 stream,
                 info: response_info,
                 provider_session_headers,
+                raw_response_headers,
                 has_upstream_owner: false,
             })
         }

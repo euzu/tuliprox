@@ -123,9 +123,10 @@ async fn open_and_let_upstream_finish(
     )
     .await
     .expect("provider stream opens");
-    let ProviderStreamOpen::Stream(ProviderStreamFactoryResponse { stream, .. }) = open else {
+    let ProviderStreamOpen::Stream(boxed_response) = open else {
         panic!("expected a provider stream");
     };
+    let ProviderStreamFactoryResponse { stream, .. } = *boxed_response;
     // The consumer has not read yet; the upstream body ends and the owner task completes on its own.
     tokio::time::timeout(
         Duration::from_secs(2),

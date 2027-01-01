@@ -280,6 +280,7 @@ async fn should_pin_provider_for_session_skips_reservation_on_failure_custom_vid
         custom_reason: None,
         response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
         session_registration: None,
+        raw_response_headers: None,
     };
     assert!(
         should_pin_provider_for_session(&no_video_details, &app_state, PlaylistItemType::Catchup),
@@ -305,6 +306,7 @@ async fn should_pin_provider_for_session_skips_reservation_on_failure_custom_vid
         custom_reason: None,
         response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
         session_registration: None,
+        raw_response_headers: None,
     };
     assert!(
         should_pin_provider_for_session(&provisioning_details, &app_state, PlaylistItemType::Catchup),
@@ -337,6 +339,7 @@ async fn should_pin_provider_for_session_skips_reservation_on_failure_custom_vid
             custom_reason: None,
             response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
             session_registration: None,
+            raw_response_headers: None,
         };
         assert!(
             !should_pin_provider_for_session(&failure_details, &app_state, PlaylistItemType::Catchup),

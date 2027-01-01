@@ -192,17 +192,19 @@ async fn save_config_api_proxy_user(
                 .into_response();
         }
     }
-    // Trial plans: new users without an explicit expiry get the trial window.
+    // Apply plan expiry and status on user creation when the user does not supply them.
     if !is_update {
         if let Some(plan) = credential.plan.as_ref().and_then(|name| api_proxy.plans.iter().find(|p| p.name == *name)) {
-            if let Some(trial_secs) = plan.t_trial_duration_secs {
-                if credential.exp_date.is_none() {
-                    let expires =
-                        chrono::Utc::now().timestamp().saturating_add(i64::try_from(trial_secs).unwrap_or(i64::MAX));
+            if credential.exp_date.is_none() {
+                if let Some(expires) =
+                    plan.t_expiry_duration.and_then(|duration| duration.expiry_from(chrono::Utc::now().timestamp()))
+                {
                     credential.exp_date = Some(expires);
                 }
-                if credential.status.is_none() {
-                    credential.status = Some(shared::model::ProxyUserStatus::Trial);
+            }
+            if credential.status.is_none() {
+                if let Some(status) = plan.status {
+                    credential.status = Some(status);
                 }
             }
         }
@@ -2234,6 +2236,117 @@ mod tests {
         assert_eq!(put_user_target(router, &writer, "third", &same_target).await?, StatusCode::OK);
         assert!(!prog_path.exists());
         assert_eq!(list_teams(&teams_path, locks).await?.len(), 1, "the teams stay over every move");
+        Ok(())
+    }
+
+    async fn post_create_user(
+        router: &Router,
+        writer: &str,
+        username: &str,
+        password: &str,
+        plan: &str,
+        status: Option<shared::model::ProxyUserStatus>,
+    ) -> Result<StatusCode, Box<dyn std::error::Error>> {
+        let dto = shared::model::ProxyUserCredentialsDto {
+            username: username.to_string(),
+            password: password.to_string(),
+            plan: Some(plan.to_string()),
+            status,
+            ui_enabled: true,
+            ..Default::default()
+        };
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/user/main")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&dto)?))?,
+            )
+            .await?;
+        Ok(response.status())
+    }
+
+    #[tokio::test]
+    async fn create_user_on_expiry_and_status_plans_applies_plan_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (app_state, writer) = bob_delete_test_state(&dir, "plan-expiry-test", false)?;
+        let timed_no_status_dto = shared::model::UserPlanDto {
+            name: "month_no_status".to_string(),
+            expiry: Some("1M".to_string()),
+            ..Default::default()
+        };
+        let timed_trial_dto = shared::model::UserPlanDto {
+            name: "trial_week".to_string(),
+            expiry: Some("7d".to_string()),
+            status: Some(shared::model::ProxyUserStatus::Trial),
+            ..Default::default()
+        };
+        let unlimited_active_dto = shared::model::UserPlanDto {
+            name: "forever".to_string(),
+            expiry: Some("unlimited".to_string()),
+            status: Some(shared::model::ProxyUserStatus::Active),
+            ..Default::default()
+        };
+        let mut api_proxy = (*app_state.app_config.api_proxy.load_full().expect("api proxy")).clone();
+        api_proxy.set_plans(vec![
+            Arc::new(tuliprox_core::model::UserPlan::from(&timed_no_status_dto)),
+            Arc::new(tuliprox_core::model::UserPlan::from(&timed_trial_dto)),
+            Arc::new(tuliprox_core::model::UserPlan::from(&unlimited_active_dto)),
+        ]);
+        app_state.app_config.set_api_proxy(api_proxy)?;
+
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+
+        let before = chrono::Utc::now().timestamp();
+        assert_eq!(
+            post_create_user(&router, &writer, "timed_plain_user", "pass1", "month_no_status", None).await?,
+            StatusCode::OK
+        );
+        let after = chrono::Utc::now().timestamp();
+        assert_eq!(
+            post_create_user(&router, &writer, "trial_user", "pass2", "trial_week", None).await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_create_user(&router, &writer, "unlimited_user", "pass3", "forever", None).await?,
+            StatusCode::OK
+        );
+        // Explicit user status wins over plan.status.
+        assert_eq!(
+            post_create_user(
+                &router,
+                &writer,
+                "override_user",
+                "pass4",
+                "trial_week",
+                Some(shared::model::ProxyUserStatus::Active),
+            )
+            .await?,
+            StatusCode::OK
+        );
+
+        let live = app_state.app_config.api_proxy.load_full().expect("live api proxy");
+        let timed_plain = live.get_user_credentials("timed_plain_user").expect("timed plain user saved");
+        let duration = timed_no_status_dto.parsed_expiry().expect("expiry").expect("valid");
+        let min_exp = duration.expiry_from(before).expect("min exp");
+        let max_exp = duration.expiry_from(after).expect("max exp");
+        let actual_exp = timed_plain.exp_date.expect("timed exp_date");
+        assert!(actual_exp >= min_exp && actual_exp <= max_exp, "exp {actual_exp} not in [{min_exp}, {max_exp}]");
+        assert_eq!(timed_plain.status, None, "timed plan without plan.status must not set Trial");
+
+        let trial_user = live.get_user_credentials("trial_user").expect("trial user saved");
+        assert!(trial_user.exp_date.is_some());
+        assert_eq!(trial_user.status, Some(shared::model::ProxyUserStatus::Trial));
+
+        let unlimited_user = live.get_user_credentials("unlimited_user").expect("unlimited user saved");
+        assert_eq!(unlimited_user.exp_date, None);
+        assert_eq!(unlimited_user.status, Some(shared::model::ProxyUserStatus::Active));
+
+        let override_user = live.get_user_credentials("override_user").expect("override user saved");
+        assert_eq!(override_user.status, Some(shared::model::ProxyUserStatus::Active));
         Ok(())
     }
 }

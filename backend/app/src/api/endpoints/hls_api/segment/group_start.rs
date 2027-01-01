@@ -13,7 +13,7 @@ use crate::{
     },
     auth::Fingerprint,
     model::{ConfigInput, ConfigTarget, InputSource, ProviderConfig},
-    processing::parser::hls::{classify_hls_playlist, HlsPlaylistKind},
+    processing::parser::hls::{classify_hls_playlist, rewrite_hls_url, HlsPlaylistKind},
 };
 use axum::http::{header, HeaderMap, HeaderValue};
 use shared::model::{ConnectFailureReason, FailureStage, StreamChannel};
@@ -405,7 +405,8 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
             HlsPlaylistKind::Master => {
                 let first_variant_ref = master_playlist_first_variant_uri(&content).ok_or(FailureClass::Stream)?;
                 let base = Url::parse(&response_url).map_err(|_| FailureClass::Stream)?;
-                let variant_url = base.join(first_variant_ref).map_err(|_| FailureClass::Stream)?.to_string();
+                let variant_url =
+                    rewrite_hls_url(&response_url, first_variant_ref).ok_or(FailureClass::Stream)?.into_owned();
 
                 let mut variant_source = InputSource::for_request_url_for_account_in(
                     input,

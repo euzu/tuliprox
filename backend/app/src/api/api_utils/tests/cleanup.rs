@@ -1370,6 +1370,7 @@ async fn test_channel_unavailable_fallback_does_not_register_body_owner_or_leak_
         stream: channel_unavail_stream.unwrap(),
         info,
         provider_session_headers: tuliprox_session::ProviderSessionHeaders::default(),
+        raw_response_headers: None,
         has_upstream_owner: false,
     };
 

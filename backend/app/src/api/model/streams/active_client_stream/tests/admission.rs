@@ -859,6 +859,7 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
         custom_reason: None,
         response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
         session_registration: None,
+        raw_response_headers: None,
     };
 
     let (flag, grace_task) = stream_grace_period(GracePeriodParams {
@@ -1115,6 +1116,7 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
         custom_reason: None,
         response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
         session_registration: None,
+        raw_response_headers: None,
     };
 
     let (flag, grace_task) = stream_grace_period(GracePeriodParams {

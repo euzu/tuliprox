@@ -217,6 +217,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_deferr
         custom_reason: None,
         response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
         session_registration: None,
+        raw_response_headers: None,
     }
 }
 

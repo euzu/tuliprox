@@ -3,9 +3,10 @@ use log::{debug, error};
 use shared::{
     foundation::{get_filter, Filter},
     model::{
-        ApiProxyConfigDto, ApiProxyServerInfoDto, ClusterFlags, PlayerFeaturesDto, ProxyType, TargetUserDto,
-        UserPlanDto, UserPlanTrialDto,
+        ApiProxyConfigDto, ApiProxyServerInfoDto, ClusterFlags, PlayerFeaturesDto, ProxyType, ProxyUserStatus,
+        TargetUserDto, UserPlanDto,
     },
+    utils::{parse_plan_duration, PlanDuration},
 };
 use std::{cmp::PartialEq, collections::HashMap, sync::Arc};
 
@@ -75,11 +76,12 @@ pub struct UserPlan {
     pub max_connections: u32,
     pub soft_connections: u16,
     pub filter: Option<String>,
-    pub trial: Option<UserPlanTrialDto>,
+    pub expiry: Option<String>,
+    pub status: Option<ProxyUserStatus>,
     pub comment: Option<String>,
     pub player_features: Option<PlayerFeaturesDto>,
     pub t_filter: Option<Arc<Filter>>,
-    pub t_trial_duration_secs: Option<u64>,
+    pub t_expiry_duration: Option<PlanDuration>,
 }
 
 macros::from_impl!(UserPlan);
@@ -94,6 +96,14 @@ impl From<&UserPlanDto> for UserPlan {
                 None
             }
         });
+        let expiry = dto.expiry.clone().or_else(|| dto.trial.as_ref().map(|trial| trial.duration.clone()));
+        let t_expiry_duration = expiry.as_deref().and_then(|raw| match parse_plan_duration(raw) {
+            Ok(duration) => Some(duration),
+            Err(err) => {
+                error!("Invalid expiry duration '{raw}' in user plan {}: {err}", dto.name);
+                None
+            }
+        });
         Self {
             name: dto.name.clone(),
             output_clusters: dto.output_clusters,
@@ -101,11 +111,12 @@ impl From<&UserPlanDto> for UserPlan {
             max_connections: dto.max_connections,
             soft_connections: dto.soft_connections,
             filter: dto.filter.clone(),
-            trial: dto.trial.clone(),
+            expiry,
+            status: dto.status,
             comment: dto.comment.clone(),
             player_features: dto.player_features.clone(),
             t_filter,
-            t_trial_duration_secs: dto.trial.as_ref().and_then(UserPlanTrialDto::duration_secs),
+            t_expiry_duration,
         }
     }
 }
@@ -119,7 +130,9 @@ impl From<&UserPlan> for UserPlanDto {
             max_connections: instance.max_connections,
             soft_connections: instance.soft_connections,
             filter: instance.filter.clone(),
-            trial: instance.trial.clone(),
+            expiry: instance.expiry.clone(),
+            status: instance.status,
+            trial: None,
             comment: instance.comment.clone(),
             player_features: instance.player_features.clone(),
         }
@@ -261,8 +274,14 @@ impl ApiProxyConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::ApiProxyConfig;
-    use shared::model::{ApiProxyConfigDto, PatternTemplate, ProxyUserCredentialsDto, TargetUserDto, TemplateValue};
+    use super::{ApiProxyConfig, UserPlan};
+    use shared::{
+        model::{
+            ApiProxyConfigDto, PatternTemplate, ProxyUserCredentialsDto, ProxyUserStatus, TargetUserDto, TemplateValue,
+            UserPlanDto,
+        },
+        utils::PlanDuration,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -299,5 +318,35 @@ mod tests {
             reloaded.user[0].credentials[0].t_filter.as_ref().map(ToString::to_string).as_deref(),
             Some(r#"Group = "News""#)
         );
+    }
+
+    #[test]
+    fn user_plan_parses_expiry_duration_variants_and_status() {
+        let timed = UserPlan::from(&UserPlanDto {
+            name: "timed".to_owned(),
+            expiry: Some("1y 2M 30m".to_owned()),
+            status: Some(ProxyUserStatus::Trial),
+            ..Default::default()
+        });
+        assert_eq!(
+            timed.t_expiry_duration,
+            Some(PlanDuration::Span { years: 1, months: 2, weeks: 0, days: 0, hours: 0, minutes: 30 })
+        );
+        assert_eq!(timed.status, Some(ProxyUserStatus::Trial));
+
+        let unlimited = UserPlan::from(&UserPlanDto {
+            name: "unlimited".to_owned(),
+            expiry: Some("UNLIMITED".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(unlimited.t_expiry_duration, Some(PlanDuration::Unlimited));
+        assert_eq!(unlimited.status, None);
+
+        let invalid = UserPlan::from(&UserPlanDto {
+            name: "invalid".to_owned(),
+            expiry: Some("60s".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(invalid.t_expiry_duration, None);
     }
 }

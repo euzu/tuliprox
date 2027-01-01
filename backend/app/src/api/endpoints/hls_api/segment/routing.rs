@@ -644,7 +644,8 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
                 fallback_connection_kind,
                 Some(&session.token),
                 Some(request_class),
-                false,
+                // The URL comes from a playlist; only library files may be read.
+                true,
             )
             .await
             .into_response();

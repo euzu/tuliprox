@@ -53,12 +53,25 @@ async fn switches_member_on_upstream_eof_without_client_reconnect() {
     assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
 }
 
+fn clip_ts_max_64mb_config() -> tuliprox_core::model::ClipDetectionConfig {
+    tuliprox_core::model::ClipDetectionConfig {
+        rules: vec![tuliprox_core::model::ClipDetectionRule {
+            filter: None,
+            conditions: vec![
+                tuliprox_core::model::ClipCondition::ContentLength { min: None, max: Some(64 * 1024 * 1024) },
+                tuliprox_core::model::ClipCondition::Payload(shared::model::ClipPayload::Ts),
+            ],
+        }],
+    }
+}
+
 #[tokio::test]
 async fn a_live_member_answered_with_a_clip_file_is_skipped_before_the_client_gets_data() {
     for shared in [false, true] {
         let clip = FakeOriginMode::Body { content_type: "video/mp2t".to_string(), bytes: member_ts(SOLIS_PID, 40) };
         let builder = GroupPlaybackEnv::builder(&["solis", "korath"])
             .with_qos("solis", 1, 95)
+            .clip_detection("solis", clip_ts_max_64mb_config())
             .origin_mode("solis", clip)
             .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)));
         let env = if shared { builder.share_ts() } else { builder }.build().await;
@@ -70,6 +83,164 @@ async fn a_live_member_answered_with_a_clip_file_is_skipped_before_the_client_ge
         assert!(!ended && has_pid(&body, KORATH_PID) && !has_pid(&body, SOLIS_PID));
         assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
     }
+}
+
+#[tokio::test]
+async fn a_live_member_with_content_length_is_not_failed_without_clip_rules() {
+    let body = FakeOriginMode::Body { content_type: "video/mp2t".to_string(), bytes: member_ts(SOLIS_PID, 40) };
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .origin_mode("solis", body)
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    disable_burst(&env);
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key(axum::http::header::CONTENT_LENGTH));
+    let (body, _ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, SOLIS_PID)).await;
+    assert!(has_pid(&body, SOLIS_PID), "member without clip rules must not be failed at open");
+    assert_eq!(env.origin_hits("solis"), 1);
+    assert_eq!(env.origin_hits("korath"), 0);
+}
+
+#[tokio::test]
+async fn mixed_input_failover_group_applies_active_members_clip_rules() {
+    let clip_a = FakeOriginMode::Body { content_type: "video/mp2t".to_string(), bytes: member_ts(SOLIS_PID, 40) };
+    let body_b = FakeOriginMode::Body { content_type: "video/mp2t".to_string(), bytes: member_ts(KORATH_PID, 40) };
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .clip_detection("solis", clip_ts_max_64mb_config())
+        .origin_mode("solis", clip_a)
+        .origin_mode("korath", body_b)
+        .build()
+        .await;
+    disable_burst(&env);
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key(axum::http::header::CONTENT_LENGTH));
+    let (body, _ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, KORATH_PID)).await;
+    assert!(has_pid(&body, KORATH_PID) && !has_pid(&body, SOLIS_PID));
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
+}
+
+fn clip_header_regex_config(name: &str, pattern: &str) -> tuliprox_core::model::ClipDetectionConfig {
+    let regex = Arc::new(regex::Regex::new(pattern).expect("regex"));
+    tuliprox_core::model::ClipDetectionConfig {
+        rules: vec![tuliprox_core::model::ClipDetectionRule {
+            filter: None,
+            conditions: vec![tuliprox_core::model::ClipCondition::Header {
+                name: name.to_string(),
+                matcher: tuliprox_core::model::ClipHeaderMatcher::Regex(regex),
+            }],
+        }],
+    }
+}
+
+fn clip_header_absent_config(name: &str) -> tuliprox_core::model::ClipDetectionConfig {
+    tuliprox_core::model::ClipDetectionConfig {
+        rules: vec![tuliprox_core::model::ClipDetectionRule {
+            filter: None,
+            conditions: vec![tuliprox_core::model::ClipCondition::Header {
+                name: name.to_string(),
+                matcher: tuliprox_core::model::ClipHeaderMatcher::Present(false),
+            }],
+        }],
+    }
+}
+
+#[tokio::test]
+async fn a_live_member_with_unfiltered_provider_header_is_failed_by_header_regex() {
+    let clip = FakeOriginMode::BodyWithHeaders {
+        content_type: "video/mp2t".to_string(),
+        headers: vec![("Server".to_string(), "nginx/1.24".to_string())],
+        bytes: member_ts(SOLIS_PID, 40),
+    };
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .clip_detection("solis", clip_header_regex_config("server", "^nginx"))
+        .origin_mode("solis", clip)
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    disable_burst(&env);
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    let (body, _ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, KORATH_PID)).await;
+    assert!(has_pid(&body, KORATH_PID) && !has_pid(&body, SOLIS_PID));
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
+}
+
+#[tokio::test]
+async fn a_live_member_sending_server_header_is_not_failed_by_absent_header_rule() {
+    let body = FakeOriginMode::BodyWithHeaders {
+        content_type: "video/mp2t".to_string(),
+        headers: vec![("Server".to_string(), "nginx/1.24".to_string())],
+        bytes: member_ts(SOLIS_PID, 40),
+    };
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .clip_detection("solis", clip_header_absent_config("server"))
+        .origin_mode("solis", body)
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    disable_burst(&env);
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    let (body, _ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, SOLIS_PID)).await;
+    assert!(has_pid(&body, SOLIS_PID));
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 0));
+}
+
+#[tokio::test]
+async fn a_live_member_filter_matches_member_group_instead_of_group_entry_group() {
+    let filter = shared::foundation::get_filter("Group ~ \"A Sports\"", None).expect("filter");
+    let cfg = tuliprox_core::model::ClipDetectionConfig {
+        rules: vec![tuliprox_core::model::ClipDetectionRule {
+            filter: Some(Arc::new(filter)),
+            conditions: vec![tuliprox_core::model::ClipCondition::Payload(shared::model::ClipPayload::Ts)],
+        }],
+    };
+    let clip = FakeOriginMode::Body { content_type: "video/mp2t".to_string(), bytes: member_ts(SOLIS_PID, 40) };
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .group_name("Mixed")
+        .with_member_groups(&[Some("A Sports"), Some("B News")])
+        .clip_detection("solis", cfg)
+        .origin_mode("solis", clip)
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    disable_burst(&env);
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    let (body, _ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, KORATH_PID)).await;
+    assert!(has_pid(&body, KORATH_PID) && !has_pid(&body, SOLIS_PID));
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
+}
+
+#[tokio::test]
+async fn a_live_hls_member_with_matching_content_length_rule_is_not_failed() {
+    let cfg = tuliprox_core::model::ClipDetectionConfig {
+        rules: vec![tuliprox_core::model::ClipDetectionRule {
+            filter: None,
+            conditions: vec![tuliprox_core::model::ClipCondition::ContentLength {
+                min: None,
+                max: Some(64 * 1024 * 1024),
+            }],
+        }],
+    };
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .hls()
+        .with_qos("solis", 1, 95)
+        .clip_detection("solis", cfg)
+        .build()
+        .await;
+    disable_burst(&env);
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 0));
 }
 
 /// Opens the group channel the way the recording worker does: with a slot reserved on `input`.

@@ -991,6 +991,7 @@ pub fn create_panel_api_provisioning_stream_details(
             custom_reason: None,
             response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
             session_registration: None,
+            raw_response_headers: None,
         };
     }
 
@@ -1024,5 +1025,6 @@ pub fn create_panel_api_provisioning_stream_details(
         custom_reason: None,
         response_mode: tuliprox_session::stream_options::StreamResponseMode::default(),
         session_registration: None,
+        raw_response_headers: None,
     }
 }

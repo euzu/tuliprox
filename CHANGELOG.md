@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Changed: clip detection on Live failover group members is now opt-in per input via `clip_detection.rules`
+  (with optional channel filter and `content_length`, `header`, and `payload` conditions) and a Web UI tab in the
+  input editor; before, every live failover member with a TS payload and a `Content-Length` up to 64 MiB was treated as
+  a clip.
+- Changed (breaking): renamed `plans[].trial.duration` to `plans[].expiry` (old `trial.duration` entries are still
+  read and are written as `expiry` on the next save), added optional `plans[].status` for new users created on a plan without an
+  explicit status, and removed automatic `Trial` status assignment from duration-based plans. `plans[].expiry` takes
+  compound calendar durations in UTC with the units `y`, `M` (months), `w`, `d`, `h`, `m` (minutes) in this order,
+  spaces allowed between parts (`6h`, `30m`, `1w`, `14d`, `2M`, `1y 6M 10d`, `1y6M10d6h30m`), or `unlimited` (old
+  seconds values such as `60s` and numbers above 10000 are invalid).
+- Added: the plan dialog in the Web UI has two buttons inside the expiry field: one sets `unlimited`, the other opens
+  a picker with years, months, weeks, days, hours and minutes. The dialog also sets the plan status.
+- Security: an upstream HLS playlist can no longer make the proxy read local files. A playlist loaded over the network
+  may only name `http`, `https` and `provider` URIs; other references (for example `file:`) are dropped, while `data:`
+  and `skd:` key URIs are now handed to the player unchanged. The HLS manifest and segment routes read a `file://` URL
+  only from a library directory. A relative DVR path sent by a player can no longer switch the request to another
+  scheme, host or port.
 - Security: the Web UI status and log websockets (`/ws`, `/ws/logs`) are no longer served when the Web UI is
   disabled (routes are chosen at startup, so disabling the Web UI takes effect after a restart). Before, a headless
   setup answered them without any authentication, which exposed active users, client IPs, provider stream URLs and

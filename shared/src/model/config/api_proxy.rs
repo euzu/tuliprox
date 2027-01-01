@@ -2,8 +2,11 @@ use crate::{
     defaults::{default_auth_error_status, is_default_auth_error_status, is_false},
     error::TuliproxError,
     foundation::get_filter,
-    model::{ByteSize, ClusterFlags, ProxyType, ProxyUserCredentialsDto},
-    utils::{build_charset, generate_random_string_from, is_blank_optional_string, parse_duration_seconds},
+    model::{ByteSize, ClusterFlags, ProxyType, ProxyUserCredentialsDto, ProxyUserStatus},
+    utils::{
+        build_charset, generate_random_string_from, is_blank_optional_string, parse_plan_duration, PlanDuration,
+        PlanDurationError,
+    },
 };
 use std::collections::HashSet;
 
@@ -13,17 +16,11 @@ pub struct TargetUserDto {
     pub credentials: Vec<ProxyUserCredentialsDto>,
 }
 
-/// Trial settings for a plan: users created on the plan get an automatic
-/// expiry when they don't bring their own `exp_date`.
+/// Legacy trial block for reading old `plans.yml` files (`trial.duration` -> `expiry`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UserPlanTrialDto {
-    /// Duration with unit, e.g. `24h`, `7d`.
     pub duration: String,
-}
-
-impl UserPlanTrialDto {
-    pub fn duration_secs(&self) -> Option<u64> { parse_duration_seconds(&self.duration, true).filter(|secs| *secs > 0) }
 }
 
 /// What a proxy API user may do with recordings. Each level includes the previous one:
@@ -157,7 +154,14 @@ pub struct UserPlanDto {
     /// Filter DSL expression restricting visible content for plan members.
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub filter: Option<String>,
+    /// Compound duration (`y`, `M`, `w`, `d`, `h`, `m`) or `unlimited` applied to new users without `exp_date`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+    /// Default status applied to new users created on this plan without an explicit status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ProxyUserStatus>,
+    /// Legacy alias for `expiry`; deserialized for migration and never written back.
+    #[serde(default, skip_serializing)]
     pub trial: Option<UserPlanTrialDto>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub comment: Option<String>,
@@ -166,6 +170,18 @@ pub struct UserPlanDto {
 }
 
 impl UserPlanDto {
+    pub fn parsed_expiry(&self) -> Option<Result<PlanDuration, PlanDurationError>> {
+        self.expiry.as_deref().or_else(|| self.trial.as_ref().map(|t| t.duration.as_str())).map(parse_plan_duration)
+    }
+
+    pub fn expiry_from(&self, now_ts: i64) -> Option<Option<i64>> {
+        let parsed = self.parsed_expiry()?.ok()?;
+        match parsed {
+            PlanDuration::Unlimited => Some(None),
+            PlanDuration::Span { .. } => Some(Some(parsed.expiry_from(now_ts)?)),
+        }
+    }
+
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
@@ -183,12 +199,21 @@ impl UserPlanDto {
                 self.filter = Some(trimmed.to_string());
             }
         }
-        if let Some(trial) = &self.trial {
-            if trial.duration_secs().is_none() {
+        if let Some(trial) = self.trial.take() {
+            if self.expiry.is_none() {
+                self.expiry = Some(trial.duration);
+            }
+        }
+        if let Some(expiry) = &mut self.expiry {
+            let trimmed = expiry.trim();
+            if let Err(err) = parse_plan_duration(trimmed) {
                 return Err(TuliproxError::ConfigApiProxy(format!(
-                    "Invalid trial duration '{}' in user plan {} (expected e.g. 24h, 7d)",
-                    trial.duration, self.name
+                    "Invalid expiry duration '{}' in user plan {}: {err} (expected e.g. 6h, 30m, 1w, 14d, 2M, 1y, 1y6M10d6h30m, or unlimited)",
+                    expiry, self.name
                 )));
+            }
+            if trimmed.len() != expiry.len() {
+                *expiry = trimmed.to_string();
             }
         }
         if let Some(features) = &mut self.player_features {
@@ -928,5 +953,72 @@ mod tests {
         assert!(dto.prepare().is_ok(), "blank music passwords count as unset");
         assert_eq!(dto.user[0].credentials[0].subsonic_password, None);
         assert_eq!(dto.user[0].credentials[1].subsonic_password, None);
+    }
+
+    #[test]
+    fn user_plan_prepare_validates_expiry_duration() {
+        for raw in [
+            "6h",
+            "30m",
+            "1w",
+            "14d",
+            "2M",
+            "1y",
+            "1y1M",
+            "1y6M10d6h30m",
+            "1y 6M 10d 6h 30m",
+            "unlimited",
+            "UNLIMITED",
+            "  7d  ",
+        ] {
+            let mut plan =
+                UserPlanDto { name: "starter".to_string(), expiry: Some(raw.to_string()), ..Default::default() };
+            assert!(plan.prepare().is_ok(), "expected {raw:?} to be accepted");
+            assert_eq!(plan.expiry.as_deref(), Some(raw.trim()));
+        }
+
+        for invalid in ["", "0d", "60s", "1m1M", "1d1y", "1d1d", "1 y", "1D", "10001d"] {
+            let mut plan =
+                UserPlanDto { name: "starter".to_string(), expiry: Some(invalid.to_string()), ..Default::default() };
+            let err = plan.prepare().expect_err("invalid expiry duration must fail");
+            let msg = err.to_string();
+            assert!(msg.contains(invalid), "missing invalid value in error: {msg}");
+            assert!(msg.contains("1y6M10d6h30m"), "missing example in error: {msg}");
+        }
+    }
+
+    #[test]
+    fn user_plan_dto_expiry_from_distinguishes_timed_unlimited_and_invalid() {
+        let now = 1_798_761_600; // 2027-01-01 00:00:00 UTC
+        let mins = UserPlanDto { name: "m".to_string(), expiry: Some("30m".to_string()), ..Default::default() };
+        assert_eq!(mins.expiry_from(now), Some(Some(now + 30 * 60)));
+
+        let months = UserPlanDto { name: "M".to_string(), expiry: Some("2M".to_string()), ..Default::default() };
+        assert_eq!(months.expiry_from(now), Some(Some(1_803_859_200))); // 2027-03-01 00:00:00 UTC
+
+        let unlimited =
+            UserPlanDto { name: "u".to_string(), expiry: Some("UNLIMITED".to_string()), ..Default::default() };
+        assert_eq!(unlimited.expiry_from(now), Some(None));
+
+        let invalid = UserPlanDto { name: "i".to_string(), expiry: Some("60s".to_string()), ..Default::default() };
+        assert_eq!(invalid.expiry_from(now), None);
+    }
+
+    #[test]
+    fn user_plan_migrates_legacy_trial_to_expiry_and_omits_trial_on_serialize() {
+        let legacy_yaml = "name: legacy\ntrial:\n  duration: 7d\nstatus: Trial\n";
+        let mut plan: UserPlanDto = crate::utils::yaml_from_reader(legacy_yaml.as_bytes()).expect("legacy yaml parses");
+        assert_eq!(plan.expiry, None);
+        assert_eq!(plan.trial.as_ref().map(|t| t.duration.as_str()), Some("7d"));
+        assert_eq!(plan.status, Some(ProxyUserStatus::Trial));
+
+        plan.prepare().expect("prepare migrates trial to expiry");
+        assert_eq!(plan.expiry.as_deref(), Some("7d"));
+        assert_eq!(plan.trial, None);
+
+        let serialized = serde_saphyr::to_string(&plan).expect("serialize plan");
+        assert!(serialized.contains("expiry: 7d"), "{serialized}");
+        assert!(serialized.contains("status: Trial"), "{serialized}");
+        assert!(!serialized.contains("trial"), "{serialized}");
     }
 }

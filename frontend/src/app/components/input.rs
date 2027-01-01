@@ -3,7 +3,7 @@ use crate::{
     html_if,
 };
 use web_sys::{HtmlInputElement, InputEvent, KeyboardEvent, MouseEvent};
-use yew::{component, html, use_effect_with, use_state, Callback, Html, NodeRef, Properties, TargetCast};
+use yew::{component, html, use_effect_with, use_state, Callback, Children, Html, NodeRef, Properties, TargetCast};
 
 #[derive(Properties, Clone, PartialEq, Debug)]
 pub struct InputProps {
@@ -46,6 +46,9 @@ pub struct InputProps {
     pub readonly: bool,
     #[prop_or_default]
     pub disabled: bool,
+    /// Trailing controls (such as icon buttons) rendered inside the input frame on the right.
+    #[prop_or_default]
+    pub children: Children,
 }
 
 #[component]
@@ -120,6 +123,7 @@ pub fn Input(props: &InputProps) -> Html {
             { html_if!(props.hidden, {
                  <IconButton name="hide" icon="Visibility" class={if *hide_content {""} else {"active"}} onclick={handle_hide_content} />
             })}
+            { for props.children.iter() }
         </FieldWrapper>
     }
 }
