@@ -37,8 +37,8 @@ const DEFAULT_MAX_CONNECTIONS: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NewUserPlanSelectionUpdate {
-    exp_date: Option<i64>,
-    status: ProxyUserStatus,
+    exp_date: Option<Option<i64>>,
+    status: Option<ProxyUserStatus>,
 }
 
 fn resolve_new_user_plan_selection(
@@ -48,28 +48,27 @@ fn resolve_new_user_plan_selection(
     now_ts: i64,
 ) -> Option<NewUserPlanSelectionUpdate> {
     let default_exp = now_ts.saturating_add(DEFAULT_EXPIRATION_DAYS * 86_400);
-    if let Some(duration) = selected_plan.and_then(|p| p.trial.as_ref()).and_then(|t| t.parsed().ok()) {
-        return match duration {
-            shared::utils::PlanDuration::Unlimited => {
-                Some(NewUserPlanSelectionUpdate { exp_date: None, status: ProxyUserStatus::Active })
-            }
-            shared::utils::PlanDuration::Span { .. } => duration
-                .expiry_from(now_ts)
-                .map(|exp| NewUserPlanSelectionUpdate { exp_date: Some(exp), status: ProxyUserStatus::Trial }),
-        };
-    }
-    let prev_was_unlimited = current.plan.as_deref().is_some_and(|prev_name| {
-        plans
-            .iter()
-            .find(|p| p.name == prev_name)
-            .and_then(|p| p.trial.as_ref())
-            .and_then(|t| t.parsed().ok())
-            .is_some_and(shared::utils::PlanDuration::is_unlimited)
-    });
-    if current.status == Some(ProxyUserStatus::Trial) || (prev_was_unlimited && current.exp_date.is_none()) {
-        Some(NewUserPlanSelectionUpdate { exp_date: Some(default_exp), status: ProxyUserStatus::Active })
+    let prev_plan = current.plan.as_deref().and_then(|prev_name| plans.iter().find(|p| p.name == prev_name));
+    let prev_had_expiry = prev_plan.and_then(UserPlanDto::parsed_expiry).is_some_and(|res| res.is_ok());
+
+    let exp_date = match selected_plan.and_then(UserPlanDto::parsed_expiry).and_then(Result::ok) {
+        Some(shared::utils::PlanDuration::Unlimited) => Some(None),
+        Some(duration @ shared::utils::PlanDuration::Span { .. }) => duration.expiry_from(now_ts).map(Some),
+        None => prev_had_expiry.then_some(Some(default_exp)),
+    };
+
+    let status = if let Some(plan_status) = selected_plan.and_then(|p| p.status) {
+        Some(plan_status)
+    } else if prev_plan.and_then(|p| p.status).is_some_and(|prev_status| current.status == Some(prev_status)) {
+        Some(ProxyUserStatus::Active)
     } else {
         None
+    };
+
+    if exp_date.is_none() && status.is_none() {
+        None
+    } else {
+        Some(NewUserPlanSelectionUpdate { exp_date, status })
     }
 }
 
@@ -1311,7 +1310,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                         let is_new = !*plan_is_update;
                         let selected_plan =
                             plan.as_ref().and_then(|plan_name| plan_list.iter().find(|p| &p.name == plan_name));
-                        // Trial window is computed only when creating a new user - never
+                        // Plan expiry and status apply only when creating a new user - never
                         // overwrite an existing user's expiry or status automatically.
                         if is_new {
                             if selected_plan.is_some() {
@@ -1327,8 +1326,12 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                                 selected_plan,
                                 Utc::now().timestamp(),
                             ) {
-                                instance_plan.dispatch(UserFormAction::ExpDate(update.exp_date));
-                                instance_plan.dispatch(UserFormAction::Status(Some(update.status)));
+                                if let Some(exp_date) = update.exp_date {
+                                    instance_plan.dispatch(UserFormAction::ExpDate(exp_date));
+                                }
+                                if let Some(status) = update.status {
+                                    instance_plan.dispatch(UserFormAction::Status(Some(status)));
+                                }
                             }
                         }
                         instance_plan.dispatch(UserFormAction::Plan(plan));
@@ -1378,11 +1381,19 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                                     </div>
                                 }
                             } else { html! {} } }
-                            { if let Some(trial) = &plan.trial {
+                            { if let Some(expiry) = &plan.expiry {
                                 html! {
                                     <div class="tp__proxy-user-credentials-form__plan-summary-chip">
-                                        <span class="tp__proxy-user-credentials-form__plan-summary-chip-label">{ translate.t("LABEL.TRIAL") }</span>
-                                        <span class="tp__proxy-user-credentials-form__plan-summary-chip-val">{ &trial.duration }</span>
+                                        <span class="tp__proxy-user-credentials-form__plan-summary-chip-label">{ translate.t("LABEL.EXPIRY") }</span>
+                                        <span class="tp__proxy-user-credentials-form__plan-summary-chip-val">{ expiry }</span>
+                                    </div>
+                                }
+                            } else { html! {} } }
+                            { if let Some(status) = plan.status {
+                                html! {
+                                    <div class="tp__proxy-user-credentials-form__plan-summary-chip">
+                                        <span class="tp__proxy-user-credentials-form__plan-summary-chip-label">{ translate.t("LABEL.STATUS") }</span>
+                                        <span class="tp__proxy-user-credentials-form__plan-summary-chip-val"><UserStatus status={Some(status)} /></span>
                                     </div>
                                 }
                             } else { html! {} } }
@@ -2043,21 +2054,26 @@ mod tests {
     }
 
     #[test]
-    fn resolve_new_user_plan_selection_handles_timed_unlimited_and_revert() {
+    fn resolve_new_user_plan_selection_handles_expiry_status_and_revert() {
         let now = 1_798_761_600; // 2027-01-01 00:00:00 UTC
         let default_exp = now + DEFAULT_EXPIRATION_DAYS * 86_400;
-        let timed_plan = UserPlanDto {
+        let timed_plain_plan =
+            UserPlanDto { name: "timed_plain".to_string(), expiry: Some("7d".to_string()), ..Default::default() };
+        let timed_trial_plan = UserPlanDto {
             name: "trial".to_string(),
-            trial: Some(shared::model::UserPlanTrialDto { duration: "7d".to_string() }),
+            expiry: Some("7d".to_string()),
+            status: Some(ProxyUserStatus::Trial),
             ..Default::default()
         };
         let unlimited_plan = UserPlanDto {
             name: "forever".to_string(),
-            trial: Some(shared::model::UserPlanTrialDto { duration: "unlimited".to_string() }),
+            expiry: Some("unlimited".to_string()),
+            status: Some(ProxyUserStatus::Pending),
             ..Default::default()
         };
         let regular_plan = UserPlanDto { name: "regular".to_string(), ..Default::default() };
-        let plans = vec![timed_plan.clone(), unlimited_plan.clone(), regular_plan.clone()];
+        let plans =
+            vec![timed_plain_plan.clone(), timed_trial_plan.clone(), unlimited_plan.clone(), regular_plan.clone()];
 
         let mut user = ProxyUserCredentialsDto {
             exp_date: Some(default_exp),
@@ -2066,13 +2082,21 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_new_user_plan_selection(&user, &plans, Some(&timed_plan), now),
-            Some(NewUserPlanSelectionUpdate { exp_date: Some(now + 7 * 86_400), status: ProxyUserStatus::Trial })
+            resolve_new_user_plan_selection(&user, &plans, Some(&timed_plain_plan), now),
+            Some(NewUserPlanSelectionUpdate { exp_date: Some(Some(now + 7 * 86_400)), status: None })
+        );
+
+        assert_eq!(
+            resolve_new_user_plan_selection(&user, &plans, Some(&timed_trial_plan), now),
+            Some(NewUserPlanSelectionUpdate {
+                exp_date: Some(Some(now + 7 * 86_400)),
+                status: Some(ProxyUserStatus::Trial),
+            })
         );
 
         assert_eq!(
             resolve_new_user_plan_selection(&user, &plans, Some(&unlimited_plan), now),
-            Some(NewUserPlanSelectionUpdate { exp_date: None, status: ProxyUserStatus::Active })
+            Some(NewUserPlanSelectionUpdate { exp_date: Some(None), status: Some(ProxyUserStatus::Pending) })
         );
 
         user.plan = Some("trial".to_string());
@@ -2080,15 +2104,26 @@ mod tests {
         user.exp_date = Some(now + 7 * 86_400);
         assert_eq!(
             resolve_new_user_plan_selection(&user, &plans, Some(&regular_plan), now),
-            Some(NewUserPlanSelectionUpdate { exp_date: Some(default_exp), status: ProxyUserStatus::Active })
+            Some(NewUserPlanSelectionUpdate {
+                exp_date: Some(Some(default_exp)),
+                status: Some(ProxyUserStatus::Active)
+            })
         );
 
         user.plan = Some("forever".to_string());
-        user.status = Some(ProxyUserStatus::Active);
+        user.status = Some(ProxyUserStatus::Pending);
         user.exp_date = None;
         assert_eq!(
             resolve_new_user_plan_selection(&user, &plans, None, now),
-            Some(NewUserPlanSelectionUpdate { exp_date: Some(default_exp), status: ProxyUserStatus::Active })
+            Some(NewUserPlanSelectionUpdate {
+                exp_date: Some(Some(default_exp)),
+                status: Some(ProxyUserStatus::Active)
+            })
         );
+
+        user.plan = Some("regular".to_string());
+        user.status = Some(ProxyUserStatus::Active);
+        user.exp_date = Some(default_exp);
+        assert_eq!(resolve_new_user_plan_selection(&user, &plans, None, now), None);
     }
 }

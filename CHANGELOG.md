@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-- Changed (breaking): `plans[].trial.duration` now takes compound calendar durations in UTC with the units `y`,
-  `M` (months), `w`, `d`, `h`, `m` (minutes) in this order, spaces allowed between parts (`6h`, `30m`, `1w`, `14d`,
-  `2M`, `1y 6M 10d`, `1y6M10d6h30m`), or `unlimited`. Old single-unit values keep working, except seconds (`60s`)
-  and numbers above 10000, which are now invalid. New users on an `unlimited` plan start without an expiry date and
-  without `Trial` status.
+- Changed (breaking): renamed `plans[].trial.duration` to `plans[].expiry` (old `trial.duration` entries are still
+  read and are written as `expiry` on the next save), added optional `plans[].status` for new users created on a plan without an
+  explicit status, and removed automatic `Trial` status assignment from duration-based plans. `plans[].expiry` takes
+  compound calendar durations in UTC with the units `y`, `M` (months), `w`, `d`, `h`, `m` (minutes) in this order,
+  spaces allowed between parts (`6h`, `30m`, `1w`, `14d`, `2M`, `1y 6M 10d`, `1y6M10d6h30m`), or `unlimited` (old
+  seconds values such as `60s` and numbers above 10000 are invalid).
+- Added: the plan dialog in the Web UI has two buttons inside the expiry field: one sets `unlimited`, the other opens
+  a picker with years, months, weeks, days, hours and minutes. The dialog also sets the plan status.
 - Security: the Web UI status and log websockets (`/ws`, `/ws/logs`) are no longer served when the Web UI is
   disabled (routes are chosen at startup, so disabling the Web UI takes effect after a restart). Before, a headless
   setup answered them without any authentication, which exposed active users, client IPs, provider stream URLs and

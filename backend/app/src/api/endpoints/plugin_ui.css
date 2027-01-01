@@ -570,6 +570,9 @@ option {
   height: 2rem;
   width: 2rem;
 }
+.tp__input .tp__input-wrapper .tp__icon-button {
+  flex-shrink: 0;
+}
 .tp__input .tp__input-wrapper .tp__icon-button .svg-icon {
   min-width: 1.5rem;
   height: 1.5rem;
@@ -602,6 +605,7 @@ option {
   background-clip: content-box;
   box-sizing: border-box;
   width: 100%;
+  min-width: 0;
   font-family: inherit;
   font-size: var(--font-size-md);
   line-height: 1.5rem;

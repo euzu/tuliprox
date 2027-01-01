@@ -1,25 +1,30 @@
 use crate::{
     app::components::{
         build_recording_options, build_tri_state_options,
+        config::plan_duration_dialog::PlanDurationDialog,
         input::Input,
         menu_item::MenuItem,
         parse_optional_input, parse_plan_recording_level, parse_positive_byte_size, parse_tri_state_selection,
         popup_menu::PopupMenu,
         select::Select,
-        selection_first_owned,
-        userlist::{ProxyTypeInput, ProxyTypeView},
-        AppIcon, Card, CustomDialog, DropDownSelection, FieldWrapper, NoContent, PageHeader, Table, TableDefinition,
-        TextButton, ToggleSwitch, MSG_BYTE_SIZE_INVALID,
+        selection_first_owned, selection_parse_first,
+        userlist::{ProxyTypeInput, ProxyTypeView, UserStatus},
+        AppIcon, Card, CustomDialog, DropDownOption, DropDownSelection, FieldWrapper, IconButton, NoContent,
+        PageHeader, Table, TableDefinition, TextButton, ToggleSwitch, MSG_BYTE_SIZE_INVALID,
     },
     config_field_child,
     hooks::use_service_context,
     i18n::use_translation,
 };
-use shared::model::{
-    ClusterFlags, PlansConfigDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType, SortOrder, UserPlanDto,
-    UserPlanTrialDto,
+use shared::{
+    model::{
+        ClusterFlags, PlansConfigDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType, ProxyUserStatus, SortOrder,
+        UserPlanDto,
+    },
+    utils::{parse_plan_duration, PlanDuration},
 };
 use std::{rc::Rc, str::FromStr};
+use strum::IntoEnumIterator;
 use web_sys::MouseEvent;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -36,16 +41,17 @@ crate::app::components::define_table_columns! {
         MaxConnections => ("max_connections", "LABEL.MAX_CONNECTIONS"),
         SoftConnections => ("soft_connections", "LABEL.SOFT_CONNECTIONS"),
         Filter => ("filter", "LABEL.FILTER"),
-        Trial => ("trial", "LABEL.TRIAL"),
+        Expiry => ("expiry", "LABEL.EXPIRY"),
+        Status => ("status", "LABEL.STATUS"),
         Comment => ("comment", "LABEL.COMMENT"),
     }
 }
 
 const MSG_NON_UNIQUE_PLAN_NAME: &str = "MESSAGES.SAVE.API_PROXY_CONFIG.NON_UNIQUE_PLAN_NAME";
-const MSG_PLAN_TRIAL_DURATION_INVALID: &str = "MESSAGES.VALIDATION.PLAN_TRIAL_DURATION_INVALID";
+const MSG_PLAN_EXPIRY_DURATION_INVALID: &str = "MESSAGES.VALIDATION.PLAN_EXPIRY_DURATION_INVALID";
 
-fn validate_plan_trial_input(trial: Option<&UserPlanTrialDto>) -> Option<&'static str> {
-    trial.and_then(|t| t.parsed().err().map(|_| MSG_PLAN_TRIAL_DURATION_INVALID))
+fn validate_plan_expiry_input(expiry: Option<&str>) -> Option<&'static str> {
+    expiry.and_then(|raw| parse_plan_duration(raw.trim()).err().map(|_| MSG_PLAN_EXPIRY_DURATION_INVALID))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +78,8 @@ fn build_default_plan(existing_plans: &[UserPlanDto]) -> UserPlanDto {
                 max_connections: 1,
                 soft_connections: 0,
                 filter: None,
+                expiry: None,
+                status: None,
                 trial: None,
                 comment: None,
                 player_features: None,
@@ -165,6 +173,7 @@ pub fn PlansView() -> Html {
     let dialog_mode = use_state(|| None::<PlanDialogMode>);
     let dialog_form = use_state(UserPlanDto::default);
     let dialog_error = use_state(|| None::<String>);
+    let duration_dialog_open = use_state(|| false);
     let popup_is_open = use_state(|| false);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
     let selected_index = use_state(|| None::<usize>);
@@ -225,6 +234,7 @@ pub fn PlansView() -> Html {
         let dialog_mode = dialog_mode.clone();
         let dialog_form = dialog_form.clone();
         let dialog_error = dialog_error.clone();
+        let duration_dialog_open = duration_dialog_open.clone();
         let persist_plans = persist_plans.clone();
         Callback::from(move |(name, _): (String, MouseEvent)| {
             if let (Ok(action), Some(index)) = (PlanTableAction::from_str(&name), *selected_index) {
@@ -241,6 +251,7 @@ pub fn PlansView() -> Html {
                         if let Some(plan) = plans.get(index) {
                             dialog_form.set(plan.clone());
                             dialog_error.set(None);
+                            duration_dialog_open.set(false);
                             dialog_mode.set(Some(PlanDialogMode::Edit(index)));
                         }
                     }
@@ -255,9 +266,11 @@ pub fn PlansView() -> Html {
         let dialog_mode = dialog_mode.clone();
         let dialog_form = dialog_form.clone();
         let dialog_error = dialog_error.clone();
+        let duration_dialog_open = duration_dialog_open.clone();
         Callback::from(move |_| {
             dialog_form.set(build_default_plan(&plans));
             dialog_error.set(None);
+            duration_dialog_open.set(false);
             dialog_mode.set(Some(PlanDialogMode::Add));
         })
     };
@@ -265,8 +278,10 @@ pub fn PlansView() -> Html {
     let handle_dialog_close = {
         let dialog_mode = dialog_mode.clone();
         let dialog_error = dialog_error.clone();
+        let duration_dialog_open = duration_dialog_open.clone();
         Callback::from(move |()| {
             dialog_error.set(None);
+            duration_dialog_open.set(false);
             dialog_mode.set(None);
         })
     };
@@ -285,9 +300,46 @@ pub fn PlansView() -> Html {
     let handle_filter_change = make_field_handler(&dialog_form, |form, value| {
         form.filter = if value.trim().is_empty() { None } else { Some(value) };
     });
-    let handle_trial_change = make_field_handler(&dialog_form, |form, value| {
-        form.trial = if value.trim().is_empty() { None } else { Some(UserPlanTrialDto { duration: value }) };
+    let handle_expiry_change = make_field_handler(&dialog_form, |form, value| {
+        form.expiry = if value.trim().is_empty() { None } else { Some(value) };
+        form.trial = None;
     });
+    let handle_expiry_set_unlimited = {
+        let dialog_form = dialog_form.clone();
+        Callback::from(move |_: (String, MouseEvent)| {
+            let mut form = (*dialog_form).clone();
+            form.expiry = Some(PlanDuration::Unlimited.to_canonical_string());
+            form.trial = None;
+            dialog_form.set(form);
+        })
+    };
+    let handle_expiry_open_picker = {
+        let duration_dialog_open = duration_dialog_open.clone();
+        Callback::from(move |_: (String, MouseEvent)| duration_dialog_open.set(true))
+    };
+    let handle_duration_apply = {
+        let dialog_form = dialog_form.clone();
+        let duration_dialog_open = duration_dialog_open.clone();
+        Callback::from(move |duration: String| {
+            let mut form = (*dialog_form).clone();
+            form.expiry = Some(duration);
+            form.trial = None;
+            dialog_form.set(form);
+            duration_dialog_open.set(false);
+        })
+    };
+    let handle_duration_cancel = {
+        let duration_dialog_open = duration_dialog_open.clone();
+        Callback::from(move |()| duration_dialog_open.set(false))
+    };
+    let handle_status_select = {
+        let dialog_form = dialog_form.clone();
+        Callback::from(move |(_name, selections): (String, DropDownSelection)| {
+            let mut form = (*dialog_form).clone();
+            form.status = selection_parse_first::<ProxyUserStatus>(&selections);
+            dialog_form.set(form);
+        })
+    };
     let handle_comment_change = make_field_handler(&dialog_form, |form, value| {
         form.comment = if value.trim().is_empty() { None } else { Some(value) };
     });
@@ -389,6 +441,19 @@ pub fn PlansView() -> Html {
     let plan_recording_options = use_memo((current_recording, translate.clone()), |(current, translate)| {
         build_recording_options(Some(*current), false, |k| translate.t(k))
     });
+    let plan_status_options = use_memo((dialog_form.status, translate.clone()), |(status, translate)| {
+        let mut options = vec![DropDownOption {
+            id: String::new(),
+            label: html! { { translate.t("LABEL.NONE") } },
+            selected: status.is_none(),
+        }];
+        options.extend(ProxyUserStatus::iter().map(|s| DropDownOption {
+            id: s.to_string(),
+            label: html! { <UserStatus status={Some(s)} /> },
+            selected: status.as_ref() == Some(&s),
+        }));
+        options
+    });
     let plan_api_enabled_options = use_memo(
         (dialog_form.player_features.as_ref().and_then(|f| f.api_enabled), translate.clone()),
         |(current, translate)| {
@@ -424,7 +489,7 @@ pub fn PlansView() -> Html {
                     return;
                 }
             }
-            if let Some(err_key) = validate_plan_trial_input(plan.trial.as_ref()) {
+            if let Some(err_key) = validate_plan_expiry_input(plan.expiry.as_deref()) {
                 dialog_error.set(Some(translate.t(err_key)));
                 return;
             }
@@ -489,7 +554,10 @@ pub fn PlansView() -> Html {
                 Some(PlanColumn::MaxConnections) => html! {dto.max_connections.to_string()},
                 Some(PlanColumn::SoftConnections) => html! {dto.soft_connections.to_string()},
                 Some(PlanColumn::Filter) => html! {dto.filter.clone().unwrap_or_default()},
-                Some(PlanColumn::Trial) => html! {dto.trial.as_ref().map_or_else(String::new, |t| t.duration.clone())},
+                Some(PlanColumn::Expiry) => html! {dto.expiry.clone().unwrap_or_default()},
+                Some(PlanColumn::Status) => {
+                    dto.status.map_or_else(Html::default, |status| html! { <UserStatus status={Some(status)} /> })
+                }
                 Some(PlanColumn::Comment) => html! {dto.comment.clone().unwrap_or_default()},
                 _ => html! {""},
             },
@@ -519,7 +587,7 @@ pub fn PlansView() -> Html {
     };
 
     let dialog_html = if let Some(mode) = *dialog_mode {
-        let trial_error = validate_plan_trial_input(dialog_form.trial.as_ref()).map(|key| translate.t(key));
+        let expiry_error = validate_plan_expiry_input(dialog_form.expiry.as_deref()).map(|key| translate.t(key));
         let title = match mode {
             PlanDialogMode::Add => translate.t("LABEL.ADD_PLAN"),
             PlanDialogMode::Edit(_) => format!("{} {}", translate.t("LABEL.EDIT"), translate.t("LABEL.PLAN")),
@@ -567,16 +635,43 @@ pub fn PlansView() -> Html {
                         />
                         <div class="tp__form-field tp__form-field__text">
                             <Input
-                                name="plan_trial"
-                                field_id={Some("USER_PLAN.TRIAL".to_string())}
-                                label={Some(translate.t("LABEL.TRIAL"))}
+                                name="plan_expiry"
+                                field_id={Some("USER_PLAN.EXPIRY".to_string())}
+                                label={Some(translate.t("LABEL.EXPIRY"))}
                                 placeholder={Some("6h, 30m, 1w, 14d, 2M, 1y, 1y 6M 10d, 1y6M10d6h30m, unlimited".to_string())}
-                                error={trial_error.clone()}
-                                value={dialog_form.trial.as_ref().map(|t| t.duration.clone()).unwrap_or_default()}
-                                on_change={Some(handle_trial_change.clone())}
-                            />
-                            <div class="tp__api-server-dialog__section-hint">{translate.t("LABEL.PLAN_TRIAL_HINT")}</div>
+                                error={expiry_error.clone()}
+                                value={dialog_form.expiry.clone().unwrap_or_default()}
+                                on_change={Some(handle_expiry_change.clone())}
+                            >
+                                <IconButton
+                                    name="plan_expiry_unlimited"
+                                    icon="Unlimited"
+                                    class={if dialog_form.expiry.as_deref().is_some_and(|raw| parse_plan_duration(raw).is_ok_and(PlanDuration::is_unlimited)) { "active" } else { "" }}
+                                    hint={translate.t("LABEL.PLAN_EXPIRY_SET_UNLIMITED")}
+                                    aria_label={translate.t("LABEL.PLAN_EXPIRY_SET_UNLIMITED")}
+                                    onclick={handle_expiry_set_unlimited.clone()}
+                                />
+                                <IconButton
+                                    name="plan_expiry_calendar"
+                                    icon="Calendar"
+                                    hint={translate.t("LABEL.PLAN_EXPIRY_PICK_DURATION")}
+                                    aria_label={translate.t("LABEL.PLAN_EXPIRY_PICK_DURATION")}
+                                    onclick={handle_expiry_open_picker.clone()}
+                                />
+                            </Input>
+                            <div class="tp__api-server-dialog__section-hint">{translate.t("LABEL.PLAN_EXPIRY_HINT")}</div>
                         </div>
+                        { config_field_child!(translate.t("LABEL.STATUS"), "USER_PLAN.STATUS", {
+                            html! {
+                                <Select
+                                    name="plan_status"
+                                    aria_label={Some(translate.t("LABEL.STATUS"))}
+                                    multi_select={false}
+                                    options={plan_status_options.clone()}
+                                    on_select={handle_status_select.clone()}
+                                />
+                            }
+                        }) }
                         <Input
                             name="plan_comment"
                             field_id={Some("USER_PLAN.COMMENT".to_string())}
@@ -751,7 +846,7 @@ pub fn PlansView() -> Html {
                         name="save_plan_dialog"
                         icon="Save"
                         title={translate.t("LABEL.SAVE")}
-                        disabled={trial_error.is_some()}
+                        disabled={expiry_error.is_some()}
                         onclick={handle_dialog_save.clone()}
                     />
                 </div>
@@ -759,6 +854,18 @@ pub fn PlansView() -> Html {
         }
     } else {
         html! {}
+    };
+
+    let duration_dialog_html = if *duration_dialog_open {
+        html! {
+            <PlanDurationDialog
+                initial_value={dialog_form.expiry.clone().unwrap_or_default()}
+                on_apply={handle_duration_apply}
+                on_cancel={handle_duration_cancel}
+            />
+        }
+    } else {
+        Html::default()
     };
 
     html! {
@@ -800,6 +907,7 @@ pub fn PlansView() -> Html {
                 </Card>
             </div>
             {dialog_html}
+            {duration_dialog_html}
         </div>
     }
 }
@@ -913,17 +1021,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_plan_trial_input_accepts_valid_and_rejects_invalid() {
-        assert_eq!(validate_plan_trial_input(None), None);
+    fn validate_plan_expiry_input_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_plan_expiry_input(None), None);
         for valid in
             ["6h", "30m", "1w", "14d", "2M", "1y", "1y1M", "1y6M10d6h30m", "1y 6M 10d 6h 30m", "unlimited", "UNLIMITED"]
         {
-            let dto = UserPlanTrialDto { duration: valid.to_string() };
-            assert_eq!(validate_plan_trial_input(Some(&dto)), None, "{valid}");
+            assert_eq!(validate_plan_expiry_input(Some(valid)), None, "{valid}");
         }
         for invalid in ["", "0d", "60s", "1m1M", "1d1y", "1d1d", "1 y", "1 d", "-1d", "+1d", "1D", "10001d"] {
-            let dto = UserPlanTrialDto { duration: invalid.to_string() };
-            assert_eq!(validate_plan_trial_input(Some(&dto)), Some(MSG_PLAN_TRIAL_DURATION_INVALID), "{invalid}");
+            assert_eq!(validate_plan_expiry_input(Some(invalid)), Some(MSG_PLAN_EXPIRY_DURATION_INVALID), "{invalid}");
         }
     }
 }

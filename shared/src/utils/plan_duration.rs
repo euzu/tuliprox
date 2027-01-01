@@ -1,6 +1,7 @@
 use chrono::{DateTime, Months, TimeDelta};
+use std::fmt::Write;
 
-const MAX_PLAN_DURATION_PART: u32 = 10_000;
+pub const MAX_PLAN_DURATION_PART: u32 = 10_000;
 
 /// Parsed plan trial duration: either unlimited or a compound calendar span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,49 @@ pub enum PlanDurationError {
 
 impl PlanDuration {
     pub const fn is_unlimited(self) -> bool { matches!(self, Self::Unlimited) }
+
+    /// Validates and builds a compound span from individual unit counts.
+    /// Rejects all-zero spans and values above `MAX_PLAN_DURATION_PART`.
+    pub const fn from_parts(
+        years: u32,
+        months: u32,
+        weeks: u32,
+        days: u32,
+        hours: u32,
+        minutes: u32,
+    ) -> Result<Self, PlanDurationError> {
+        if years > MAX_PLAN_DURATION_PART
+            || months > MAX_PLAN_DURATION_PART
+            || weeks > MAX_PLAN_DURATION_PART
+            || days > MAX_PLAN_DURATION_PART
+            || hours > MAX_PLAN_DURATION_PART
+            || minutes > MAX_PLAN_DURATION_PART
+        {
+            return Err(PlanDurationError::OutOfRange);
+        }
+        if years == 0 && months == 0 && weeks == 0 && days == 0 && hours == 0 && minutes == 0 {
+            return Err(PlanDurationError::Empty);
+        }
+        Ok(Self::Span { years, months, weeks, days, hours, minutes })
+    }
+
+    /// Formats the duration into canonical compact syntax (`unlimited` or `<n><unit>` parts without spaces).
+    pub fn to_canonical_string(self) -> String {
+        match self {
+            Self::Unlimited => "unlimited".to_string(),
+            Self::Span { years, months, weeks, days, hours, minutes } => {
+                let mut out = String::new();
+                for (value, unit) in
+                    [(years, 'y'), (months, 'M'), (weeks, 'w'), (days, 'd'), (hours, 'h'), (minutes, 'm')]
+                {
+                    if value >= 1 {
+                        let _ = write!(out, "{value}{unit}");
+                    }
+                }
+                out
+            }
+        }
+    }
 
     /// Computes the UTC expiry timestamp starting from `now_ts`.
     /// Returns `None` for `Unlimited` or when the resulting date overflows chrono limits.
@@ -253,5 +297,40 @@ mod tests {
 
         assert_eq!(PlanDuration::Unlimited.expiry_from(utc_ts(2027, 1, 1, 0, 0, 0)), None);
         assert_eq!(one_year.expiry_from(i64::MAX), None);
+    }
+
+    #[test]
+    fn formats_canonical_string_and_round_trips_examples() {
+        for (input, expected) in [
+            ("30m", "30m"),
+            ("6h", "6h"),
+            ("1w", "1w"),
+            ("14d", "14d"),
+            ("2M", "2M"),
+            ("1y", "1y"),
+            ("1y1M", "1y1M"),
+            ("1y6M10d6h30m", "1y6M10d6h30m"),
+            ("1y 6M 10d", "1y6M10d"),
+            ("1y 6M 10d 6h 30m", "1y6M10d6h30m"),
+            ("  1y  2M   3w 4d 5h 6m  ", "1y2M3w4d5h6m"),
+            ("10000d", "10000d"),
+            ("unlimited", "unlimited"),
+            ("UNLIMITED", "unlimited"),
+        ] {
+            let parsed = parse_plan_duration(input).expect("valid example");
+            let canonical = parsed.to_canonical_string();
+            assert_eq!(canonical, expected, "canonical for {input:?}");
+            assert_eq!(parse_plan_duration(&canonical), Ok(parsed), "round trip for {input:?}");
+        }
+    }
+
+    #[test]
+    fn from_parts_validates_zero_and_upper_bound() {
+        assert_eq!(PlanDuration::from_parts(0, 0, 0, 0, 0, 0), Err(PlanDurationError::Empty));
+        assert_eq!(PlanDuration::from_parts(10_001, 0, 0, 0, 0, 0), Err(PlanDurationError::OutOfRange));
+        assert_eq!(PlanDuration::from_parts(0, 0, 0, 0, 0, 10_001), Err(PlanDurationError::OutOfRange));
+
+        let span = PlanDuration::from_parts(1, 6, 0, 10, 0, 0).expect("valid parts");
+        assert_eq!(span.to_canonical_string(), "1y6M10d");
     }
 }

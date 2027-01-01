@@ -3446,6 +3446,26 @@ plans:
     }
 
     #[tokio::test]
+    async fn legacy_plan_trial_yaml_is_read_as_expiry_and_saved_without_trial() {
+        let dir = tempdir().expect("temp dir");
+        let plans_path = dir.path().join("plans.yml");
+        let backup_dir = dir.path().join("backup");
+        let legacy_yaml = "plans:\n  - name: legacy_plan\n    trial:\n      duration: 7d\n";
+        tokio::fs::write(&plans_path, legacy_yaml).await.expect("write plans.yml");
+
+        let plans_path_str = plans_path.to_string_lossy().to_string();
+        let loaded = super::read_plans_file(&plans_path_str, true).expect("read plans").expect("plans found");
+        assert_eq!(loaded.plans.len(), 1);
+        assert_eq!(loaded.plans[0].expiry.as_deref(), Some("7d"));
+        assert_eq!(loaded.plans[0].trial, None);
+
+        super::save_plans(&plans_path_str, &backup_dir.to_string_lossy(), &loaded).await.expect("save plans");
+        let saved = tokio::fs::read_to_string(&plans_path).await.expect("read saved plans.yml");
+        assert!(saved.contains("expiry: 7d"), "{saved}");
+        assert!(!saved.contains("trial"), "{saved}");
+    }
+
+    #[tokio::test]
     async fn strict_read_rejects_merged_duplicate_before_migrating_credentials() {
         let dir = tempdir().expect("temp dir");
         let proxy_path = dir.path().join("api-proxy.yml");
@@ -5918,7 +5938,7 @@ plans:
 
     #[test]
     fn every_rename_entry_moves_its_reference_when_unchanged_and_drops_it_when_changed() {
-        assert_eq!(crate::env_references::ENV_RENAMES.len(), 24);
+        assert_eq!(crate::env_references::ENV_RENAMES.len(), 25);
         for (from, to) in crate::env_references::ENV_RENAMES {
             let build = |wanted_leaf: &str| {
                 let mut raw = serde_json::Value::Null;

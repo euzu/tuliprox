@@ -740,18 +740,19 @@ user:
 | `max_connections`  | Int    |    No    | `0`     | Concurrent stream limit for members whose own `max_connections` is `0`/unset. Enforcement still requires `user_access_control: true`.                                                                                                                     |
 | `soft_connections` | Int    |    No    | `0`     | Soft connection allowance inherited the same way.                                                                                                                                                                                                         |
 | `filter`           | String |    No    | `None`  | Filter DSL expression restricting the content visible to plan members (e.g. group allow/deny lists, `Quality <= 3` caps). AND-combined with a member's own `filter` if both exist.                                                                        |
-| `trial.duration`   | String |    No    | `None`  | Expiry for **new** users without an explicit `exp_date`: now + duration, status `Trial`; `unlimited` = no expiry. Format see [Plan Durations](#plan-durations). Enforcement requires `user_access_control: true`.                                         |
+| `expiry`           | String |    No    | `None`  | Expiry for **new** users without an explicit `exp_date`: now + duration; `unlimited` = no expiry. Format see [Plan Durations](#plan-durations). Enforcement requires `user_access_control: true`.                                                         |
+| `status`           | Enum   |    No    | `None`  | Default status (`Active`, `Trial`, `Expired`, `Banned`, `Disabled`, `Pending`) applied to **new** users without an explicit `status`. Enforcement requires `user_access_control: true`.                                                                   |
 | `player_features`  | Block  | No       | `None`  | Player API features and DVR permissions for users on this plan (see [Player Features](#player-features-player_features)). Overridden by user settings field-by-field.                                                                                     |
 | `comment`          | String |    No    | `None`  | Free-form description.                                                                                                                                                                                                                                    |
 
 ### Plan Durations
 
-`trial.duration` takes one or more `<number><unit>` parts with the units in this order: `y` (years), `M` (months),
+`expiry` takes one or more `<number><unit>` parts with the units in this order: `y` (years), `M` (months),
 `w` (weeks), `d` (days), `h` (hours), `m` (minutes). Units are case-sensitive, each unit appears at most once, each
 number is between 1 and 10000, and spaces are allowed between parts but not inside a part. Examples: `6h`, `30m`,
 `1w`, `14d`, `2M`, `1y`, `1y 6M 10d`, `1y6M10d6h30m`. The expiry is computed in UTC: years and months by the
 calendar (31 January + `1M` = end of February), then weeks, days, hours and minutes. `unlimited` (any case) creates
-new users without an expiry date and without `Trial` status.
+new users without an expiry date. Set `status` separately on the plan when new users should receive a default status.
 
 ### Player Features (`player_features`)
 
@@ -818,7 +819,7 @@ in the configuration takes effect immediately upon hot reload without reissuing 
 - Explicit user value > plan value > global default. "Unset" means `output_clusters` omitted or `max_connections`/`soft_connections` at `0`.
 - Filters combine as `(plan filter) AND (user filter)` — a user filter can only narrow the plan.
 - Templates (`!NAME!`) are **not** available in api-proxy filters; write the expression inline.
-- Trial windows apply only at user creation (Web UI/API); existing users and YAML-defined users are not modified.
+- Plan `expiry` and `status` apply only at user creation (Web UI/API); existing users and YAML-defined users are not modified.
   After expiry the standard `exp_date` enforcement blocks the user; automatic downgrade to another plan is not supported.
 - Plan changes take effect on config reload for YAML users and on the next load for database users; running streams are not interrupted.
 - The content filter hides entries from playlists and stream lists, blocks direct stream access to filtered items,
