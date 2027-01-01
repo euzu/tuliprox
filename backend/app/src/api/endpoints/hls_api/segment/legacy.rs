@@ -5,7 +5,7 @@ use crate::{
         model::AppState,
     },
     model::{ConfigInput, ConfigInputFlags, InputSource, ReverseProxyDisabledHeaderConfig},
-    processing::parser::hls::{classify_hls_playlist, HlsManifestSource, HlsPlaylistKind},
+    processing::parser::hls::{classify_hls_playlist, rewrite_hls_url, HlsManifestSource, HlsPlaylistKind},
     utils::{content_coding::OutboundContentCodingPolicy, request},
 };
 use axum::http::{header, HeaderMap};
@@ -142,6 +142,13 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     headers: &HeaderMap,
     cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
 ) -> Result<(String, String, HeaderMap), std::io::Error> {
+    // A playlist can name a local file; only library files are readable.
+    if request::is_file_url(&input.url) && !crate::api::api_utils::is_library_file_url(app_state, &input.url).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "HLS manifest file is outside the library directories",
+        ));
+    }
     let deadline = Duration::from_millis(app_state.hls.proxy.origin_manifest_timeout_ms().max(1));
     let fetch_options = request::RequestFetchOptions::with_attempt_idle_timeout(deadline)
         .with_content_coding(OutboundContentCodingPolicy::Identity);
@@ -334,10 +341,11 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
     };
     let base_url =
         Url::parse(master_response_url).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    let variant_url = base_url
-        .join(variant_ref)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
-        .to_string();
+    let variant_url = rewrite_hls_url(master_response_url, variant_ref)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "master playlist variant URI is not usable")
+        })?
+        .into_owned();
 
     // The joined variant URL need not select the provider or account that served the master; it is
     // derived from the master response and leaves through the route that master was fetched with.
@@ -629,6 +637,112 @@ mod tests {
         let hits = hits.lock().expect("lock").clone();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("/variant.m3u8"), "the variant request reached the origin: {hits:?}");
+        server.abort();
+    }
+
+    /// A library directory with a media playlist, and a network master that names it as variant.
+    async fn master_naming_a_library_file() -> (tempfile::TempDir, Arc<AppState>, String) {
+        let library = tempfile::tempdir().expect("library dir");
+        let playlist = library.path().join("index.m3u8");
+        tokio::fs::write(&playlist, "#EXTM3U\n#EXTINF:4,\nsegment.ts\n").await.expect("write playlist");
+        let app_state = crate::api::model::create_test_app_state(crate::model::Config {
+            library: Some(crate::model::LibraryConfig::from(&shared::model::LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![shared::model::LibraryScanDirectoryDto {
+                    enabled: true,
+                    path: library.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..crate::model::Config::default()
+        });
+        let master = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nfile://{}\n", playlist.display());
+        (library, app_state, master)
+    }
+
+    #[tokio::test]
+    async fn a_stale_child_variant_of_a_network_master_cannot_name_a_file() {
+        let (_library, app_state, master) = master_naming_a_library_file().await;
+        let input = ConfigInput { name: Arc::from("input_master"), ..ConfigInput::default() };
+
+        let result = super::resolve_stale_child_master_variant(
+            &app_state,
+            &input,
+            None,
+            &master,
+            "http://origin.example/master.m3u8",
+            &HeaderMap::new(),
+            &HeaderMap::new(),
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            result.map(|(content, ..)| content).map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_probe_of_a_network_master_cannot_name_a_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_library, app_state, master) = master_naming_a_library_file().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let url = format!("http://{}/master.m3u8", listener.local_addr().expect("origin addr"));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{master}", master.len());
+                let mut request = [0_u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let input = Arc::new(ConfigInput { name: Arc::from("input_master"), ..ConfigInput::default() });
+        let member = tuliprox_repository::failover_group_repository::GroupMember {
+            member_vid: shared::model::VirtualId::new(1),
+            input_name: Arc::from("input_master"),
+            provider_id: 1,
+            input_stream_id: Arc::from("1"),
+            url: url.into(),
+            item_type: shared::model::PlaylistItemType::LiveHls,
+            cluster: shared::model::XtreamCluster::Live,
+            title: Arc::from("channel"),
+            archive: None,
+            epg_channel_id: None,
+            additional_properties: None,
+            input_url: Arc::from(""),
+            upstream_user_agent: None,
+            group: None,
+        };
+        let target = crate::model::ConfigTarget::from(&shared::model::ConfigTargetDto {
+            id: 1,
+            name: "default".to_string(),
+            ..Default::default()
+        });
+
+        let result = super::super::group_start::probe_selected_manifest(
+            &app_state,
+            &target,
+            &input,
+            &member,
+            None,
+            &HeaderMap::new(),
+            false,
+            None,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await;
+
+        assert_eq!(
+            result.map(|probed| probed.content).map_err(|class| format!("{class:?}")),
+            Err("Stream".to_string())
+        );
         server.abort();
     }
 }

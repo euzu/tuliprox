@@ -396,7 +396,7 @@ pub(super) fn single_variant_url(body: &str, master_url: &str) -> Option<Url> {
             variant_pending = false;
         }
     }
-    let url = Url::parse(&rewrite_hls_url(master_url, variant?)).ok()?;
+    let url = Url::parse(&rewrite_hls_url(master_url, variant?)?).ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
 

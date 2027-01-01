@@ -383,25 +383,40 @@ fn has_same_origin(left: &Url, right: &Url) -> bool {
 /// Rewrites an HLS URI relative to a base playlist URL.
 /// Bounded Flussonic archives inherit source queries for resources on the same origin.
 /// Other absolute URIs are returned unchanged.
-pub fn rewrite_hls_url<'a>(base: &'a str, reference: &'a str) -> Cow<'a, str> {
+/// `None` for a URI the proxy must not use: only a local playlist may name files or other schemes.
+pub fn rewrite_hls_url<'a>(base: &'a str, reference: &'a str) -> Option<Cow<'a, str>> {
     rewrite_hls_url_with_archive_context(base, reference, false)
 }
 
-fn rewrite_hls_url_with_archive_context<'a>(base: &'a str, reference: &'a str, bounded_archive: bool) -> Cow<'a, str> {
+/// `data:` and `skd:` URIs in tag attributes are resolved by the player, never by the proxy.
+pub fn is_player_resolved_hls_uri(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|url| matches!(url.scheme(), "data" | "skd"))
+}
+
+fn rewrite_hls_url_with_archive_context<'a>(
+    base: &'a str,
+    reference: &'a str,
+    bounded_archive: bool,
+) -> Option<Cow<'a, str>> {
     if let Ok(target) = Url::parse(reference) {
-        if let Ok(base_url) = Url::parse(base) {
+        let base_url = Url::parse(base).ok();
+        let is_local_playlist = base_url.as_ref().is_some_and(|base_url| base_url.scheme() == "file");
+        if !is_local_playlist && !matches!(target.scheme(), "http" | "https" | "provider") {
+            return None;
+        }
+        if let Some(base_url) = base_url {
             if (bounded_archive || is_bounded_flussonic_hls_url(&base_url)) && has_same_origin(&base_url, &target) {
-                return Cow::Owned(preserve_bounded_archive_query(&base_url, target).into());
+                return Some(Cow::Owned(preserve_bounded_archive_query(&base_url, target).into()));
             }
         }
-        return Cow::Borrowed(reference);
+        return Some(Cow::Borrowed(reference));
     }
 
     let Ok(base_url) = Url::parse(base) else {
-        return Cow::Borrowed(reference);
+        return Some(Cow::Borrowed(reference));
     };
 
-    base_url.join(reference).map_or(Cow::Borrowed(reference), |mut target| {
+    let rewritten = base_url.join(reference).map_or(Cow::Borrowed(reference), |mut target| {
         let is_same_origin = has_same_origin(&target, &base_url);
         if is_same_origin {
             target = if bounded_archive || is_bounded_flussonic_hls_url(&base_url) {
@@ -418,7 +433,8 @@ fn rewrite_hls_url_with_archive_context<'a>(base: &'a str, reference: &'a str, b
         } else {
             target.into()
         })
-    })
+    });
+    Some(rewritten)
 }
 
 fn bounded_archive_session_virtual_id(token: &str, username: &str) -> Option<u32> {
@@ -441,7 +457,11 @@ fn bounded_archive_session_virtual_id(token: &str, username: &str) -> Option<u32
     }
 }
 
-fn rewrite_hls_resource_url<'a>(props: &'a RewriteHlsProps, reference: &'a str, username: &str) -> Cow<'a, str> {
+fn rewrite_hls_resource_url<'a>(
+    props: &'a RewriteHlsProps,
+    reference: &'a str,
+    username: &str,
+) -> Option<Cow<'a, str>> {
     // The range identity survives child playlists whose filenames no longer identify the archive.
     let bounded_archive = props.user_token.and_then(|token| bounded_archive_session_virtual_id(token, username))
         == Some(props.virtual_id);
@@ -453,16 +473,19 @@ fn rewrite_uri_attrib<'a>(
     props: &RewriteHlsProps,
     user: &ProxyUserCredentials,
     playlist_kind: HlsPlaylistKind,
-) -> Cow<'a, str> {
+) -> Option<Cow<'a, str>> {
     let Some(caps) = CONSTANTS.re_hls_uri.captures(line) else {
-        return Cow::Borrowed(line);
+        return Some(Cow::Borrowed(line));
     };
 
     let uri = &caps[1];
-    let rewritten = rewrite_hls_resource_url(props, uri, &user.username);
+    if is_player_resolved_hls_uri(uri) {
+        return Some(Cow::Borrowed(line));
+    }
+    let rewritten = rewrite_hls_resource_url(props, uri, &user.username)?;
     let final_uri = rewrite_resource_uri(props, user, &rewritten, tag_uri_resource_kind(playlist_kind, line));
 
-    Cow::Owned(CONSTANTS.re_hls_uri.replace(line, format!(r#"URI="{final_uri}""#)).to_string())
+    Some(Cow::Owned(CONSTANTS.re_hls_uri.replace(line, format!(r#"URI="{final_uri}""#)).to_string()))
 }
 
 fn rewrite_resource_uri(
@@ -555,7 +578,9 @@ pub fn rewrite_hls(user: &ProxyUserCredentials, props: &RewriteHlsProps) -> Stri
                     inserted_rebase_header = true;
                 }
             }
-            let rewritten = rewrite_uri_attrib(line, props, user, playlist_kind);
+            let Some(rewritten) = rewrite_uri_attrib(line, props, user, playlist_kind) else {
+                continue;
+            };
             if pinned_iv_base.is_some() && line.starts_with("#EXT-X-KEY:") {
                 match identity_key_iv(line) {
                     IdentityKeyIv::Implicit => {
@@ -593,7 +618,9 @@ pub fn rewrite_hls(user: &ProxyUserCredentials, props: &RewriteHlsProps) -> Stri
             }
             segment_index = segment_index.saturating_add(1);
         }
-        let target_url = rewrite_hls_resource_url(props, line, &user.username);
+        let Some(target_url) = rewrite_hls_resource_url(props, line, &user.username) else {
+            continue;
+        };
         result.push(rewrite_resource_uri(props, user, &target_url, uri_line_resource_kind(playlist_kind)));
     }
     result.push("\r\n".to_string());
@@ -649,8 +676,8 @@ mod test {
     use super::{
         classify_hls_playlist, create_hls_resource_token, get_hls_session_token_and_url_from_token,
         media_playlist_discontinuity_sequence, media_playlist_media_sequence, media_playlist_segment_count,
-        rewrite_hls, rewrite_hls_resource_url, rewrite_hls_url, HlsManifestSource, HlsMediaSequenceRebase,
-        HlsPlaylistKind, HlsResourceKind, HlsResourceToken, RewriteHlsProps, TOKEN_SEPARATOR_STR,
+        rewrite_hls, HlsManifestSource, HlsMediaSequenceRebase, HlsPlaylistKind, HlsResourceKind, HlsResourceToken,
+        RewriteHlsProps, TOKEN_SEPARATOR_STR,
     };
     use rand::Rng;
     use shared::{
@@ -659,12 +686,70 @@ mod test {
     };
     use tuliprox_core::model::ProxyUserCredentials;
 
+    fn rewrite_hls_url<'a>(base: &'a str, reference: &'a str) -> std::borrow::Cow<'a, str> {
+        super::rewrite_hls_url(base, reference).expect("usable reference")
+    }
+
+    fn rewrite_hls_resource_url<'a>(
+        props: &'a RewriteHlsProps,
+        reference: &'a str,
+        username: &str,
+    ) -> std::borrow::Cow<'a, str> {
+        super::rewrite_hls_resource_url(props, reference, username).expect("usable reference")
+    }
+
     #[test]
     fn test_token_size() {
         for _i in 0..10_000 {
             let session_token = rand::rng().next_u32();
             assert_eq!(u32_to_base64(session_token).len(), 6);
         }
+    }
+
+    #[test]
+    fn media_playlist_drops_references_with_local_or_unknown_schemes() {
+        let secret = [7; 16];
+        let content = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://drm.example.com\"\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"file:///etc/passwd\"\n",
+            "#EXTINF:4,\nfile:///etc/passwd\n",
+            "#EXTINF:4,\n FILE:/etc/passwd\n",
+            "#EXTINF:4,\ndata:text/plain,x\n",
+            "#EXTINF:4,\nseg.ts\n",
+            "#EXTINF:4,\nprovider://cdn/seg.ts\n",
+            "#EXTINF:4,\nhttps://cdn.example/seg.ts\n",
+        );
+        let rewritten = rewrite_hls(
+            &ProxyUserCredentials::default(),
+            &RewriteHlsProps {
+                secret: &secret,
+                base_url: "http://proxy",
+                content,
+                hls_url: "http://origin.example.com/live/media.m3u8".to_string(),
+                target_id: 1,
+                virtual_id: 42,
+                input_id: 1,
+                user_token: None,
+                origin_provider: None,
+                origin_member_vid: None,
+                playlist_kind: None,
+                rebase: None,
+            },
+        );
+
+        let sealed_urls: Vec<String> = rewritten
+            .lines()
+            .filter_map(|line| line.rsplit_once('/'))
+            .filter_map(|(_, token)| get_hls_session_token_and_url_from_token(&secret, token.trim_end_matches('"')))
+            .map(|token| token.url)
+            .collect();
+        assert_eq!(
+            sealed_urls,
+            ["http://origin.example.com/live/seg.ts", "provider://cdn/seg.ts", "https://cdn.example/seg.ts"]
+        );
+        assert!(!rewritten.contains("#EXT-X-KEY"));
+        assert!(rewritten.contains("\r\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://drm.example.com\"\r\n"));
     }
 
     #[test]

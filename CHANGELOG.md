@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Security: an upstream HLS playlist can no longer make the proxy read local files. A playlist loaded over the network
+  may only name `http`, `https` and `provider` URIs; other references (for example `file:`) are dropped, while `data:`
+  and `skd:` key URIs are now handed to the player unchanged. The HLS manifest and segment routes read a `file://` URL
+  only from a library directory. A relative DVR path sent by a player can no longer switch the request to another
+  scheme, host or port.
 - Security: the Web UI status and log websockets (`/ws`, `/ws/logs`) are no longer served when the Web UI is
   disabled (routes are chosen at startup, so disabling the Web UI takes effect after a restart). Before, a headless
   setup answered them without any authentication, which exposed active users, client IPs, provider stream URLs and
