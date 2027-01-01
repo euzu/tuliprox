@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Security: the Web UI status and log websockets (`/ws`, `/ws/logs`) are no longer served when the Web UI is
-  disabled. Before, a headless setup answered them without any authentication, which exposed active users, client IPs,
+  disabled (routes are chosen at startup, so disabling the Web UI takes effect after a restart). Before, a headless setup answered them without any authentication, which exposed active users, client IPs,
   provider stream URLs and the log, and allowed ending streams.
 - Added: Xtream provider-reported `max_connections`, `active_cons`, `status`, and `exp_date` visibility across
   playlist logins, `panel_api`, and an opt-in `AliasAccountCheck` schedule task (`options.alias_account_check`, default
