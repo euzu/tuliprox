@@ -232,5 +232,16 @@
     &__grid {
       grid-template-columns: minmax(0, 1fr);
     }
+
+    // On a phone both buttons share the width and are tall enough for a finger.
+    .tp__dialog__toolbar-left,
+    .tp__dialog__toolbar-right,
+    .tp__dialog__toolbar .tp__text-button {
+      flex: 1 1 0;
+    }
+
+    .tp__dialog__toolbar .tp__text-button {
+      min-height: size.$web-player-touch-height;
+    }
   }
 }
