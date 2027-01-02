@@ -6,12 +6,19 @@ use super::{
     },
     *,
 };
-use crate::parser::xmltv::PreserveProgrammeRows;
+use crate::{
+    parser::xmltv::PreserveProgrammeRows,
+    processor::generated_epg::{
+        attach_generated_epg, capture_generated_epg_for_slice, retain_generated_epg_referenced_by_groups,
+        GeneratedEpgOrigins, TargetGeneratedEpg,
+    },
+};
 use shared::{
+    defaults::MAX_GENERATED_PROGRAMMES,
     model::{FieldDelta, ItemOverride, TargetType},
     utils::sanitize_sensitive_info,
 };
-use tuliprox_core::model::{ConfigSource, MovieGuideChannels, SourcesConfig};
+use tuliprox_core::model::{ConfigSource, GeneratedGuide, MovieGuideChannels, SourcesConfig};
 
 pub(crate) fn join_arc_strs(values: &[Arc<str>], separator: &str) -> String {
     let mut result = String::new();
@@ -620,6 +627,8 @@ pub(crate) struct PreparedTarget {
     pub(crate) target: ConfigTarget,
     pub(crate) playlist: Vec<PlaylistGroup>,
     pub(crate) epg: Vec<Epg>,
+    pub(crate) generated_epg: GeneratedGuide,
+    pub(crate) generated_epg_origins: GeneratedEpgOrigins,
     pub(crate) processing: PipelineStats,
     pub(crate) accepted_empty_clusters: ClusterFlags,
     /// True when the candidate is empty because hidden overrides
@@ -712,6 +721,8 @@ pub(crate) async fn prepare_playlist_for_target<
 
     let mut duplicates: HashSet<UUIDType> = HashSet::new();
     let mut new_epg = vec![];
+    let mut generated_epg = TargetGeneratedEpg::new(MAX_GENERATED_PROGRAMMES);
+    let now_secs = i64::try_from(shared::utils::current_time_secs()).unwrap_or(0);
     let mut new_playlist: Vec<PlaylistGroup> = vec![];
     let mut aggregate_outcome = PipelineOutcome::hidden_aggregate();
     let previous_error_count = errors.len();
@@ -829,6 +840,14 @@ pub(crate) async fn prepare_playlist_for_target<
             if !locked.is_empty() {
                 reapply_to_fpl(&mut processed_fpl, &locked);
             }
+            capture_generated_epg_for_slice(
+                target,
+                &mut processed_fpl,
+                &new_epg[input_epg_start..],
+                &locked,
+                &mut generated_epg,
+                now_secs,
+            );
         }
         log_memory_snapshot(
             format!("target '{}' input '{}' after_epg_apply", target.name, processed_fpl.input.name).as_str(),
@@ -856,7 +875,7 @@ pub(crate) async fn prepare_playlist_for_target<
             }
         }
         if clear_invalid_epg_ids && processed_fpl.epg.is_some() {
-            clear_invalid_live_epg_ids(&mut processed_fpl, &new_epg[input_epg_start..]);
+            clear_invalid_live_epg_ids(&mut processed_fpl, &new_epg[input_epg_start..], Some(&generated_epg.guide));
             let locked = target_overrides.target_locked();
             if !locked.is_empty() {
                 reapply_to_fpl(&mut processed_fpl, &locked);
@@ -896,7 +915,11 @@ pub(crate) async fn prepare_playlist_for_target<
                     }
                 }
                 if clear_case {
-                    clear_invalid_live_epg_ids(&mut hidden_fpl, &new_epg[input_epg_start..]);
+                    clear_invalid_live_epg_ids(
+                        &mut hidden_fpl,
+                        &new_epg[input_epg_start..],
+                        Some(&generated_epg.guide),
+                    );
                     let locked = target_overrides.target_locked();
                     if !locked.is_empty() {
                         reapply_to_fpl(&mut hidden_fpl, &locked);
@@ -917,6 +940,7 @@ pub(crate) async fn prepare_playlist_for_target<
         tokio::task::yield_now().await;
     }
     catchup_loss.end_inputs();
+    generated_epg.log_summary(&target.name);
     step.tick("filter rename map + epg");
     log_memory_snapshot(format!("target '{}' after_filter_rename_map_epg", target.name).as_str());
     step.stop("Preparing playlist");
@@ -941,6 +965,8 @@ pub(crate) async fn prepare_playlist_for_target<
         target: target.clone(),
         playlist: new_playlist,
         epg: new_epg,
+        generated_epg: generated_epg.guide,
+        generated_epg_origins: generated_epg.origins,
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
         // Only a hidden candidate that survived the AfterEpg replay
@@ -2053,6 +2079,8 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let persist_admitted_xtream: Option<Vec<&PlaylistItem>> =
         persist_admitted_xtream_owned.as_ref().map(|items| items.iter().collect());
     retain_epg_referenced_by_groups(&finalized_base, &mut new_epg);
+    let mut generated_epg = prepared.generated_epg;
+    retain_generated_epg_referenced_by_groups(&finalized_base, &mut generated_epg);
 
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
     let output_specs: Vec<CatchupOutputSpec> = target
@@ -2061,14 +2089,16 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         .map(|output| CatchupOutputSpec { output: TargetType::from(output), filter: output.filter().cloned() })
         .collect();
     let loss_data = CatchupLossData { summary: prepared.catchup_loss.summary(), outputs: output_specs };
-    let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) = compute_target_analytics(
-        &config.storage_dir,
-        &prepared.analytics_input,
-        &finalized_base,
-        watch_playlist,
-        &new_epg,
-        Some(&loss_data),
-    );
+    let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) =
+        compute_target_analytics_with_generated(
+            &config.storage_dir,
+            &prepared.analytics_input,
+            &finalized_base,
+            watch_playlist,
+            &new_epg,
+            Some((&generated_epg, &prepared.generated_epg_origins)),
+            Some(&loss_data),
+        );
 
     // Merging a guide takes seconds and may write temp files, so it stays off the async threads.
     let guide_target = target.clone();
@@ -2082,7 +2112,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     // existing on-disk EPG with nothing and discard the previously persisted artifact
     // on a transient error.
     let merged_epg = match merged {
-        Ok(epg) => epg,
+        Ok(epg) => attach_generated_epg(epg, generated_epg),
         Err(err) => {
             let result_error = TuliproxError::new(err.kind(), err.message());
             errors.push(err);

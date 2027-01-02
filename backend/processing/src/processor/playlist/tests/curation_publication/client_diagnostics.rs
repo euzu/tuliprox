@@ -47,6 +47,8 @@ async fn curation_tmdb_client_construction_reports_safe_phases_and_continues_pub
                     target: run.target.clone(),
                     playlist: changed,
                     epg: Vec::new(),
+                    generated_epg: tuliprox_core::model::GeneratedGuide::default(),
+                    generated_epg_origins: HashMap::default(),
                     processing: PipelineStats::default(),
                     accepted_empty_clusters: ClusterFlags::empty(),
                     intentional_empty: false,

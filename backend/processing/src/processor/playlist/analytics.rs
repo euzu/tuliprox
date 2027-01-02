@@ -1,5 +1,5 @@
 use super::transform::CatchupLossSummary;
-use crate::{epg::epg_source_label, input_cache::InputStatus};
+use crate::{epg::epg_source_label, input_cache::InputStatus, processor::generated_epg::GeneratedEpgOrigins};
 use log::warn;
 use shared::{
     foundation::{Filter, ValueProvider},
@@ -16,7 +16,7 @@ use std::{
     time::Instant,
 };
 use tuliprox_core::{
-    model::{Config, Epg, EpgConfig},
+    model::{Config, Epg, EpgConfig, EpgSourceType, GeneratedChannel, GeneratedGuide, GuidePlan},
     utils::with_folded_epg_id,
 };
 use tuliprox_repository::{
@@ -225,6 +225,76 @@ fn build_epg_lookup(new_epg: &[Epg]) -> HashMap<String, EpgGuideChannelRef<'_>> 
     epg_map
 }
 
+fn generated_channel_max_stop(channel: &GeneratedChannel) -> Option<i64> {
+    let (window_start, window_end) = tuliprox_parser::guide_gen::window_bounds(&channel.window).ok()?;
+    match &channel.plan {
+        GuidePlan::Blocks { .. } | GuidePlan::Gaps(_) => Some(window_end),
+        GuidePlan::Event { start, stop, upcoming, ended, .. } => {
+            let mut max_stop = (*start < window_end && *stop > window_start).then_some(*stop);
+            if upcoming.is_some() && *start > window_start {
+                let end = window_end.min(*start);
+                if end > window_start {
+                    max_stop = Some(max_stop.map_or(end, |current| current.max(end)));
+                }
+            }
+            if ended.is_some() && *stop < window_end {
+                max_stop = Some(max_stop.map_or(window_end, |current| current.max(window_end)));
+            }
+            max_stop
+        }
+    }
+}
+
+fn first_generated_source_idx(analytics_input: &TargetAnalyticsInput, input_name: &str) -> u16 {
+    analytics_input
+        .source_info
+        .inputs
+        .iter()
+        .find(|input| input.name == input_name)
+        .and_then(|input| input.epg.as_ref())
+        .and_then(|epg| epg.sources.iter().position(|source| source.source_type == EpgSourceType::Generated))
+        .and_then(|idx| u16::try_from(idx).ok())
+        .unwrap_or(0)
+}
+
+fn insert_generated_lookup<'a>(
+    gen_map: &mut HashMap<String, EpgGuideChannelRef<'a>>,
+    guide: &'a GeneratedGuide,
+    origins: Option<&'a GeneratedEpgOrigins>,
+    fallback_input: &'a str,
+    analytics_input: &'a TargetAnalyticsInput,
+) {
+    for channel in guide.channels() {
+        let folded_id = with_folded_epg_id(&channel.id, ToString::to_string);
+        let (input_name, source_idx) = match origins.and_then(|map| map.get(folded_id.as_str())) {
+            Some((input, idx)) => (input.as_ref(), *idx),
+            None => (fallback_input, first_generated_source_idx(analytics_input, fallback_input)),
+        };
+        let max_stop = generated_channel_max_stop(channel);
+        gen_map.entry(folded_id).or_insert(EpgGuideChannelRef { input_name, source_idx, max_stop });
+    }
+}
+
+fn build_generated_lookup<'a>(
+    new_epg: &'a [Epg],
+    generated: Option<(&'a GeneratedGuide, &'a GeneratedEpgOrigins)>,
+    analytics_input: &'a TargetAnalyticsInput,
+) -> HashMap<String, EpgGuideChannelRef<'a>> {
+    let mut gen_map = HashMap::new();
+    if let Some((guide, origins)) = generated {
+        if !guide.is_empty() {
+            insert_generated_lookup(&mut gen_map, guide, Some(origins), "", analytics_input);
+        }
+    }
+    for epg in new_epg {
+        if !epg.generated.is_empty() {
+            let input_name = epg.input_name.as_deref().unwrap_or("");
+            insert_generated_lookup(&mut gen_map, &epg.generated, None, input_name, analytics_input);
+        }
+    }
+    gen_map
+}
+
 /// Sorts group counts descending by count, then ascending by name.
 fn sort_group_counts(mut vec: Vec<GroupCount>) -> Vec<GroupCount> {
     vec.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
@@ -351,6 +421,7 @@ impl<'a> PlaylistItemsStats<'a> {
         item: &'a PlaylistItem,
         group_title: &'a str,
         epg_map: &HashMap<String, EpgGuideChannelRef<'a>>,
+        gen_map: &HashMap<String, EpgGuideChannelRef<'a>>,
     ) {
         let mut is_mapped = false;
         if let Some(epg_id) = item.header.epg_channel_id.as_deref() {
@@ -358,15 +429,14 @@ impl<'a> PlaylistItemsStats<'a> {
                 if let Some(guide_ref) = with_folded_epg_id(epg_id, |folded| epg_map.get(folded)) {
                     is_mapped = true;
                     self.epg_mapped += 1;
-                    let key = (guide_ref.input_name, guide_ref.source_idx);
-                    *self.source_mapped_counts.entry(key).or_default() += 1;
-                    if let Some(stop) = guide_ref.max_stop {
-                        let current_source_max = self.source_max_stops.entry(key).or_insert(stop);
-                        *current_source_max = (*current_source_max).max(stop);
-
-                        let current_overall = self.overall_guide_until.unwrap_or(stop);
-                        self.overall_guide_until = Some(current_overall.max(stop));
+                    self.record_source_coverage(guide_ref);
+                }
+                if let Some(gen_ref) = with_folded_epg_id(epg_id, |folded| gen_map.get(folded)) {
+                    if !is_mapped {
+                        is_mapped = true;
+                        self.epg_mapped += 1;
                     }
+                    self.record_source_coverage(gen_ref);
                 }
             }
         }
@@ -415,6 +485,18 @@ impl<'a> PlaylistItemsStats<'a> {
                 item.header.epg_channel_id.as_deref(),
                 &item.header.input_name,
             );
+        }
+    }
+
+    fn record_source_coverage(&mut self, guide_ref: &EpgGuideChannelRef<'a>) {
+        let key = (guide_ref.input_name, guide_ref.source_idx);
+        *self.source_mapped_counts.entry(key).or_default() += 1;
+        if let Some(stop) = guide_ref.max_stop {
+            let current_source_max = self.source_max_stops.entry(key).or_insert(stop);
+            *current_source_max = (*current_source_max).max(stop);
+
+            let current_overall = self.overall_guide_until.unwrap_or(stop);
+            self.overall_guide_until = Some(current_overall.max(stop));
         }
     }
 
@@ -471,18 +553,24 @@ fn build_epg_source_rows(
                 analytics_input.source_info.input_statuses.get(&input_info.name).unwrap_or(&default_status);
 
             for (idx, epg_source) in epg_config.sources.iter().enumerate() {
-                let label = epg_source_label(&epg_source.url);
                 let kind = EpgSourceTypeDto::from(epg_source.source_type);
+                let (label, url, fetched_at, failed_at, error) = if epg_source.source_type == EpgSourceType::Generated {
+                    let label = epg_source.name.as_deref().unwrap_or("generated").to_string();
+                    (label, String::new(), None, None, None)
+                } else {
+                    let label = epg_source_label(&epg_source.url);
+                    let fetch_status = input_status
+                        .epg_sources
+                        .get(idx)
+                        .filter(|e| e.label == label)
+                        .or_else(|| input_status.epg_sources.iter().find(|e| e.label == label));
 
-                let fetch_status = input_status
-                    .epg_sources
-                    .get(idx)
-                    .filter(|e| e.label == label)
-                    .or_else(|| input_status.epg_sources.iter().find(|e| e.label == label));
-
-                let fetched_at = fetch_status.and_then(|s| s.fetched_at);
-                let failed_at = fetch_status.and_then(|s| if s.failed_at > s.fetched_at { s.failed_at } else { None });
-                let error = if failed_at.is_some() { fetch_status.and_then(|s| s.error.clone()) } else { None };
+                    let fetched_at = fetch_status.and_then(|s| s.fetched_at);
+                    let failed_at =
+                        fetch_status.and_then(|s| if s.failed_at > s.fetched_at { s.failed_at } else { None });
+                    let error = if failed_at.is_some() { fetch_status.and_then(|s| s.error.clone()) } else { None };
+                    (label, sanitize_sensitive_info(&epg_source.url).into_owned(), fetched_at, failed_at, error)
+                };
 
                 #[allow(clippy::cast_possible_truncation)]
                 let mapped_channels =
@@ -502,7 +590,7 @@ fn build_epg_source_rows(
                 sources.push(EpgSourceAnalytics {
                     input: input_info.name.clone(),
                     label,
-                    url: sanitize_sensitive_info(&epg_source.url).into_owned(),
+                    url,
                     kind,
                     mapped_channels,
                     guide_days,
@@ -645,17 +733,38 @@ fn count_output_status(
 }
 
 pub fn compute_target_analytics(
-    _storage_dir: &str,
+    storage_dir: &str,
     analytics_input: &TargetAnalyticsInput,
     base_playlist: &[PlaylistGroup],
     watch_playlist: &[PlaylistGroup],
     new_epg: &[Epg],
     loss: Option<&CatchupLossData>,
 ) -> (TargetAnalyticsDto, String, String, String) {
+    compute_target_analytics_with_generated(
+        storage_dir,
+        analytics_input,
+        base_playlist,
+        watch_playlist,
+        new_epg,
+        None,
+        loss,
+    )
+}
+
+pub(crate) fn compute_target_analytics_with_generated(
+    _storage_dir: &str,
+    analytics_input: &TargetAnalyticsInput,
+    base_playlist: &[PlaylistGroup],
+    watch_playlist: &[PlaylistGroup],
+    new_epg: &[Epg],
+    generated: Option<(&GeneratedGuide, &GeneratedEpgOrigins)>,
+    loss: Option<&CatchupLossData>,
+) -> (TargetAnalyticsDto, String, String, String) {
     let now = shared::utils::current_time_secs();
     let took_secs = analytics_input.started.elapsed().as_secs();
 
     let epg_map = build_epg_lookup(new_epg);
+    let gen_map = build_generated_lookup(new_epg, generated, analytics_input);
     let output_specs: &[CatchupOutputSpec] = loss.map_or(&[], |loss| loss.outputs.as_slice());
     let catchup_loss_csv =
         loss.map_or_else(|| CATCHUP_LOSS_CSV_HEADER.to_string(), |loss| build_catchup_loss_csv(&loss.summary));
@@ -671,7 +780,7 @@ pub fn compute_target_analytics(
             match item.header.xtream_cluster {
                 XtreamCluster::Live => {
                     live_in_group += 1;
-                    stats.accumulate_live_item(item, group_title, &epg_map);
+                    stats.accumulate_live_item(item, group_title, &epg_map, &gen_map);
                 }
                 XtreamCluster::Video => {
                     vod_in_group += 1;

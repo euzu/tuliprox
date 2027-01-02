@@ -276,6 +276,8 @@ impl Publication {
                 input_name: None,
                 generated: std::sync::Arc::default(),
             }],
+            generated_epg: tuliprox_core::model::GeneratedGuide::default(),
+            generated_epg_origins: HashMap::default(),
             processing: PipelineStats::default(),
             accepted_empty_clusters: ClusterFlags::empty(),
             intentional_empty: false,

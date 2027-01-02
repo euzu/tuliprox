@@ -175,6 +175,29 @@ async fn tmdb_and_mixed_failures_preserve_the_empty_mixed_output_guard() {
     }
 }
 
+fn empty_prepared_target(
+    target: ConfigTarget,
+    playlist: Vec<PlaylistGroup>,
+    accepted_empty_clusters: ClusterFlags,
+) -> PreparedTarget {
+    PreparedTarget {
+        target,
+        playlist,
+        epg: Vec::new(),
+        generated_epg: tuliprox_core::model::GeneratedGuide::default(),
+        generated_epg_origins: HashMap::default(),
+        processing: PipelineStats::default(),
+        accepted_empty_clusters,
+        intentional_empty: false,
+        hidden_eligible_items: Vec::new(),
+        catchup_loss: CatchupLossTracker::new(),
+        library_empty: tuliprox_repository::LibraryEmptyPublication::None,
+        analytics_input: TargetAnalyticsInput::default(),
+        overrides: Arc::new(TargetOverrideSet::empty(None)),
+        channel_order: None,
+    }
+}
+
 async fn assert_curation_preserves_empty_mixed_output_guard(canonical: Option<shared::model::CurationConfigDto>) {
     let directory = tempdir().expect("tempdir");
     let app_config = app_config(directory.path());
@@ -246,20 +269,7 @@ async fn assert_curation_preserves_empty_mixed_output_guard(canonical: Option<sh
         .map_or(0, |storage| storage.vod.len());
 
     let context = processing_context(Arc::clone(&app_config), Some(Arc::clone(&playlist_state)));
-    let prepared = PreparedTarget {
-        target,
-        playlist: Vec::new(),
-        epg: Vec::new(),
-        processing: PipelineStats::default(),
-        accepted_empty_clusters: ClusterFlags::Vod,
-        intentional_empty: false,
-        hidden_eligible_items: Vec::new(),
-        catchup_loss: CatchupLossTracker::new(),
-        library_empty: tuliprox_repository::LibraryEmptyPublication::None,
-        analytics_input: TargetAnalyticsInput::default(),
-        overrides: Arc::new(TargetOverrideSet::empty(None)),
-        channel_order: None,
-    };
+    let prepared = empty_prepared_target(target, Vec::new(), ClusterFlags::Vod);
 
     let (result, errors, _) = finalize_prepared_target(Arc::new(context), prepared).await;
 
@@ -343,20 +353,7 @@ async fn complete_empty_curation_publishes_empty_watch_group_state() {
     assert_eq!(before.len(), 1);
 
     let context = processing_context(Arc::clone(&app_config), None);
-    let prepared = PreparedTarget {
-        target,
-        playlist: seeded,
-        epg: Vec::new(),
-        processing: PipelineStats::default(),
-        accepted_empty_clusters: ClusterFlags::empty(),
-        intentional_empty: false,
-        hidden_eligible_items: Vec::new(),
-        catchup_loss: CatchupLossTracker::new(),
-        library_empty: tuliprox_repository::LibraryEmptyPublication::None,
-        analytics_input: TargetAnalyticsInput::default(),
-        overrides: Arc::new(TargetOverrideSet::empty(None)),
-        channel_order: None,
-    };
+    let prepared = empty_prepared_target(target, seeded, ClusterFlags::empty());
     let (result, errors, _) = finalize_prepared_target(Arc::new(context), prepared).await;
     server.await.expect("Trakt server should finish");
 

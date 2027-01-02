@@ -1993,4 +1993,21 @@ mod tests {
         assert!(live_foreign.exists(), "a recent artifact may belong to another live process");
         assert!(unrelated.exists(), "only artifacts are removed");
     }
+
+    #[tokio::test]
+    async fn get_xmltv_skips_generated_sources_without_downloading() {
+        let dir = tempdir().expect("temp dir");
+        let ctx = test_epg_context(dir.path());
+        let mut gen_source = source(EpgSourceType::Generated, "", None);
+        gen_source.name = Some("events".intern());
+        let input = ConfigInput {
+            name: "prov".intern(),
+            epg: Some(EpgConfig { configured_sources: None, sources: vec![gen_source], smart_match: None }),
+            ..ConfigInput::default()
+        };
+
+        let (guide, errors) = get_xmltv(&ctx, &input, None, dir.path().to_string_lossy().as_ref()).await;
+        assert!(guide.is_none());
+        assert!(errors.is_empty());
+    }
 }

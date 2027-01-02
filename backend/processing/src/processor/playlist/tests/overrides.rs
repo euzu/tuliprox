@@ -1334,7 +1334,7 @@ async fn edited_epg_id_drives_assignment_and_is_not_cleared_or_recased() {
     };
 
     crate::processor::epg::adopt_guide_live_epg_id_case(&mut fpl, &epg_sources);
-    crate::processor::epg::clear_invalid_live_epg_ids(&mut fpl, &epg_sources);
+    crate::processor::epg::clear_invalid_live_epg_ids(&mut fpl, &epg_sources, None);
 
     let locked = set.target_locked();
     reapply_to_fpl(&mut fpl, &locked);
