@@ -130,3 +130,70 @@ async fn failed_m3u_write_keeps_a_preexisting_radio_lineup_marker() {
         "a marker that predates this attempt must survive its failure"
     );
 }
+
+#[tokio::test]
+async fn persist_playlist_views_errors_when_memory_cache_enabled_without_playlist_state() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let target =
+        target_with_options("missing-memory-cache-state", vec![TargetOutput::M3u(M3uTargetOutput::default())], true);
+    let mut playlist =
+        vec![target_video_group("Movie", UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000032"))];
+
+    let result = persist_playlist_views(
+        &app_config,
+        &mut playlist,
+        None,
+        None,
+        &target,
+        None,
+        TargetPlaylistPersistOptions::default(),
+    )
+    .await;
+
+    let errors = result.expect_err("use_memory_cache without playlist_state must error");
+    assert!(errors.iter().any(|e| e.to_string().contains("configured memory cache is unavailable")));
+}
+
+#[tokio::test]
+async fn persist_playlist_views_writes_hdhomerun_guide_index_and_removes_outdated_view() {
+    use crate::{m3u_lineup_guide_index_path, xtream_lineup_guide_index_path};
+    use shared::model::TargetType;
+
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let target_name = "hdhr-guide-index-test";
+    let target = ConfigTarget::from(&ConfigTargetDto {
+        name: target_name.to_string(),
+        output: vec![
+            TargetOutputDto::M3u(M3uTargetOutputDto::default()),
+            TargetOutputDto::HdHomeRun(shared::model::HdHomeRunTargetOutputDto {
+                device: "hdhr1".to_string(),
+                username: "u".to_string(),
+                use_output: Some(TargetType::M3u),
+            }),
+        ],
+        ..ConfigTargetDto::default()
+    });
+    let target_path = get_target_storage_path(&app_config.config.load(), target_name).expect("target storage");
+    let outdated_xtream_index =
+        xtream_lineup_guide_index_path(&app_config.config.load(), target_name).expect("xtream index path");
+    std::fs::create_dir_all(outdated_xtream_index.parent().expect("xtream parent")).expect("xtream dir");
+    std::fs::write(&outdated_xtream_index, b"stale-index").expect("seed stale xtream index");
+
+    let mut playlist =
+        vec![target_video_group("Channel One", UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000033"))];
+    let result = persist_playlist_views(
+        &app_config,
+        &mut playlist,
+        None,
+        None,
+        &target,
+        None,
+        TargetPlaylistPersistOptions::default(),
+    )
+    .await;
+    assert!(result.is_ok(), "persist failed: {result:?}");
+    assert!(!outdated_xtream_index.exists(), "outdated xtream guide index must be removed");
+    assert!(m3u_lineup_guide_index_path(&target_path).exists(), "active m3u guide index must be written");
+}
