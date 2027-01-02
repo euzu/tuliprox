@@ -7,6 +7,7 @@
 use super::{empty_response, StremioType};
 use crate::{
     api::{
+        api_utils::throttled_token_lookup,
         endpoints::{
             hls_api::user_allows_entry_filter, me_catalog_api::target_skips_cluster,
             v1_api_playlist::items::StoredPlaylistRecord,
@@ -51,8 +52,16 @@ pub async fn authorize_stremio(
     if token.trim().is_empty() {
         return Err(empty_response(auth_status));
     }
-    let Some((user, target)) = app_state.app_config.get_target_for_user_by_token(token) else {
-        return Err(empty_response(auth_status));
+    let found = throttled_token_lookup(app_state, fingerprint, token, || {
+        app_state.app_config.get_target_for_user_by_token(token)
+    });
+    let (user, target) = match found {
+        Ok(found) => found,
+        Err(err) => {
+            let mut response = err.into_player_response(auth_status);
+            super::apply_private_headers(&mut response);
+            return Err(response);
+        }
     };
     if target.name != target_name {
         return Err(empty_response(auth_status));

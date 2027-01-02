@@ -256,6 +256,41 @@ reverse_proxy:
 
 ---
 
+### Failed Sign-ins
+
+Repeated failed sign-ins are held back. This covers the Web UI sign-in and every request that carries a player password
+or token: `player_api.php`, `get.php`, `xmltv.php`, the stream and resource URLs, the Stremio addon and HDHomeRun basic
+auth. A held back request gets `429 Too Many Requests` with a `Retry-After` header. Subsonic `/rest` keeps its own
+throttle and answers with Subsonic errors, not with `429`.
+
+- Three failures are free. The fourth blocks for two seconds, and every further failure doubles the block up to 15
+  minutes. A record that is idle for one hour starts over. While blocked, non-proven requests are answered with `429`
+  without checking credentials, and refusals do not extend an active block unless the 50-secret cap is crossed;
+  credential lookups resume once the block expires.
+- For player requests only distinct secrets count, and each record keeps a ring of the last 16 wrong or refused
+  secrets. A device that retries one of those 16 wrong passwords counts once; once 16 newer distinct secrets push it out
+  of the ring, repeating it counts again. A secret that was only refused while blocked counts once toward the
+  50-secret cap and arms the block on its first real failed lookup after the block expires. The Web UI sign-in and
+  Subsonic count every attempt.
+- Failures count per client address, and per username from that address (token-only requests without a username count
+  per client address). Another address is never blocked, so nobody can lock you out by guessing your username. For IPv6
+  the whole `/64` prefix is one address. The client address is the one described in
+  [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies).
+- Player requests, the Web UI sign-in and Subsonic are counted apart.
+- For player requests, a password or token that worked from an address in the last 24 hours (a proven credential)
+  bypasses active blocks for that address, so a working player is not held back by another device behind the same
+  address.
+- After more than 50 distinct secrets (including distinct secrets refused with `429` while blocked) for one username at
+  an address, the proven-credential bypass ends for that username at that address and a 15-minute block starts until the
+  record has been idle for one hour. Other usernames at the same address keep their proven bypass, and new devices for
+  other usernames can sign in again once the address block expires. Token-only requests (without a username) do not
+  count `429` refusals and have no 50-secret cap, so proven tokens always keep bypassing blocks. Blocks still last at
+  most 15 minutes.
+- The records live in memory, are bounded, and are lost on restart.
+
+Behind a reverse proxy that is not a trusted proxy, all clients share the address of the proxy and therefore also the
+block for new sign-ins.
+
 ### Proxy Mode by Network
 
 `proxy_by_network` picks the proxy mode of a user by the network of the client. The rules are checked in order; the

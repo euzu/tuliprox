@@ -180,27 +180,24 @@ fn warn_about_forwarding(
     }
 }
 
-fn real_ip_from_headers(headers: &HeaderMap) -> Option<String> {
-    let mut real_ip = None;
-    for value in &headers.get_all("x-real-ip") {
-        if let Ok(val) = value.to_str() {
-            real_ip = validate_header(val);
-        }
-    }
-    real_ip
+/// The last `X-Real-IP` line. An unreadable value is kept: it is no address, so the client stays unknown.
+fn forwarded_real_ip(headers: &HeaderMap) -> Option<String> {
+    headers.get_all("x-real-ip").iter().next_back().map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
-/// Several header lines are one chain.
+/// Several header lines are one chain. Unreadable bytes are kept as entries that are no address.
 fn forwarded_chain(headers: &HeaderMap) -> String {
     headers
         .get_all("x-forwarded-for")
         .iter()
-        .map(|value| value.to_str().unwrap_or_default())
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
         .collect::<Vec<_>>()
         .join(",")
 }
 
-fn trusted_ip_from_headers(headers: &HeaderMap, real_ip: Option<&str>, peer: IpAddr) -> Option<IpAddr> {
+fn trusted_ip_from_headers(headers: &HeaderMap, peer: IpAddr) -> Option<IpAddr> {
+    let real_ip = forwarded_real_ip(headers);
+    let real_ip = real_ip.as_deref();
     let chain = forwarded_chain(headers);
     let proxies = active_trusted_proxies();
     let trusted = trusted_client_ip(peer, real_ip, Some(chain.as_str()).filter(|chain| !chain.is_empty()), &proxies);
@@ -211,8 +208,7 @@ fn trusted_ip_from_headers(headers: &HeaderMap, real_ip: Option<&str>, peer: IpA
 /// The trusted client address of one request, from its headers and peer. Falls back to the peer
 /// address when the headers prove no client. For header paths that have no `Fingerprint`.
 pub fn trusted_addr_from_headers(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-    trusted_ip_from_headers(headers, real_ip_from_headers(headers).as_deref(), peer)
-        .unwrap_or_else(|| peer.to_canonical())
+    trusted_ip_from_headers(headers, peer).unwrap_or_else(|| peer.to_canonical())
 }
 
 fn validate_header(value: &str) -> Option<String> {
@@ -282,6 +278,7 @@ pub fn session_token_for_log(token: &str) -> String {
 #[derive(Clone)]
 pub struct Fingerprint {
     pub key: String,
+    /// The address the headers name, which a client can choose. For session keys and display only.
     pub client_ip: String,
     /// The client address for rules that open something up, `None` when the request does not prove one.
     pub trusted_ip: Option<IpAddr>,
@@ -394,7 +391,7 @@ impl Fingerprint {
         let ua = user_agent.unwrap_or_else(String::new);
         let key = format!("{client_ip}|{ua}");
 
-        let trusted_ip = trusted_ip_from_headers(headers, real_ip.as_deref(), addr.ip());
+        let trusted_ip = trusted_ip_from_headers(headers, addr.ip());
 
         Self { key, client_ip, trusted_ip, addr, tp_session_id }
     }
@@ -753,6 +750,23 @@ mod tests {
         let fp = Fingerprint::from_headers_and_addr(&headers, addr);
         assert_eq!(fp.client_ip, "203.0.113.7");
         assert_eq!(fp.key, "203.0.113.7|test-agent");
+    }
+
+    #[test]
+    fn unreadable_forwarding_header_from_a_proxy_leaves_the_client_unknown() {
+        let _guard = PUBLISH_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::publish_trusted_proxies(super::TrustedProxyList::default());
+        let proxy: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        for header in ["x-forwarded-for", "x-real-ip"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header, HeaderValue::from_bytes(b"\xc3\xa9").unwrap());
+            assert_eq!(Fingerprint::from_headers_and_addr(&headers, proxy).trusted_ip, None, "{header}");
+        }
+        // The entry the proxy appended still counts behind unreadable client input.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_bytes(b"\xc3\xa9, 198.51.100.4").unwrap());
+        let fp = Fingerprint::from_headers_and_addr(&headers, proxy);
+        assert_eq!(fp.trusted_ip, Some("198.51.100.4".parse().unwrap()));
     }
 
     #[test]

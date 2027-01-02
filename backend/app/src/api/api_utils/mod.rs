@@ -322,7 +322,7 @@ use self::{
 pub use self::{
     auth::{
         create_api_proxy_user, create_recording_proxy_user, get_user_target, get_user_target_by_credentials,
-        get_user_target_by_username, get_username_from_auth_header,
+        get_user_target_by_username, get_username_from_auth_header, throttled_lookup, throttled_token_lookup,
     },
     catchup::{create_catchup_session_key, create_m3u_catchup_session_key},
     clock::{get_build_time, get_server_time, get_uptime_secs, init_uptime_clock},

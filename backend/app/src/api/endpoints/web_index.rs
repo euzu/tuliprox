@@ -52,16 +52,6 @@ fn emit_auth_audit(app_state: &Arc<AppState>, event: AuthAuditEvent) {
     app_state.event_manager.emit(EventMessage::AuthAudit(event));
 }
 
-/// A 429 carrying the wait, so a client backs off instead of hammering.
-fn too_many_attempts(retry_after: std::time::Duration) -> axum::response::Response {
-    let seconds = retry_after.as_secs().max(1);
-    axum::http::Response::builder()
-        .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
-        .header(axum::http::header::RETRY_AFTER, seconds.to_string())
-        .body(axum::body::Body::empty())
-        .unwrap_or_else(|_| axum::http::StatusCode::TOO_MANY_REQUESTS.into_response())
-}
-
 /// The outcome of one sign-in branch.
 ///
 /// `Rejected` means "these are not valid credentials for this branch, try the
@@ -150,8 +140,9 @@ async fn token(
         return no_web_auth_token().into_response();
     }
 
-    let throttle_ip = fingerprint.trusted_addr().to_string();
-    let client_ip: Arc<str> = Arc::from(throttle_ip.as_str());
+    let address = fingerprint.trusted_addr();
+    let throttle_ip = crate::auth::throttle_address(address);
+    let client_ip: Arc<str> = Arc::from(address.to_string());
     let username = req.username.clone();
 
     // Before the argon2 verify, not after: the point is to stop a password
@@ -161,12 +152,12 @@ async fn token(
         warn!(
             "Sign-in throttled for '{}' from {}; {}s remaining",
             sanitize_sensitive_info(&username),
-            throttle_ip,
+            address,
             retry_after.as_secs()
         );
         emit_auth_audit(&app_state, AuthAuditEvent::sign_in_throttled(Arc::from(username.as_str()), client_ip));
         req.zeroize();
-        return too_many_attempts(retry_after);
+        return crate::auth::too_many_attempts(retry_after);
     }
 
     if !(username.is_empty() || req.password.is_empty()) {
@@ -195,7 +186,7 @@ async fn token(
 
     app_state.auth.login_throttle.record_failure(&username, &throttle_ip);
     emit_auth_audit(&app_state, AuthAuditEvent::sign_in_failed(Arc::from(username.as_str()), client_ip));
-    warn!("Sign-in rejected for '{}' from {}", sanitize_sensitive_info(&username), throttle_ip);
+    warn!("Sign-in rejected for '{}' from {address}", sanitize_sensitive_info(&username));
     req.zeroize();
     axum::http::StatusCode::UNAUTHORIZED.into_response()
 }

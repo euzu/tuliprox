@@ -17,6 +17,19 @@
   addresses stay allowed. With an outgoing proxy the proxy resolves host names, so the check cannot pin them. `HEAD` on
   `/hls/shared/live/.../manifest.m3u8` answers from the published manifest without starting sessions or taking slots
   (`405` when there is none).
+- Security: signed redirects with `bind_client_ip` now bind to the trusted client address, not to a client-chosen
+  `X-Real-IP` or `X-Forwarded-For`; an unreadable forwarding header from a trusted proxy leaves the client unknown
+  instead of counting as the proxy, so `network_access` denies it; failed player password and token lookups
+  (`player_api.php`, `get.php`, `xmltv.php`, stream URLs, Stremio, HDHomeRun basic auth) are answered with `429` after
+  repeated failures without running credential checks while blocked (refusals do not extend an active block, and lookups
+  resume on expiry), remembering the last 16 distinct wrong or refused secrets per record so repeats beyond 16 count
+  again and replayed refused secrets arm the block on their first failed lookup without counting twice toward the cap,
+  while a previously working credential bypasses blocks until more than 50 distinct wrong or refused secrets are seen
+  for its username at that address (keeping other users at the same address unaffected; token-only lookups share the
+  address backoff for distinct failed tokens without refusal counting or the 50-secret cap, so proven tokens keep
+  passing); the sign-in block per username now counts per client address, so a guesser
+  cannot lock a user out from other addresses; IPv6 clients are throttled per `/64`; HDHomeRun basic auth compares in
+  constant time.
 - Security: empty or invalid `reverse_proxy.rewrite_secret` when `resource_rewrite_disabled: true` now falls back to
   the random per-process encryption secret instead of 16 zero bytes; `web_ui.auth.secret` values that are shorter than
   32 bytes or hold an unresolved `${env:VAR}` reference are replaced at runtime with a random per-process secret and an

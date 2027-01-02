@@ -930,8 +930,9 @@ async fn xmltv_api(
 ) -> impl IntoResponse + Send {
     api_req.log_sanitized("xmltv_api");
     let auth_status = app_state.app_config.get_auth_error_status();
-    let Some((user, target)) = get_user_target(&api_req, app_state) else {
-        return auth_status.into_response();
+    let (user, target) = match get_user_target(fingerprint, &api_req, app_state) {
+        Ok(found) => found,
+        Err(e) => return e.into_player_response(auth_status),
     };
     let user = match app_state.resolve_api_user_context(&user, target.clone(), fingerprint.clone()) {
         Ok(ctx) => ctx.user,
@@ -1036,8 +1037,10 @@ async fn epg_api_resource(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
 ) -> impl IntoResponse + Send {
     let auth_status = app_state.app_config.get_auth_error_status();
-    let Some((user, target)) = get_user_target_by_credentials(&username, &password, &api_req, &app_state) else {
-        return auth_status.into_response();
+    let (user, target) = match get_user_target_by_credentials(&fingerprint, &username, &password, &api_req, &app_state)
+    {
+        Ok(found) => found,
+        Err(e) => return e.into_player_response(auth_status),
     };
     let user = match app_state.resolve_api_user_context(&user, target.clone(), fingerprint.clone()) {
         Ok(ctx) => ctx.user,
