@@ -1953,7 +1953,10 @@ mod update_series_metadata_tests {
     async fn update_series_metadata_probe_only_sets_pending_when_connection_limit_reached() {
         let dir = tempdir().expect("tempdir");
         let input = Arc::new(test_input("http://127.0.0.1:1", &[]));
-        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let mut app_config = test_app_config(dir.path(), Arc::clone(&input));
+        // The probe path runs only when ffprobe is available; pin it so the test does not depend on the host.
+        Arc::get_mut(&mut app_config).expect("unique app config").media_tools =
+            Arc::new(MediaToolCapabilities::with_available(false, true));
         let seeded_props = SeriesStreamProperties {
             name: "The Show".into(),
             series_id: 88,
