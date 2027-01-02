@@ -20,6 +20,7 @@ fn test_epg(channel_id: &str, title: &str, programme_title: &str) -> Epg {
         })],
         channel_sources: None,
         input_name: None,
+        generated: std::sync::Arc::default(),
     }
 }
 

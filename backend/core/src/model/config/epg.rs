@@ -1,16 +1,23 @@
 use crate::model::{macros, EpgSmartMatchConfig};
+use chrono_tz::Tz;
+use regex::Regex;
 use shared::{
+    error::TuliproxError,
+    foundation::Filter,
     model::{
-        EpgConfigDto, EpgSourceDto, EpgSourceTypeDto, IcsDummyConfigDto, IcsEpgSourceConfigDto, IcsEventMappingDto,
+        ChannelNameStrategyDto, EpgConfigDto, EpgNameFieldDto, EpgSourceDto, EpgSourceTypeDto, EpgStrategyDto,
+        GapFillStrategyDto, GeneratedEpgSourceDto, IcsDummyConfigDto, IcsEpgSourceConfigDto, IcsEventMappingDto,
+        NamePatternStrategyDto,
     },
     utils::Internable,
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum EpgSourceType {
     Xmltv,
     Ics,
+    Generated,
 }
 
 impl From<EpgSourceTypeDto> for EpgSourceType {
@@ -18,6 +25,7 @@ impl From<EpgSourceTypeDto> for EpgSourceType {
         match value {
             EpgSourceTypeDto::Xmltv => Self::Xmltv,
             EpgSourceTypeDto::Ics => Self::Ics,
+            EpgSourceTypeDto::Generated => Self::Generated,
         }
     }
 }
@@ -27,6 +35,7 @@ impl From<EpgSourceType> for EpgSourceTypeDto {
         match value {
             EpgSourceType::Xmltv => Self::Xmltv,
             EpgSourceType::Ics => Self::Ics,
+            EpgSourceType::Generated => Self::Generated,
         }
     }
 }
@@ -47,6 +56,8 @@ pub struct EpgSource {
     pub ics: Option<IcsEpgSourceConfig>,
     /// Overrides the cache duration of the input when set.
     pub cache_duration_seconds: Option<u64>,
+    /// Set for a generated source once its settings are compiled.
+    pub generated: Option<Arc<GeneratedEpgConfig>>,
 }
 
 macros::from_impl!(EpgSource);
@@ -64,7 +75,154 @@ impl From<&EpgSourceDto> for EpgSource {
             match_names: dto.match_names.iter().map(|name| name.as_str().intern()).collect(),
             ics: dto.ics.as_ref().map(IcsEpgSourceConfig::from),
             cache_duration_seconds: dto.cache_duration_seconds,
+            generated: dto.t_generated.as_ref().and_then(|generated| match GeneratedEpgConfig::try_from(generated) {
+                Ok(config) => Some(Arc::new(config)),
+                Err(err) => {
+                    let name = dto.t_name.as_deref().unwrap_or("generated");
+                    log::warn!("Skipping generated EPG source '{name}': {err}");
+                    None
+                }
+            }),
         }
+    }
+}
+
+/// A guide built from the channel names.
+#[derive(Debug, Clone)]
+pub struct GeneratedEpgConfig {
+    pub filter: Filter,
+    pub timezone: Tz,
+    pub days_past: u16,
+    pub days_future: u16,
+    pub max_channels: usize,
+    pub override_epg: bool,
+    pub strategies: Vec<GuideStrategy>,
+}
+
+#[derive(Debug, Clone)]
+pub enum GuideStrategy {
+    ChannelName(ChannelNameStrategy),
+    NamePattern(Box<NamePatternStrategy>),
+    GapFill(Arc<IcsDummyConfig>),
+}
+
+impl GuideStrategy {
+    /// The channel name this strategy reads. Gap filling reads no pattern, its `{name}` is the caption.
+    pub fn field(&self) -> EpgNameFieldDto {
+        match self {
+            Self::ChannelName(strategy) => strategy.field,
+            Self::NamePattern(strategy) => strategy.field,
+            Self::GapFill(_) => EpgNameFieldDto::Caption,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelNameStrategy {
+    pub field: EpgNameFieldDto,
+    pub pattern: Option<Regex>,
+    pub title: String,
+    pub description: Option<String>,
+    pub block_hours: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct NamePatternStrategy {
+    pub field: EpgNameFieldDto,
+    pub pattern: Regex,
+    pub time_format: String,
+    pub date_format: Option<String>,
+    /// Timezone of a name without a `tz` group.
+    pub timezone: Tz,
+    /// Keys are upper case.
+    pub tz_aliases: HashMap<String, Tz>,
+    pub duration_minutes: u16,
+    pub title: String,
+    pub description: Option<String>,
+    pub upcoming_title: Option<String>,
+    pub ended_title: Option<String>,
+    pub filler_block_hours: u8,
+}
+
+fn not_compiled() -> TuliproxError { TuliproxError::ConfigEpg("generated EPG source is not prepared".to_string()) }
+
+fn parse_timezone(timezone: &str) -> Result<Tz, TuliproxError> {
+    timezone.parse().map_err(|_| TuliproxError::ConfigEpg(format!("'{timezone}' is not a valid IANA timezone")))
+}
+
+impl TryFrom<&GeneratedEpgSourceDto> for GeneratedEpgConfig {
+    type Error = TuliproxError;
+
+    fn try_from(dto: &GeneratedEpgSourceDto) -> Result<Self, TuliproxError> {
+        let timezone = parse_timezone(&dto.timezone)?;
+        let strategies = dto
+            .strategies
+            .iter()
+            .map(|strategy| match strategy {
+                EpgStrategyDto::ChannelName(strategy) => {
+                    ChannelNameStrategy::try_from(strategy).map(GuideStrategy::ChannelName)
+                }
+                EpgStrategyDto::NamePattern(strategy) => NamePatternStrategy::from_dto(strategy, timezone)
+                    .map(|strategy| GuideStrategy::NamePattern(Box::new(strategy))),
+                EpgStrategyDto::GapFill(strategy) => {
+                    Ok(GuideStrategy::GapFill(Arc::new(IcsDummyConfig::from_gap_fill(strategy, dto))))
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            filter: dto.t_filter.0.clone().ok_or_else(not_compiled)?,
+            timezone,
+            days_past: dto.days_past,
+            days_future: dto.days_future,
+            max_channels: dto.max_channels,
+            override_epg: dto.override_epg,
+            strategies,
+        })
+    }
+}
+
+impl TryFrom<&ChannelNameStrategyDto> for ChannelNameStrategy {
+    type Error = TuliproxError;
+
+    fn try_from(dto: &ChannelNameStrategyDto) -> Result<Self, TuliproxError> {
+        if dto.pattern.is_some() && dto.t_regex.0.is_none() {
+            return Err(not_compiled());
+        }
+        Ok(Self {
+            field: dto.field,
+            pattern: dto.t_regex.0.clone(),
+            title: dto.title.clone().unwrap_or_else(|| "{name}".to_string()),
+            description: dto.description.clone(),
+            block_hours: dto.block_hours,
+        })
+    }
+}
+
+impl NamePatternStrategy {
+    fn from_dto(dto: &NamePatternStrategyDto, source_timezone: Tz) -> Result<Self, TuliproxError> {
+        let pattern = dto.t_regex.0.clone().ok_or_else(not_compiled)?;
+        let default_title =
+            if pattern.capture_names().flatten().any(|group| group == "title") { "{title}" } else { "{name}" };
+        Ok(Self {
+            field: dto.field,
+            time_format: dto.time_format.clone(),
+            date_format: dto.date_format.clone(),
+            timezone: dto.timezone.as_deref().map_or(Ok(source_timezone), parse_timezone)?,
+            tz_aliases: dto
+                .tz_aliases
+                .iter()
+                .map(|(alias, timezone)| {
+                    parse_timezone(timezone).map(|timezone| (alias.trim().to_uppercase(), timezone))
+                })
+                .collect::<Result<_, _>>()?,
+            duration_minutes: dto.duration_minutes,
+            title: dto.title.clone().unwrap_or_else(|| default_title.to_string()),
+            description: dto.description.clone(),
+            upcoming_title: dto.upcoming_title.clone(),
+            ended_title: dto.ended_title.clone(),
+            filler_block_hours: dto.filler_block_hours,
+            pattern,
+        })
     }
 }
 
@@ -135,6 +293,21 @@ impl From<&IcsDummyConfigDto> for IcsDummyConfig {
             description: dto.description.clone(),
             days_past: dto.days_past,
             days_future: dto.days_future,
+            block_hours: dto.block_hours,
+            min_gap_minutes: dto.min_gap_minutes,
+        }
+    }
+}
+
+impl IcsDummyConfig {
+    /// Gap filling of a generated source: the days come from the source.
+    fn from_gap_fill(dto: &GapFillStrategyDto, source: &GeneratedEpgSourceDto) -> Self {
+        Self {
+            enabled: true,
+            title: dto.title.clone(),
+            description: dto.description.clone(),
+            days_past: source.days_past,
+            days_future: source.days_future,
             block_hours: dto.block_hours,
             min_gap_minutes: dto.min_gap_minutes,
         }
@@ -339,6 +512,70 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_generated_source_keeps_its_settings_through_an_account_refresh() {
+        let named: shared::model::NamedEpgSourceDto = serde_saphyr::from_str(
+            r#"
+name: gen
+type: generated
+generated:
+  filter: 'Group ~ "x"'
+  timezone: America/New_York
+  strategies:
+    - type: name_pattern
+      pattern: '(?<title>.+) (?<start>\d+:\d+)'
+      tz_aliases:
+        ct: Europe/Berlin
+    - type: name_pattern
+      pattern: '(?<start>\d+:\d+)'
+      timezone: Europe/London
+    - type: channel_name
+    - type: gap_fill
+"#,
+        )
+        .expect("named source");
+        let link = |name: &str| EpgSourceDto { source: Some(name.into()), ..Default::default() };
+        let own = EpgSourceDto { url: "auto".into(), ..Default::default() };
+        let mut sources = shared::model::SourcesConfigDto {
+            epg_sources: Some(vec![named]),
+            inputs: vec![shared::model::ConfigInputDto {
+                name: "tv".intern(),
+                input_type: shared::model::InputType::Xtream,
+                url: "http://provider.invalid".into(),
+                username: Some("old".into()),
+                password: Some("secret".into()),
+                epg: Some(EpgConfigDto { sources: Some(vec![link("gen"), own]), ..Default::default() }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // At start the links of the inputs are resolved before the sources are checked.
+        let uncompiled = sources.epg_sources.clone().unwrap();
+        sources.inputs[0].prepare_epg(true, &uncompiled).unwrap();
+        sources.prepare(true, None, None).unwrap();
+
+        let mut input = crate::model::ConfigInput::from(&sources.inputs[0]);
+        input.username = Some("new".into());
+        for input in [input.clone(), refreshed_input(input)] {
+            let source = &input.epg.as_ref().unwrap().sources[0];
+            assert_eq!(source.source_type, EpgSourceType::Generated);
+            assert_eq!(source.name.as_deref(), Some("gen"));
+            let generated = source.generated.as_ref().expect("compiled");
+            assert_eq!(generated.timezone, chrono_tz::America::New_York);
+            assert_eq!((generated.days_past, generated.days_future, generated.max_channels), (1, 3, 2000));
+            let [GuideStrategy::NamePattern(first), GuideStrategy::NamePattern(second), GuideStrategy::ChannelName(third), GuideStrategy::GapFill(gaps)] =
+                generated.strategies.as_slice()
+            else {
+                panic!("strategies")
+            };
+            assert_eq!((first.title.as_str(), first.timezone), ("{title}", chrono_tz::America::New_York));
+            assert_eq!(first.tz_aliases.get("CT"), Some(&chrono_tz::Europe::Berlin));
+            assert_eq!((second.title.as_str(), second.timezone), ("{name}", chrono_tz::Europe::London));
+            assert_eq!((third.title.as_str(), third.block_hours), ("{name}", 1));
+            assert_eq!((gaps.title.as_str(), gaps.block_hours, gaps.days_future), ("No programme entry", 4, 3));
+        }
+    }
+
+    #[test]
     fn epg_source_dto_type_xmltv_maps_to_runtime_xmltv() {
         let dto = EpgSourceDto {
             source_type: EpgSourceTypeDto::Xmltv,
@@ -371,5 +608,34 @@ mod tests {
         assert_eq!(source.channel_title.as_deref(), Some("Formula 1"));
         assert_eq!(source.match_names.iter().map(AsRef::as_ref).collect::<Vec<&str>>(), vec!["F1", "Formel 1"]);
         assert_eq!(source.ics.as_ref().map(|config| config.max_events), Some(50_000));
+    }
+
+    #[test]
+    fn invalid_generated_epg_logs_warning_with_source_name_and_error() {
+        let mut rx = crate::utils::subscribe_logs();
+        crate::utils::init_logger(None, "");
+        while rx.try_recv().is_ok() {}
+
+        let dto = EpgSourceDto {
+            source_type: EpgSourceTypeDto::Generated,
+            t_name: Some("broken_gen".to_string()),
+            t_generated: Some(GeneratedEpgSourceDto {
+                filter: r#"Group ~ "x""#.to_string(),
+                ..GeneratedEpgSourceDto::default()
+            }),
+            ..EpgSourceDto::default()
+        };
+
+        let source = EpgSource::from(&dto);
+        assert!(source.generated.is_none());
+
+        let mut warnings = Vec::new();
+        while let Ok(entry) = rx.try_recv() {
+            if entry.level == shared::model::LogLevel::Warn && entry.message.contains("broken_gen") {
+                warnings.push(entry.message);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "expected one warning for broken_gen, got {warnings:?}");
+        assert!(warnings[0].contains("generated EPG source is not prepared"), "got: {}", warnings[0]);
     }
 }

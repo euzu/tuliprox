@@ -42,6 +42,32 @@ pub fn is_default_ics_event_description(value: &String) -> bool { value == DEFAU
 pub fn default_ics_dummy_title() -> String { DEFAULT_ICS_DUMMY_TITLE.to_string() }
 pub fn is_default_ics_dummy_title(value: &String) -> bool { value == DEFAULT_ICS_DUMMY_TITLE }
 
+default_eq_fns!(
+    default_generated_epg_days_past, is_default_generated_epg_days_past, u16, 1;
+    default_generated_epg_days_future, is_default_generated_epg_days_future, u16, 3;
+    default_generated_epg_max_channels, is_default_generated_epg_max_channels, usize, 2_000;
+    default_generated_epg_event_block_hours, is_default_generated_epg_event_block_hours, u8, 1;
+    default_generated_epg_duration_minutes, is_default_generated_epg_duration_minutes, u16, 180;
+);
+
+pub const MAX_GENERATED_EPG_DAYS_PAST: u16 = 7;
+pub const MAX_GENERATED_EPG_DAYS_FUTURE: u16 = 14;
+pub const MAX_GENERATED_EPG_CHANNELS: usize = 10_000;
+/// Upper bound of generated programmes per target.
+pub const MAX_GENERATED_PROGRAMMES: usize = 2_000_000;
+pub const MAX_GENERATED_EPG_STRATEGIES: usize = 16;
+pub const MAX_GENERATED_EPG_PATTERN_LENGTH: usize = 1024;
+pub const MAX_GENERATED_EPG_REGEX_SIZE: usize = 1024 * 1024;
+pub const MAX_GENERATED_EPG_TEMPLATE_LENGTH: usize = 4 * 1024;
+pub const MAX_GENERATED_EPG_DURATION_MINUTES: u16 = 24 * 60;
+/// Rendered titles are cut at a character boundary.
+pub const MAX_GENERATED_EPG_TITLE_LENGTH: usize = 512;
+
+pub const DEFAULT_GENERATED_EPG_TIME_FORMAT: &str = "%H:%M";
+
+pub fn default_generated_epg_time_format() -> String { DEFAULT_GENERATED_EPG_TIME_FORMAT.to_string() }
+pub fn is_default_generated_epg_time_format(value: &String) -> bool { value == DEFAULT_GENERATED_EPG_TIME_FORMAT }
+
 /// Preserves `.`, `_`, and `-` so normalized names remain comparable with common XMLTV IDs.
 /// The former `[^a-zA-Z0-9\-]` pattern remains valid only as an explicit legacy configuration.
 pub const DEFAULT_EPG_NORMALIZE_REGEX: &str = r"[^a-zA-Z0-9._\-]";

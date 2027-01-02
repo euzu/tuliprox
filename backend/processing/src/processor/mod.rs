@@ -6,6 +6,7 @@ mod xtream;
 mod deduplicate;
 mod epg;
 pub mod failover_group;
+pub(crate) mod generated_epg;
 pub mod library;
 pub(in crate::processor) mod match_key;
 mod probe_handle_guard;

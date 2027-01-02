@@ -76,12 +76,19 @@ macro_rules! config_field_hide {
 #[macro_export]
 macro_rules! config_field_bool {
     ($config:expr, $label:expr, $field:ident) => {
+$crate::config_field_bool!(@inner $config, $label, $field, Option::<String>::None)
+    };
+    ($config:expr, $label:expr, $field:ident, $hint:expr) => {
+$crate::config_field_bool!(@inner $config, $label, $field, $hint)
+    };
+    (@inner $config:expr, $label:expr, $field:ident, $hint:expr) => {
         html! {
             <div class="tp__form-field tp__form-field__bool">
                 <$crate::app::components::ToggleSwitch value={$config.$field} readonly={true} />
                 <$crate::app::components::FieldLabel
                     label={$label.to_string()}
                     field_id={$crate::app::components::dto_field_id(&$config, stringify!($field))}
+                    hint_key={$hint}
                 />
             </div>
         }
@@ -356,7 +363,13 @@ $crate::edit_field_text!(@inner $instance, $label, $field, $action, $hidden, $hi
 
 #[macro_export]
 macro_rules! edit_field_bool {
-    ($instance:expr, $label:expr, $field:ident, $action:path) => {{
+    ($instance:expr, $label:expr, $field:ident, $action:path) => {
+$crate::edit_field_bool!(@inner $instance, $label, $field, $action, Option::<String>::None)
+    };
+    ($instance:expr, $label:expr, $field:ident, $action:path, $hint:expr) => {
+$crate::edit_field_bool!(@inner $instance, $label, $field, $action, $hint)
+    };
+    (@inner $instance:expr, $label:expr, $field:ident, $action:path, $hint:expr) => {{
         let instance = $instance.clone();
         let field_id = $crate::app::components::dto_field_id(&instance.form, stringify!($field));
         let instance_on_change = instance.clone();
@@ -369,6 +382,7 @@ macro_rules! edit_field_bool {
                 <$crate::app::components::FieldLabel
                     label={$label.to_string()}
                     field_id={field_id}
+                    hint_key={$hint}
                 />
             </div>
         }
@@ -474,9 +488,14 @@ pub fn number_field_u64_props(
 
 #[macro_export]
 macro_rules! edit_field_number {
-    (@i64_field $instance:expr, $label:expr, $field:ident, $action:path, $ty:ty, $empty:expr, $min:expr, $max:expr, $allow_empty:expr) => {{
+    (@i64_field $instance:expr, $label:expr, $field:ident, $action:path, $ty:ty, $empty:expr, $min:expr, $max:expr, $allow_empty:expr) => {
+        $crate::edit_field_number!(
+            @i64_field_hint $instance, $label, $field, $action, $ty, $empty, $min, $max, $allow_empty, Option::<String>::None
+        )
+    };
+    (@i64_field_hint $instance:expr, $label:expr, $field:ident, $action:path, $ty:ty, $empty:expr, $min:expr, $max:expr, $allow_empty:expr, $hint:expr) => {{
         let instance = $instance.clone();
-        let props = $crate::app::components::config::number_field_i64_props(
+        let mut props = $crate::app::components::config::number_field_i64_props(
             yew::html::IntoPropValue::into_prop_value($label),
             stringify!($field),
             $crate::app::components::dto_field_id(&instance.form, stringify!($field)),
@@ -490,6 +509,7 @@ macro_rules! edit_field_number {
                 }
             }),
         );
+        props.hint_key = $hint;
         html! {
             <div class="tp__form-field tp__form-field__number">
                 <$crate::app::components::number_input::NumberInput ..props />
@@ -507,6 +527,12 @@ macro_rules! edit_field_number_u8 {
         $crate::edit_field_number!(
             @i64_field $instance, $label, $field, $action,
             u8, Some(0), Some(0), Some(i64::from(u8::MAX)), true
+        )
+    };
+    ($instance:expr, $label:expr, $field:ident, $action:path, $hint:expr) => {
+        $crate::edit_field_number!(
+            @i64_field_hint $instance, $label, $field, $action,
+            u8, Some(0), Some(0), Some(i64::from(u8::MAX)), true, $hint
         )
     };
 }
@@ -544,6 +570,12 @@ macro_rules! edit_field_number_u16 {
         $crate::edit_field_number!(
             @i64_field $instance, $label, $field, $action,
             u16, Some(0), Some(0), Some(i64::from(u16::MAX)), true
+        )
+    };
+    ($instance:expr, $label:expr, $field:ident, $action:path, $hint:expr) => {
+        $crate::edit_field_number!(
+            @i64_field_hint $instance, $label, $field, $action,
+            u16, Some(0), Some(0), Some(i64::from(u16::MAX)), true, $hint
         )
     };
 }
@@ -605,9 +637,12 @@ macro_rules! edit_field_number_u64 {
 
 #[macro_export]
 macro_rules! edit_field_number_usize {
-    ($instance:expr, $label:expr, $field:ident, $action:path) => {{
+    ($instance:expr, $label:expr, $field:ident, $action:path) => {
+        $crate::edit_field_number_usize!($instance, $label, $field, $action, Option::<String>::None)
+    };
+    ($instance:expr, $label:expr, $field:ident, $action:path, $hint:expr) => {{
         let instance = $instance.clone();
-        let props = $crate::app::components::config::number_field_u64_props(
+        let mut props = $crate::app::components::config::number_field_u64_props(
             yew::html::IntoPropValue::into_prop_value($label),
             stringify!($field),
             $crate::app::components::dto_field_id(&instance.form, stringify!($field)),
@@ -620,6 +655,7 @@ macro_rules! edit_field_number_usize {
                 }
             }),
         );
+        props.hint_key = $hint;
         html! {
             <div class="tp__form-field tp__form-field__number">
                 <$crate::app::components::number_input::NumberInput ..props />

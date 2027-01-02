@@ -1,3 +1,4 @@
+mod generated_epg;
 mod list_delta;
 mod list_etag;
 mod stream_entry;
@@ -296,6 +297,7 @@ async fn xtream_short_epg_returns_imported_ics_programme_for_matching_channel_id
             children: vec![Arc::new(channel)],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         },
         &epg_path,
         &std::collections::HashMap::<Arc<str>, Arc<str>>::new(),
@@ -455,6 +457,7 @@ async fn build_short_epg_app_state(
             children: vec![Arc::new(channel)],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         },
         &epg_path,
         &std::collections::HashMap::<Arc<str>, Arc<str>>::new(),

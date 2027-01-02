@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 use tuliprox_core::{
-    model::{Epg, EpgConfig, EpgSmartMatchConfig},
+    model::{Epg, EpgConfig, EpgSmartMatchConfig, GeneratedGuide},
     utils::with_folded_epg_id,
 };
 
@@ -1385,7 +1385,7 @@ fn assign_epg_icon(
     });
 }
 
-fn is_live_epg_item(item: &PlaylistItem) -> bool {
+pub(crate) fn is_live_epg_item(item: &PlaylistItem) -> bool {
     item.header.xtream_cluster == XtreamCluster::Live && item.header.item_type.is_live()
 }
 
@@ -1527,21 +1527,29 @@ fn referenced_live_epg_ids(fp: &mut FetchedPlaylist<'_>) -> HashSet<Arc<str>> {
         .collect()
 }
 
-pub(crate) fn retain_epg_referenced_by_groups(groups: &[PlaylistGroup], epg: &mut [Epg]) {
-    let referenced_epg_ids = groups
+pub(crate) fn referenced_live_epg_ids_from_groups(groups: &[PlaylistGroup]) -> HashSet<Arc<str>> {
+    groups
         .iter()
         .flat_map(|group| &group.channels)
         .filter(|channel| is_live_epg_item(channel))
         .filter_map(|channel| {
             channel.header.epg_channel_id.as_ref().map(|id| with_folded_epg_id(id, |folded| folded.intern()))
         })
-        .collect::<HashSet<_>>();
+        .collect()
+}
+
+pub(crate) fn retain_epg_referenced_by_groups(groups: &[PlaylistGroup], epg: &mut [Epg]) {
+    let referenced_epg_ids = referenced_live_epg_ids_from_groups(groups);
     for source in epg {
         source.retain_children(|channel| with_folded_epg_id(&channel.id, |folded| referenced_epg_ids.contains(folded)));
     }
 }
 
-pub(crate) fn clear_invalid_live_epg_ids(fp: &mut FetchedPlaylist<'_>, epg: &[Epg]) {
+pub(crate) fn clear_invalid_live_epg_ids(
+    fp: &mut FetchedPlaylist<'_>,
+    epg: &[Epg],
+    generated: Option<&GeneratedGuide>,
+) {
     let processed_epg_ids = epg
         .iter()
         .flat_map(|source| &source.children)
@@ -1552,11 +1560,10 @@ pub(crate) fn clear_invalid_live_epg_ids(fp: &mut FetchedPlaylist<'_>, epg: &[Ep
         if !is_live_epg_item(item) {
             return true;
         }
-        let has_epg = item
-            .header
-            .epg_channel_id
-            .as_deref()
-            .is_some_and(|id| with_folded_epg_id(id, |folded| processed_epg_ids.contains(folded)));
+        let has_epg = item.header.epg_channel_id.as_deref().is_some_and(|id| {
+            with_folded_epg_id(id, |folded| processed_epg_ids.contains(folded))
+                || generated.is_some_and(|guide| guide.get(id).is_some())
+        });
         if !has_epg && item.header.epg_channel_id.take().is_some() {
             cleared += 1;
         }
@@ -2040,6 +2047,7 @@ pub(crate) fn inject_managed_epg_for_slice(
         children: children.into_iter().map(Arc::new).collect(),
         channel_sources,
         input_name: Some(Arc::clone(&fp.input.name)),
+        generated: Arc::default(),
     });
 }
 
@@ -2922,6 +2930,7 @@ mod tests {
             children: vec![Arc::new(shared::model::EpgChannel::new("USA4K.us".intern()))],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }];
 
         super::adopt_guide_live_epg_id_case(&mut playlist, &epg);
@@ -3676,6 +3685,7 @@ mod tests {
             children,
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }
     }
 

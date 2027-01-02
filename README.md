@@ -3,7 +3,7 @@
 ![tuliprox logo](https://github.com/user-attachments/assets/8ef9ea79-62ff-4298-978f-22326c5c3d02)
 
 [![Release](https://img.shields.io/github/v/release/euzu/tuliprox)](https://github.com/euzu/tuliprox/releases/latest)
-[![Docker pulls](https://img.shields.io/badge/docker_pulls-178k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
+[![Docker pulls](https://img.shields.io/badge/docker_pulls-185k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
 [![Downloads](https://img.shields.io/github/downloads/euzu/tuliprox/total)](https://github.com/euzu/tuliprox/releases)
 [![Stars](https://img.shields.io/github/stars/euzu/tuliprox?style=flat)](https://github.com/euzu/tuliprox/stargazers)
 [![CI](https://img.shields.io/github/actions/workflow/status/euzu/tuliprox/ci.yaml?branch=develop&label=CI)](https://github.com/euzu/tuliprox/actions/workflows/ci.yaml)
@@ -252,6 +252,7 @@ and the `library`/`music_library` inputs.
 
 - **Multi-source EPG** - define a guide once and use it for several inputs, with priorities, automatic provider
   EPG URLs, ICS/iCalendar converted to XMLTV programmes, and schedules that refresh only the guides.
+- **Generated EPG** - a guide built from channel names for event and 24/7 channels, including gap filling.
 - **Smart EPG matching** - fuzzy matching between playlist and EPG channels, with normalization,
   optional clearing of invalid IDs, logo overrides, authenticated image proxying, and an in-memory cache.
 - **XMLTV timeshift and sync** - configurable guide timeshift with timezone and DST support, async

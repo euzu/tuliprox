@@ -1,0 +1,35 @@
+.tp__epg-strategy-editor {
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-small);
+
+  &__toolbar {
+    display: flex;
+    flex-flow: row;
+  }
+
+  &__actions {
+    display: flex;
+    flex-flow: row nowrap;
+  }
+
+  &__dialog {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+    min-width: min(32rem, 85vw);
+    max-height: 70vh;
+
+    h2 {
+      margin: 0;
+    }
+  }
+
+  &__dialog-body {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+    overflow-y: auto;
+    padding-inline-end: var(--padding-micro);
+  }
+}

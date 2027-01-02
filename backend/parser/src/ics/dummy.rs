@@ -14,12 +14,7 @@ pub fn fill_dummy_gaps(
     if !config.enabled {
         return Ok(());
     }
-    if config.block_hours == 0 || 24 % config.block_hours != 0 {
-        return Err(TuliproxError::ConfigEpg(format!(
-            "ICS dummy block_hours must divide 24 evenly, got {}",
-            config.block_hours
-        )));
-    }
+    check_block_hours(config.block_hours)?;
 
     let tz: Tz =
         timezone.parse().map_err(|_| TuliproxError::ConfigEpg(format!("Unknown ICS timezone '{timezone}'")))?;
@@ -35,26 +30,38 @@ pub fn fill_dummy_gaps(
 
     programmes.sort_by_key(|programme| (programme.start, programme.stop));
     let merged_real_ranges = merge_ranges_in_window(programmes, window_start, window_end);
-    let mut dummy_programmes = Vec::new();
-    let mut range_index = 0;
-    for (block_start, block_end) in blocks {
-        fill_block(
-            &mut dummy_programmes,
-            &merged_real_ranges,
-            &mut range_index,
-            channel_id,
-            block_start,
-            block_end,
-            config,
-        );
-    }
-
-    programmes.extend(dummy_programmes);
+    programmes.extend(gap_programmes(&blocks, &merged_real_ranges, channel_id, config));
     programmes.sort_by_key(|programme| (programme.start, programme.stop));
     Ok(())
 }
 
-fn build_block_ranges(
+pub(crate) fn check_block_hours(block_hours: u8) -> Result<(), TuliproxError> {
+    if block_hours == 0 || 24 % block_hours != 0 {
+        return Err(TuliproxError::ConfigEpg(format!(
+            "ICS dummy block_hours must divide 24 evenly, got {block_hours}"
+        )));
+    }
+    Ok(())
+}
+
+/// Filler for every part of `blocks` that `real_ranges` does not cover. Both are sorted by start and the ranges
+/// do not overlap, see [`merge_ranges`].
+pub(crate) fn gap_programmes(
+    blocks: &[(i64, i64)],
+    real_ranges: &[(i64, i64)],
+    channel_id: &Arc<str>,
+    config: &IcsDummyConfig,
+) -> Vec<EpgProgramme> {
+    let mut programmes = Vec::new();
+    let mut range_index = 0;
+    for &(block_start, block_end) in blocks {
+        fill_block(&mut programmes, real_ranges, &mut range_index, channel_id, block_start, block_end, config);
+    }
+    programmes
+}
+
+/// Day aligned blocks from `start_day` to `end_day`, both included. `block_hours` divides 24.
+pub(crate) fn build_block_ranges(
     timezone: Tz,
     start_day: NaiveDate,
     end_day: NaiveDate,
@@ -87,7 +94,7 @@ fn build_block_ranges(
     Ok(blocks)
 }
 
-fn resolve_local_boundary(timezone: Tz, local: NaiveDateTime) -> Result<i64, TuliproxError> {
+pub(crate) fn resolve_local_boundary(timezone: Tz, local: NaiveDateTime) -> Result<i64, TuliproxError> {
     match timezone.from_local_datetime(&local) {
         LocalResult::Single(value) => Ok(value.with_timezone(&Utc).timestamp()),
         LocalResult::Ambiguous(first, second) => Ok(first.min(second).with_timezone(&Utc).timestamp()),
@@ -114,17 +121,26 @@ fn resolve_local_boundary(timezone: Tz, local: NaiveDateTime) -> Result<i64, Tul
 }
 
 fn merge_ranges_in_window(programmes: &[EpgProgramme], window_start: i64, window_end: i64) -> Vec<(i64, i64)> {
+    merge_ranges(programmes.iter().map(|programme| (programme.start, programme.stop)), window_start, window_end)
+}
+
+/// The union of `ranges`, which are sorted by start, cut to the window.
+pub(crate) fn merge_ranges(
+    ranges: impl IntoIterator<Item = (i64, i64)>,
+    window_start: i64,
+    window_end: i64,
+) -> Vec<(i64, i64)> {
     let mut merged = Vec::<(i64, i64)>::new();
-    for programme in programmes {
-        if programme.stop <= window_start || programme.stop <= programme.start {
+    for (range_start, range_stop) in ranges {
+        if range_stop <= window_start || range_stop <= range_start {
             continue;
         }
-        if programme.start >= window_end {
+        if range_start >= window_end {
             break;
         }
 
-        let start = programme.start.max(window_start);
-        let stop = programme.stop.min(window_end);
+        let start = range_start.max(window_start);
+        let stop = range_stop.min(window_end);
         if let Some(last) = merged.last_mut() {
             if start <= last.1 {
                 last.1 = last.1.max(stop);

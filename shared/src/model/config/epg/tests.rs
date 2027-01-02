@@ -330,3 +330,41 @@ fn a_link_is_written_without_empty_settings() {
     let yaml = serde_json::to_value(link("guide")).unwrap();
     assert_eq!(yaml, serde_json::json!({"type": "xmltv", "source": "guide", "priority": 0}));
 }
+
+#[test]
+fn generated_source_prepare_refuses_disallowed_fields_before_trim_and_cache_parse() {
+    let generated_source = || EpgSourceDto {
+        source_type: EpgSourceTypeDto::Generated,
+        t_name: Some("gen".to_owned()),
+        t_generated: Some(crate::model::GeneratedEpgSourceDto::default()),
+        ..EpgSourceDto::default()
+    };
+
+    let bad_cache = EpgSourceDto { cache_duration: Some("bad".to_owned()), ..generated_source() };
+    let err = bad_cache.clone().prepare().unwrap_err().to_string();
+    assert!(err.contains("are not possible for a generated EPG source"), "got: {err}");
+
+    for mut invalid in [
+        EpgSourceDto { url: "   ".to_owned(), ..generated_source() },
+        EpgSourceDto { t_input: Some(String::new()), ..generated_source() },
+        EpgSourceDto { cache_duration: Some("  ".to_owned()), ..generated_source() },
+        EpgSourceDto { channel_id: Some(String::new()), ..generated_source() },
+        EpgSourceDto { channel_title: Some(" ".to_owned()), ..generated_source() },
+        EpgSourceDto { match_names: vec![String::new()], ..generated_source() },
+        EpgSourceDto { ics: Some(IcsEpgSourceConfigDto::default()), ..generated_source() },
+    ] {
+        let err = invalid.prepare().unwrap_err().to_string();
+        assert!(err.contains("are not possible for a generated EPG source"), "got: {err}");
+    }
+
+    // Existing XMLTV/ICS behaviour remains unchanged: whitespace-only optional fields are stripped.
+    let mut xmltv = xmltv_source("  https://example.com/epg.xml  ");
+    xmltv.channel_id = Some("  ".to_owned());
+    xmltv.match_names = vec![String::new(), "  ".to_owned()];
+    xmltv.cache_duration = Some("  ".to_owned());
+    xmltv.prepare().expect("xmltv strips blank optional fields");
+    assert_eq!(xmltv.url, "https://example.com/epg.xml");
+    assert_eq!(xmltv.channel_id, None);
+    assert_eq!(xmltv.match_names, Vec::<String>::new());
+    assert_eq!(xmltv.cache_duration_seconds, None);
+}

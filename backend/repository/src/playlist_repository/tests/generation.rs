@@ -293,3 +293,58 @@ async fn hidden_emptied_xtream_output_publishes_the_empty_guide() {
     .unwrap();
     assert!(!keys.iter().any(|key| key.as_ref() == "old-epg"), "the guide follows the emptied lineup: {keys:?}");
 }
+
+/// A guide that holds nothing but generated channels is published by a refresh and by a whole target replacement.
+#[tokio::test]
+async fn a_generated_only_guide_is_published_with_the_target() {
+    use tuliprox_core::model::{Epg, GeneratedChannel, GeneratedGuide, GuidePlan, GuideWindow};
+
+    let mut generated = GeneratedGuide::default();
+    assert!(generated.insert(GeneratedChannel {
+        id: "tp-gen.1".intern(),
+        title: None,
+        icon: None,
+        plan: GuidePlan::Blocks { title: "Movies".intern(), desc: None, block_hours: 12 },
+        window: Arc::new(GuideWindow {
+            timezone: "UTC".parse().expect("timezone"),
+            days_past: 0,
+            days_future: 0,
+            now: 1_893_456_000,
+        }),
+    }));
+    let epg = Epg { generated: Arc::new(generated), ..Default::default() };
+
+    for replace_target_contents in [false, true] {
+        let directory = tempdir().expect("tempdir");
+        let app_config = app_config_in(directory.path());
+        let target = mixed_target("generated-guide", false);
+        let mut playlist = vec![target_group(XtreamCluster::Live, 101, "Event")];
+        playlist[0].channels[0].header.epg_channel_id = Some("tp-gen.1".intern());
+
+        persist_playlist_with_mode(
+            &app_config,
+            &mut playlist,
+            Some(&epg),
+            &target,
+            None,
+            TargetPlaylistPersistOptions { replace_target_contents, ..Default::default() },
+            TargetPersistenceMode::Persist,
+        )
+        .await
+        .expect("persist");
+
+        let config = app_config.config.load();
+        let target_path = get_target_storage_path(&config, &target.name).expect("target path");
+        let xtream_path = crate::xtream_get_epg_file_path_for_target(
+            &xtream_get_storage_path(&config, &target.name).expect("xtream storage"),
+        );
+        for path in [crate::m3u_get_epg_file_path_for_target(&target_path), xtream_path] {
+            let keys = crate::epg_repository::with_epg_storage_reader(&app_config.file_locks, &path, |reader| {
+                Ok(reader.keys().collect::<Result<Vec<_>, _>>().expect("keys"))
+            })
+            .await
+            .expect("published guide");
+            assert_eq!(keys, vec!["tp-gen.1".intern()], "replacement: {replace_target_contents}");
+        }
+    }
+}

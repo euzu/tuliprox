@@ -6,12 +6,16 @@ use super::{
     },
     *,
 };
-use crate::parser::xmltv::PreserveProgrammeRows;
+use crate::{
+    parser::xmltv::PreserveProgrammeRows,
+    processor::generated_epg::{capture_generated_epg_for_slice, GeneratedEpgOrigins, TargetGeneratedEpg},
+};
 use shared::{
+    defaults::MAX_GENERATED_PROGRAMMES,
     model::{FieldDelta, ItemOverride, TargetType},
     utils::sanitize_sensitive_info,
 };
-use tuliprox_core::model::{ConfigSource, MovieGuideChannels, SourcesConfig};
+use tuliprox_core::model::{ConfigSource, GeneratedGuide, MovieGuideChannels, SourcesConfig};
 
 pub(crate) fn join_arc_strs(values: &[Arc<str>], separator: &str) -> String {
     let mut result = String::new();
@@ -620,6 +624,8 @@ pub(crate) struct PreparedTarget {
     pub(crate) target: ConfigTarget,
     pub(crate) playlist: Vec<PlaylistGroup>,
     pub(crate) epg: Vec<Epg>,
+    pub(crate) generated_epg: GeneratedGuide,
+    pub(crate) generated_epg_origins: GeneratedEpgOrigins,
     pub(crate) processing: PipelineStats,
     pub(crate) accepted_empty_clusters: ClusterFlags,
     /// True when the candidate is empty because hidden overrides
@@ -712,6 +718,8 @@ pub(crate) async fn prepare_playlist_for_target<
 
     let mut duplicates: HashSet<UUIDType> = HashSet::new();
     let mut new_epg = vec![];
+    let mut generated_epg = TargetGeneratedEpg::new(MAX_GENERATED_PROGRAMMES);
+    let now_secs = i64::try_from(shared::utils::current_time_secs()).unwrap_or(0);
     let mut new_playlist: Vec<PlaylistGroup> = vec![];
     let mut aggregate_outcome = PipelineOutcome::hidden_aggregate();
     let previous_error_count = errors.len();
@@ -829,6 +837,14 @@ pub(crate) async fn prepare_playlist_for_target<
             if !locked.is_empty() {
                 reapply_to_fpl(&mut processed_fpl, &locked);
             }
+            capture_generated_epg_for_slice(
+                target,
+                &mut processed_fpl,
+                &new_epg[input_epg_start..],
+                &locked,
+                &mut generated_epg,
+                now_secs,
+            );
         }
         log_memory_snapshot(
             format!("target '{}' input '{}' after_epg_apply", target.name, processed_fpl.input.name).as_str(),
@@ -856,7 +872,7 @@ pub(crate) async fn prepare_playlist_for_target<
             }
         }
         if clear_invalid_epg_ids && processed_fpl.epg.is_some() {
-            clear_invalid_live_epg_ids(&mut processed_fpl, &new_epg[input_epg_start..]);
+            clear_invalid_live_epg_ids(&mut processed_fpl, &new_epg[input_epg_start..], Some(&generated_epg.guide));
             let locked = target_overrides.target_locked();
             if !locked.is_empty() {
                 reapply_to_fpl(&mut processed_fpl, &locked);
@@ -896,7 +912,11 @@ pub(crate) async fn prepare_playlist_for_target<
                     }
                 }
                 if clear_case {
-                    clear_invalid_live_epg_ids(&mut hidden_fpl, &new_epg[input_epg_start..]);
+                    clear_invalid_live_epg_ids(
+                        &mut hidden_fpl,
+                        &new_epg[input_epg_start..],
+                        Some(&generated_epg.guide),
+                    );
                     let locked = target_overrides.target_locked();
                     if !locked.is_empty() {
                         reapply_to_fpl(&mut hidden_fpl, &locked);
@@ -917,6 +937,7 @@ pub(crate) async fn prepare_playlist_for_target<
         tokio::task::yield_now().await;
     }
     catchup_loss.end_inputs();
+    generated_epg.log_summary(&target.name);
     step.tick("filter rename map + epg");
     log_memory_snapshot(format!("target '{}' after_filter_rename_map_epg", target.name).as_str());
     step.stop("Preparing playlist");
@@ -941,6 +962,8 @@ pub(crate) async fn prepare_playlist_for_target<
         target: target.clone(),
         playlist: new_playlist,
         epg: new_epg,
+        generated_epg: generated_epg.guide,
+        generated_epg_origins: generated_epg.origins,
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
         // Only a hidden candidate that survived the AfterEpg replay
@@ -1904,7 +1927,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         return (Ok(()), errors);
     }
 
-    let (mut finalized_views, mut errors) = match super::target_finalize::build_and_finalize_target_views(
+    let (mut finalized_views, mut errors) = match Box::pin(super::target_finalize::build_and_finalize_target_views(
         &ctx,
         &config,
         &target,
@@ -1922,7 +1945,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         &mut step,
         report,
         errors,
-    )
+    ))
     .await
     {
         super::target_finalize::FinalizeStageOutcome::Continue(views) => views,
@@ -1933,10 +1956,12 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let persist_admitted_xtream: Option<Vec<&PlaylistItem>> =
         finalized_views.persist_admitted_xtream_owned.as_ref().map(|items| items.iter().collect());
     let (merged_epg, analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) =
-        match super::target_finalize::merge_and_adopt_target_epg(
+        match Box::pin(super::target_finalize::merge_and_adopt_target_epg(
             &config,
             &target,
             prepared.epg,
+            prepared.generated_epg,
+            &prepared.generated_epg_origins,
             &mut finalized_views.base,
             finalized_views.xtream.as_deref_mut(),
             &prepared.analytics_input,
@@ -1944,14 +1969,14 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
             &fixed_epg_ids,
             &mut step,
             &mut errors,
-        )
+        ))
         .await
         {
             Ok(merged) => merged,
             Err(result_error) => return (Err(vec![result_error]), errors),
         };
     let library_empty = library_empty.for_filtered_playlist(&finalized_views.base);
-    let result = super::target_finalize::persist_finalized_target_views(
+    let result = Box::pin(super::target_finalize::persist_finalized_target_views(
         &ctx,
         &config,
         &target,
@@ -1970,7 +1995,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         &catchup_without_epg_csv,
         &catchup_loss_csv,
         &mut step,
-    )
+    ))
     .await;
     step.stop("Persisting playlists");
     log_memory_snapshot(format!("target '{}' after_persist", target.name).as_str());

@@ -2687,7 +2687,8 @@ correct extension. Playlist credentials can also be passed as `?token=<token>` i
 these requests normally go to the provider. A channel configured for VOD replay returns an empty listing instead
 when its guide is unavailable; its timeshift routes return `404` rather than using the provider archive. The
 timeshift routes also return unavailable for local TV channels and radio stations, which have no archive source;
-they never fall back to the live stream.
+they never fall back to the live stream. A channel with a
+[generated guide](configuration/source.md#generated-epg) is answered from the local guide, not by the provider.
 
 - `get_short_epg`: the current and next programmes, `limit` entries (default 4).
 - `get_simple_data_table`: the catch-up table. It starts at the oldest programme that ends inside the archive window

@@ -281,6 +281,8 @@ async fn finalize_target_views_authorizes_empty_filtered_output_from_admitted_hi
         target,
         playlist: vec![group("Sports", vec![with_uuid(item("SportsItem", "Sports", 0), 2)])],
         epg: Vec::new(),
+        generated_epg: tuliprox_core::model::GeneratedGuide::default(),
+        generated_epg_origins: std::collections::HashMap::default(),
         processing: PipelineStats::default(),
         accepted_empty_clusters: ClusterFlags::empty(),
         intentional_empty: false,

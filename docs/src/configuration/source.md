@@ -613,6 +613,7 @@ The `epg.sources` list supports the following source types:
 
 * **XMLTV** sources, which provide complete XMLTV channel and programme data.
 * **ICS calendar** sources, which import iCalendar events and convert them into a virtual XMLTV-compatible EPG channel.
+* [**Generated**](#generated-epg) sources, which build a guide from the channel names of event and 24/7 channels.
 
 Tuliprox aggregates all configured EPG sources and assigns EPG data based on priority and matching rules.
 
@@ -825,17 +826,18 @@ inputs:
 
 #### Named EPG sources (`epg_sources`)
 
-| Parameter            | Type   | Required | Description                                                                                                                                                                      |
-| :------------------- | :----- | :------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`name`**           | String |   Yes    | Unique name. Inputs refer to it, and the EPG status shows it instead of the host of the URL.                                                                                     |
-| **`type`**           | Enum   |    No    | `xmltv` (default) or `ics`.                                                                                                                                                      |
-| **`url`**            | String |   Yes    | URL or local path of the guide or `.ics` calendar. **`auto`** builds the XMLTV address from the account of `input`.                                                              |
-| **`input`**          | String | `auto`   | Name of the input whose account delivers the guide. Required with `url: auto` and refused with any other address.                                                                |
-| **`cache_duration`** | String |    No    | How long a downloaded file is reused (`12h`, `2d`). Empty uses the value of the input that reads it. `0` downloads on every update, except a download from the last two minutes. |
-| **`channel_id`**     | String | ICS only | Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.              |
-| **`channel_title`**  | String |    No    | Display name for the generated ICS EPG channel. If omitted, `channel_id` is used. This value is also a Smart Match candidate.                                                    |
-| **`match_names`**    | List   |    No    | Additional names for matching the ICS channel to playlist entries, for example `F1`, `Formula One`, or `Formel 1`.                                                               |
-| **`ics`**            | Object |    No    | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                             |
+| Parameter            | Type   |    Required    | Description                                                                                                                                                                      |
+| :------------------- | :----- | :------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`name`**           | String |      Yes       | Unique name. Inputs refer to it, and the EPG status shows it instead of the host of the URL.                                                                                     |
+| **`type`**           | Enum   |       No       | `xmltv` (default), `ics` or [`generated`](#generated-epg).                                                                                                                       |
+| **`url`**            | String |   XMLTV, ICS   | URL or local path of the guide or `.ics` calendar. **`auto`** builds the XMLTV address from the account of `input`.                                                              |
+| **`input`**          | String |     `auto`     | Name of the input whose account delivers the guide. Required with `url: auto` and refused with any other address.                                                                |
+| **`cache_duration`** | String |       No       | How long a downloaded file is reused (`12h`, `2d`). Empty uses the value of the input that reads it. `0` downloads on every update, except a download from the last two minutes. |
+| **`channel_id`**     | String |    ICS only    | Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.              |
+| **`channel_title`**  | String |       No       | Display name for the generated ICS EPG channel. If omitted, `channel_id` is used. This value is also a Smart Match candidate.                                                    |
+| **`match_names`**    | List   |       No       | Additional names for matching the ICS channel to playlist entries, for example `F1`, `Formula One`, or `Formel 1`.                                                               |
+| **`ics`**            | Object |       No       | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                             |
+| **`generated`**      | Object | Generated only | Settings of a `type: generated` source. See [Generated EPG](#generated-epg).                                                                                                     |
 
 Several inputs can use the same source, each with its own priority:
 
@@ -1280,6 +1282,220 @@ Formel 1
 
 > **Note:** Lower `match_threshold` values increase the chance of EPG assignment but may lead to incorrect matches for
 > channels with very similar names.
+
+#### Generated EPG
+
+Event and 24/7 channels usually have no guide. The information is often part of the channel name, for example
+`NFL 01: Bills vs Jets 20:00 ET`. An `epg_sources` entry with `type: generated` builds a guide from these names. It
+downloads nothing. A filter selects the channels, and an ordered list of strategies decides what they get. The first
+strategy that yields programmes wins. Only live channels of targets with an EPG capable output get a generated guide.
+
+| Strategy       | Applies to                    | Result                                                              |
+| :------------- | :---------------------------- | :------------------------------------------------------------------ |
+| `channel_name` | channels without a real guide | Blocks of some hours over all days, titled from the channel name.   |
+| `name_pattern` | channels without a real guide | One event at the time found in the name, optional filler around it. |
+| `gap_fill`     | channels with a real guide    | Filler in the holes of the real guide.                              |
+
+A generated source can only be defined in `epg_sources`. Inputs link it with `source`, and `priority` orders several
+generated sources (the first one that matches a channel wins). `generated:` written directly into an input is refused,
+as are `url`, `input`, `cache_duration` and the calendar fields on a generated source. `logo_override` on the link has
+no effect. In the Web UI the source is an **EPG** block of type **Generated** in the Source Editor.
+
+##### Event channels
+
+Each channel name carries the time of one event. The trailing `channel_name` strategy catches the names without a
+time, so that an event slot keeps its guide entry on days without an event.
+
+```yaml
+epg_sources:
+  - name: sport_events
+    type: generated
+    generated:
+      filter: 'Group ~ "(?i)^(NFL|NBA|PPV)"'
+      timezone: America/New_York
+      days_past: 1
+      days_future: 3
+      strategies:
+        - type: name_pattern
+          field: caption
+          # NFL 01: Bills vs Jets 20:00 ET
+          pattern: '^\w+ \d+: (?<title>.+?) (?<start>\d{1,2}:\d{2}) (?<tz>[A-Z]{2,4})$'
+          time_format: "%H:%M"
+          duration_minutes: 180
+          title: "{title}"
+          upcoming_title: "Upcoming: {title} at {time}"
+          ended_title: "Ended: {title}"
+        - type: channel_name
+          title: "{name}"
+          block_hours: 4
+
+inputs:
+  - name: my_provider
+    # ...
+    epg:
+      sources:
+        - source: sport_events
+```
+
+##### 24/7 channels and holes in a real guide
+
+`gap_fill` completes channels that have a real guide, `channel_name` covers the 24/7 channels that have none.
+
+```yaml
+epg_sources:
+  - name: provider_guide
+    url: auto
+    input: my_provider
+  - name: always_on
+    type: generated
+    generated:
+      filter: 'Group ~ "(?i)24/7" OR Input = "my_provider"'
+      strategies:
+        - type: gap_fill
+          title: "No programme entry"
+        - type: channel_name
+          pattern: '^24/7[ :|-]+(?<title>.+)$'
+          title: "{title}"
+          block_hours: 1
+
+inputs:
+  - name: my_provider
+    # ...
+    epg:
+      sources:
+        - source: provider_guide
+        - source: always_on
+```
+
+##### Source settings (`generated`)
+
+| Key            | Default | Limit / note                                                                           |
+| :------------- | :------ | :------------------------------------------------------------------------------------- |
+| `filter`       | none    | Required. Filter language of the targets, templates allowed, `plugin.*` calls refused. |
+| `timezone`     | `UTC`   | IANA name. Sets the day and block boundaries and is the default for parsed times.      |
+| `days_past`    | `1`     | `0` to `7`.                                                                            |
+| `days_future`  | `3`     | `0` to `14`.                                                                           |
+| `max_channels` | `2000`  | `1` to `10000`, counted per source and target.                                         |
+| `override`     | `false` | `channel_name` and `name_pattern` also apply to channels with a real guide.            |
+| `strategies`   | none    | Required, `1` to `16` entries, each selected by `type`. Unknown keys are refused.      |
+
+##### Strategy `channel_name`
+
+| Key           | Default   | Limit / note                                                                             |
+| :------------ | :-------- | :--------------------------------------------------------------------------------------- |
+| `field`       | `caption` | Name to read: `caption` (title, else name), `name` or `title`.                           |
+| `pattern`     | none      | Regular expression, at most 1 KiB. A name that does not match goes to the next strategy. |
+| `title`       | `{name}`  | Template, at most 4 KiB. Placeholders: `{name}` and the named groups of `pattern`.       |
+| `description` | none      | Template like `title`.                                                                   |
+| `block_hours` | `1`       | Must divide 24: `1`, `2`, `3`, `4`, `6`, `8`, `12` or `24`.                              |
+
+##### Strategy `name_pattern`
+
+| Key                  | Default   | Limit / note                                                                         |
+| :------------------- | :-------- | :----------------------------------------------------------------------------------- |
+| `field`              | `caption` | As for `channel_name`.                                                               |
+| `pattern`            | none      | Required, at most 1 KiB, needs the named group `start`.                              |
+| `time_format`        | `%H:%M`   | `chrono` strftime format of the groups `start` and `end`.                            |
+| `date_format`        | none      | Format of the group `date`. Required if the pattern has that group.                  |
+| `timezone`           | source    | IANA name for names without a `tz` group.                                            |
+| `tz_aliases`         | none      | Map of abbreviation to IANA name. Wins over the built-in list, case does not matter. |
+| `duration_minutes`   | `180`     | `1` to `1440`. Used when there is no `end` group.                                    |
+| `title`              | see note  | `{title}` if the pattern has a group `title`, else `{name}`.                         |
+| `description`        | none      | Template for the event.                                                              |
+| `upcoming_title`     | none      | Title of the filler before the event. Without it there is no filler before.          |
+| `ended_title`        | none      | Title of the filler after the event. Without it there is no filler after.            |
+| `filler_block_hours` | `4`       | Block size of the filler, must divide 24.                                            |
+
+The groups `title`, `start`, `end`, `date` and `tz` have a meaning, every other named group is free for templates.
+Templates take `{name}` (the name the strategy reads), the named groups and `{time}`, the event start as `HH:MM` in
+the timezone of the event. `{time}` exists only in `name_pattern`. An unknown placeholder is a configuration error,
+as are an invalid expression, time format or timezone.
+
+##### Strategy `gap_fill`
+
+| Key               | Default              | Limit / note                                                             |
+| :---------------- | :------------------- | :----------------------------------------------------------------------- |
+| `title`           | `No programme entry` | Template, at most 4 KiB. The only placeholder is `{name}` (the caption). |
+| `description`     | empty                | Template like `title`.                                                   |
+| `block_hours`     | `4`                  | Must divide 24.                                                          |
+| `min_gap_minutes` | `1`                  | Shorter holes stay empty.                                                |
+
+##### Time rules
+
+* **Window:** local midnight `days_past` days ago to local midnight after `days_future` days ahead, in the source
+  `timezone`.
+* **Timezone of an event:** the group `tz`, else the strategy `timezone`, else the source `timezone`.
+* **Abbreviations in `tz`:** first `tz_aliases`, then the built-in list, then an IANA name. Built in are
+  `ET`/`EST`/`EDT` (New York), `CT`/`CST`/`CDT` (Chicago), `MT`/`MST`/`MDT` (Denver), `PT`/`PST`/`PDT`
+  (Los Angeles), `UK`/`BST` (London), `GMT`/`UTC`, `CET`/`CEST` (Berlin) and `EET`/`EEST` (Athens). They name zones,
+  not fixed offsets, so `EST` also works in summer. An unknown abbreviation makes the strategy miss, a time is never
+  guessed.
+* **A time without minutes** such as `8PM` (`time_format: "%I%p"`) is a full hour.
+* **A name without a date:** the event is the occurrence of the time within 24 hours that is still recent. A started
+  event stays for its `duration_minutes`, at least 6 and at most 23 hours, then the next day's occurrence is shown.
+  With the default duration, at 23:30 a 20:00 event is today, a 00:30 event is tomorrow, and at 00:30 a 23:00 event
+  is yesterday's.
+* **A date without a year** is read as last, this or next year, whichever is closest to now.
+* **`end` not after `start`** means the next day.
+* **An impossible date or time** (`2/31`, `25:99`) does not match.
+* **Daylight saving time:** an ambiguous local time takes the earlier instant, a skipped one the next existing minute.
+* **Filler** covers the window before and after the event, the event itself is never cut. An event outside the window
+  shows only the filler. Without the matching filler title the strategy misses and the next one is tried.
+
+A name without a date is read again on every update, so a name that the provider never changes shows the same event
+again the next day. The guide also only moves forward when it is rebuilt. Schedule at least one update a day (see
+[Schedules](./config.md#4-schedules-schedules)).
+
+##### Precedence
+
+A real guide is the programmes of the XMLTV, ICS, plugin or managed sources of the channel's **own input** that are
+current or upcoming within the window. A guide that only covers the past, and a guide channel without programmes,
+count as absent.
+
+* With a real guide only `gap_fill` applies, and it never replaces a programme.
+* With `override: true`, `channel_name` and `name_pattern` also apply over a real guide. The channel then gets its own
+  generated id, so other channels that share the real id keep the real guide.
+* Smart Match can attach a real guide to an event slot by name. The real guide wins. Use `override: true` or a narrower
+  [`smart_match`](#23-epg-assignment--smart-match-epg).
+* A channel that no strategy matches stays unchanged.
+
+##### Guide ids
+
+A channel without a real guide gets the id `tp-gen.` plus 16 hex characters. The id comes from the identity of the
+channel and the stream file of its URL, never from its name, so it survives renamed event slots, a new password and a
+new host. It replaces a provider `tvg-id` that has no guide anyway. M3U output carries it as `tvg-id`, Xtream lists as
+`epg_channel_id`.
+
+An EPG id set by a per-item override is kept: the generated programmes are stored under that id, and real programmes
+under it still win. An override that clears the EPG id means no guide for that channel.
+
+Renames and mappings that run before the EPG step are visible to the `filter` and the `pattern`. `after_epg` mappings
+are not, so they can clean up a channel name without hiding the time from the guide.
+
+For a channel with a generated guide, `get_short_epg` answers from the local guide and no longer falls back to the
+short EPG of the provider.
+
+##### Limits
+
+* `days_past`, `days_future` and `max_channels` bound each source, see the table above.
+* A target holds at most 2,000,000 generated programmes. Channels above this limit or above `max_channels` are skipped
+  with a warning in the log.
+* Titles are cut at 512 bytes. A title that renders empty falls back to the channel name, for `gap_fill` to
+  `No programme entry`.
+
+##### Debugging
+
+Each update logs one line per source and target with the number of channels matched by each strategy (`channel_name`,
+`name_pattern`, `gap_fill`) or skipped because of a real guide (`skipped_real_epg`), and the number of strategy
+attempts that missed a pattern (`pattern_missed`) or had an unreadable time (`bad_time`). `pattern_missed` and
+`bad_time` count strategy attempts rather than channels, so a miss caught by a later strategy counts in both:
+
+```text
+Target 'main', generated EPG 'sport_events': channel_name=3, name_pattern=12, gap_fill=0, skipped_real_epg=1, ...
+```
+
+With log level `debug`, up to five names that a strategy missed are listed as well. See also
+[Troubleshooting](../troubleshooting.md#7-no-generated-guide-for-a-channel).
 
 ---
 

@@ -1028,6 +1028,7 @@ mod tests {
             match_names: Vec::new(),
             ics: None,
             cache_duration_seconds: None,
+            generated: None,
         };
         let candidate_sources = |names: &[&str]| SourcesConfig {
             inputs: vec![Arc::new(ConfigInput {

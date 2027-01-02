@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- EPG: new `epg_sources` type `generated` builds a guide from the channel names of event and 24/7 channels
+  (`channel_name`, `name_pattern` and `gap_fill` strategies). For such a channel `get_short_epg` answers from the local
+  guide and no longer falls back to the provider's short EPG.
 - Security: HDHomeRun basic auth validates credentials before checking device ownership so a valid account does not
   lose its throttle bypass on another device's port; player and Subsonic login throttling now use case-sensitive
   account keys so distinct accounts differing only by case do not share caps or blocks; custom URL redirects to a

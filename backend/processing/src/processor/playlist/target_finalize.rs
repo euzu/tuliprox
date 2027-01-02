@@ -1,7 +1,7 @@
 use super::{
     analytics::{
-        compute_target_analytics, persist_target_analytics, CatchupLossData, CatchupOutputSpec, TargetAnalyticsInput,
-        TargetAnalyticsOutcome,
+        compute_target_analytics_with_generated, persist_target_analytics, CatchupLossData, CatchupOutputSpec,
+        TargetAnalyticsInput, TargetAnalyticsOutcome,
     },
     overrides::{ChannelOrderSet, TargetOverrideSet},
     persist_ordinary_playlist_views, persist_playlist_views_with_outputs, process_watch,
@@ -16,6 +16,9 @@ use super::{
     },
     CatchupLossTracker, MetadataUpdateSink, PlaylistProcessingContext, TargetPlaylistPersistOptions,
 };
+use crate::processor::generated_epg::{
+    attach_generated_epg, retain_generated_epg_referenced_by_groups, GeneratedEpgOrigins,
+};
 use shared::{
     error::TuliproxError,
     foundation::ValueProvider,
@@ -26,7 +29,7 @@ use shared::{
 };
 use std::{collections::HashSet, sync::Arc};
 use tuliprox_core::{
-    model::{Config, ConfigTarget, Epg},
+    model::{Config, ConfigTarget, Epg, GeneratedGuide},
     utils::{log_memory_snapshot, StepMeasure},
 };
 use tuliprox_repository::{FailoverGroupBatch, PlaylistPublicationPlan};
@@ -428,6 +431,8 @@ pub(super) async fn merge_and_adopt_target_epg(
     config: &Config,
     target: &ConfigTarget,
     mut new_epg: Vec<Epg>,
+    mut generated_epg: GeneratedGuide,
+    generated_origins: &GeneratedEpgOrigins,
     finalized_base: &mut [PlaylistGroup],
     finalized_xtream: Option<&mut [PlaylistGroup]>,
     analytics_input: &TargetAnalyticsInput,
@@ -438,6 +443,7 @@ pub(super) async fn merge_and_adopt_target_epg(
 ) -> Result<(Option<Epg>, TargetAnalyticsDto, String, String, String), TuliproxError> {
     let adopt_guide_ids = target.options.as_ref().is_none_or(ConfigTargetOptions::adopt_guide_epg_id_case);
     retain_epg_referenced_by_groups(finalized_base, &mut new_epg);
+    retain_generated_epg_referenced_by_groups(finalized_base, &mut generated_epg);
 
     let watch_playlist = target_watch_view(finalized_base, finalized_xtream.as_deref());
     let output_specs: Vec<CatchupOutputSpec> = target
@@ -446,14 +452,16 @@ pub(super) async fn merge_and_adopt_target_epg(
         .map(|output| CatchupOutputSpec { output: TargetType::from(output), filter: output.filter().cloned() })
         .collect();
     let loss_data = CatchupLossData { summary: catchup_loss.summary(), outputs: output_specs };
-    let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) = compute_target_analytics(
-        &config.storage_dir,
-        analytics_input,
-        finalized_base,
-        watch_playlist,
-        &new_epg,
-        Some(&loss_data),
-    );
+    let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) =
+        compute_target_analytics_with_generated(
+            &config.storage_dir,
+            analytics_input,
+            finalized_base,
+            watch_playlist,
+            &new_epg,
+            Some((&generated_epg, generated_origins)),
+            Some(&loss_data),
+        );
 
     // Merging a guide takes seconds and may write temp files, so it stays off the async threads.
     let guide_target = target.clone();
@@ -462,7 +470,7 @@ pub(super) async fn merge_and_adopt_target_epg(
         .await
         .unwrap_or_else(|err| Err(TuliproxError::RepositoryXtream(format!("EPG merge task failed: {err}"))));
     let merged_epg = match merged {
-        Ok(epg) => epg,
+        Ok(epg) => attach_generated_epg(epg, generated_epg),
         Err(err) => {
             let result_error = TuliproxError::new(err.kind(), err.message());
             errors.push(err);

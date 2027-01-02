@@ -67,6 +67,7 @@ mod disk_epg_wireup_tests {
                 .collect(),
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }
     }
 
@@ -211,6 +212,8 @@ mod music_tracks;
 mod overrides;
 
 mod hidden_finalized;
+
+mod generated_epg;
 
 use self::support::{
     apply_staged_overlay_groups, catalog_membership, catalog_test_item, complete_catalog_evaluation,

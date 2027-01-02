@@ -1,4 +1,4 @@
-mod dummy;
+pub(crate) mod dummy;
 mod event;
 mod time;
 
@@ -156,7 +156,7 @@ fn append_description_metadata(description: &mut String, label: &str, value: &st
     append_utf8_bounded(description, value, MAX_ICS_DESCRIPTION_LENGTH);
 }
 
-fn append_utf8_bounded(target: &mut String, value: &str, max_bytes: usize) {
+pub(crate) fn append_utf8_bounded(target: &mut String, value: &str, max_bytes: usize) {
     let available = max_bytes.saturating_sub(target.len());
     let mut end = value.len().min(available);
     while !value.is_char_boundary(end) {

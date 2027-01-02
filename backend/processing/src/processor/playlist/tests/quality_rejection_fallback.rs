@@ -2131,6 +2131,7 @@ async fn maintenance_input_skips_epg_download_and_keeps_existing_file() {
         match_names: Vec::new(),
         ics: None,
         cache_duration_seconds: None,
+        generated: None,
     };
     input.epg = Some(EpgConfig { configured_sources: None, sources: vec![epg_source.clone()], smart_match: None });
     let storage_dir = temp.path().to_string_lossy().into_owned();
