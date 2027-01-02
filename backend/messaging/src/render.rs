@@ -64,7 +64,7 @@ impl TemplateSource {
             return Self::Url;
         }
         let path = Path::new(trimmed);
-        if path.is_absolute() && path.is_file() {
+        if path.is_file() || (!path.is_absolute() && templates_dir.join(path).is_file()) {
             return Self::RefusedFile;
         }
         Self::Inline
@@ -679,11 +679,18 @@ mod tests {
     }
 
     static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+    static INIT_WARNINGS_LOGGER: std::sync::Once = std::sync::Once::new();
+
+    fn init_warnings_logger() {
+        INIT_WARNINGS_LOGGER.call_once(|| {
+            log::set_logger(&WARNINGS).expect("logger");
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+    }
 
     #[tokio::test]
     async fn a_template_path_that_is_not_loaded_is_warned_about() {
-        log::set_logger(&WARNINGS).expect("logger");
-        log::set_max_level(log::LevelFilter::Warn);
+        init_warnings_logger();
         let dir = temp_config_dir("msg-warn");
         let outside_file = dir.0.join("outside_secret.txt");
         std::fs::write(&outside_file, "SECRET_LEAK").expect("write outside");
@@ -694,7 +701,9 @@ mod tests {
 
         let url = url::Url::from_file_path(&outside_file).expect("outside file url").to_string();
         let bare = outside_file.to_string_lossy().into_owned();
-        for template in [url, bare] {
+        let relative = "../outside_secret.txt".to_string();
+        assert_eq!(TemplateSource::classify(&relative, &templates_dir), TemplateSource::RefusedFile);
+        for template in [url, bare, relative] {
             assert_eq!(super::render(&app_config, &client, &template, &event).await, Some(template.clone()));
             let warnings: Vec<String> = WARNINGS
                 .0

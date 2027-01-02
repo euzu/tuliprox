@@ -59,8 +59,8 @@ pub(super) async fn playlist_content(
         .await
         .into_response(),
         PlaylistRequest::CustomXtream(xtream) => match validate_custom_playlist_url(app_state, &xtream.url).await {
-            Ok(_) => {
-                let client = match custom_url_client(app_state) {
+            Ok(parsed) => {
+                let client = match custom_url_client(app_state, &parsed) {
                     Ok(client) => client,
                     Err(response) => return *response,
                 };
@@ -72,8 +72,8 @@ pub(super) async fn playlist_content(
             Err(err_resp) => err_resp.into_response(),
         },
         PlaylistRequest::CustomM3u(m3u) => match validate_custom_playlist_url(app_state, &m3u.url).await {
-            Ok(_) => {
-                let client = match custom_url_client(app_state) {
+            Ok(parsed) => {
+                let client = match custom_url_client(app_state, &parsed) {
                     Ok(client) => client,
                     Err(response) => return *response,
                 };
@@ -162,11 +162,12 @@ pub(super) async fn playlist_series_info(
             }
         }
         PlaylistRequest::CustomXtream(xtream_req) => {
-            if let Err(err_resp) = validate_custom_playlist_url(&app_state, &xtream_req.url).await {
-                return err_resp.into_response();
-            }
+            let parsed = match validate_custom_playlist_url(&app_state, &xtream_req.url).await {
+                Ok(parsed) => parsed,
+                Err(err_resp) => return err_resp.into_response(),
+            };
             if let Some(provider_id) = provider_id {
-                let client = match custom_url_client(&app_state) {
+                let client = match custom_url_client(&app_state, &parsed) {
                     Ok(client) => client,
                     Err(response) => return *response,
                 };

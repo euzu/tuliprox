@@ -469,7 +469,7 @@ async fn subsonic_throttle_failures_do_not_block_web_login_and_reverse() {
         assert_eq!(error_code(&body), 40);
     }
     assert_eq!(state.auth.login_throttle.retry_after("bob", "127.0.0.1"), None);
-    assert!(state.auth.login_throttle.retry_after("subsonic:bob", "subsonic:127.0.0.1").is_some());
+    assert!(state.auth.login_throttle.retry_after_exact("subsonic:bob", "subsonic:127.0.0.1").is_some());
 
     let state = test_state(true, false);
     for _ in 0..4 {
@@ -479,6 +479,40 @@ async fn subsonic_throttle_failures_do_not_block_web_login_and_reverse() {
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "bobpass")), None).await;
     assert_eq!(status_field(&body), "ok");
+}
+
+#[tokio::test]
+async fn subsonic_throttle_keeps_case_sensitive_accounts_separate() {
+    let state = test_state(true, false);
+    let mut api_proxy = (*state.app_config.api_proxy.load_full().expect("api_proxy")).clone();
+    let mut upper = crate::model::ProxyUserCredentials::from(&user("Alice", "Alicepass", None, true));
+    upper.resolve_plan(&std::collections::HashMap::new());
+    api_proxy.user[0].credentials.push(Arc::new(upper));
+    state.app_config.set_api_proxy(api_proxy).expect("set api_proxy");
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("alice", Some("alice-id")),
+        ("Alice", Some("Alice-id")),
+        ("bob", Some("bob-id")),
+    ]);
+
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let peer: std::net::SocketAddr = "198.51.100.10:5000".parse().expect("peer");
+    let fingerprint = crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), peer);
+    let auth = |username: &str, secret: &str| {
+        let params = super::params::SubsonicParams::from_query_and_body(Some(&auth_query(username, secret)), None);
+        super::auth::authenticate(&state, &params, &fingerprint, &config, super::auth::AuthKind::Authenticated)
+    };
+
+    for _ in 0..3 {
+        assert!(auth("alice", "wrong").is_err());
+    }
+    // A successful login for `Alice` must not clear `alice`'s accumulated failures.
+    assert!(auth("Alice", "Alicepass").is_ok());
+
+    // One more failure for `alice` arms `alice`'s account block without blocking `Alice`.
+    assert!(auth("alice", "wrong").is_err());
+    assert!(auth("alice", "musicpass").is_err(), "alice must be throttled after 4 failures");
+    assert!(auth("Alice", "Alicepass").is_ok(), "alice's failures must not block Alice");
 }
 
 #[tokio::test]

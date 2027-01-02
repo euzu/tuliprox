@@ -671,8 +671,11 @@ async fn public_resolver_rejects_loopback_at_connection_time() {
 async fn public_proxy_resolver_exempts_proxy_hosts_and_rejects_private_and_loopback() {
     use reqwest::dns::Resolve;
 
-    let resolver =
-        ResourceDestinationResolver { allowed_hosts: vec![Arc::from("localhost")].into(), public_only: true };
+    let resolver = ResourceDestinationResolver {
+        allowed_hosts: vec![Arc::from("localhost")].into(),
+        public_only: true,
+        ..Default::default()
+    };
 
     // Non-proxy loopback and private IP literals are refused.
     let loopback_name: reqwest::dns::Name = "127.0.0.1".parse().expect("valid dns name");

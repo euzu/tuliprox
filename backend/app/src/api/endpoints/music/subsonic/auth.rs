@@ -94,7 +94,7 @@ fn authenticate_api_key(
     // throttle map or a log line.
     let throttle_user = format!("subsonic:apiKey:{}", hex::encode(blake3::hash(key.as_bytes()).as_bytes()));
     let throttle_addr = scoped_addr(fingerprint);
-    if state.auth.login_throttle.retry_after(&throttle_user, &throttle_addr).is_some() {
+    if state.auth.login_throttle.retry_after_exact(&throttle_user, &throttle_addr).is_some() {
         warn!("Subsonic apiKey throttled from {client_ip}");
         return Err(SubsonicError::invalid_api_key());
     }
@@ -114,16 +114,16 @@ fn authenticate_api_key(
                 .collect()
         });
     if found.len() > 1 {
-        state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);
+        state.auth.login_throttle.record_failure_exact(&throttle_user, &throttle_addr);
         warn!("Subsonic apiKey matches multiple users from {client_ip}");
         return Err(SubsonicError::invalid_api_key());
     }
     let Some(user) = found.into_iter().next() else {
-        state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);
+        state.auth.login_throttle.record_failure_exact(&throttle_user, &throttle_addr);
         warn!("Subsonic apiKey rejected from {client_ip}");
         return Err(SubsonicError::invalid_api_key());
     };
-    state.auth.login_throttle.record_success(&throttle_user, &throttle_addr);
+    state.auth.login_throttle.record_success_exact(&throttle_user, &throttle_addr);
     authorize(state, user, fingerprint)
 }
 
@@ -145,7 +145,7 @@ fn authenticate_user(
     }
     let throttle_user = format!("subsonic:{username}");
     let throttle_addr = scoped_addr(fingerprint);
-    if state.auth.login_throttle.retry_after(&throttle_user, &throttle_addr).is_some() {
+    if state.auth.login_throttle.retry_after_exact(&throttle_user, &throttle_addr).is_some() {
         warn!("Subsonic sign-in throttled for '{}' from {client_ip}", sanitize_sensitive_info(username));
         return Err(SubsonicError::wrong_credentials());
     }
@@ -164,7 +164,7 @@ fn authenticate_user(
         return Err(SubsonicError::missing_parameter("t"));
     }
     let Some(user) = state.app_config.get_user_credentials(username) else {
-        state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);
+        state.auth.login_throttle.record_failure_exact(&throttle_user, &throttle_addr);
         warn!("Subsonic sign-in rejected for '{}' from {client_ip}", sanitize_sensitive_info(username));
         return Err(SubsonicError::wrong_credentials());
     };
@@ -178,11 +178,11 @@ fn authenticate_user(
         constant_time_eq(expected.as_bytes(), provided.as_bytes())
     };
     if !valid {
-        state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);
+        state.auth.login_throttle.record_failure_exact(&throttle_user, &throttle_addr);
         warn!("Subsonic sign-in rejected for '{}' from {client_ip}", sanitize_sensitive_info(username));
         return Err(SubsonicError::wrong_credentials());
     }
-    state.auth.login_throttle.record_success(&throttle_user, &throttle_addr);
+    state.auth.login_throttle.record_success_exact(&throttle_user, &throttle_addr);
     authorize(state, user, fingerprint)
 }
 
