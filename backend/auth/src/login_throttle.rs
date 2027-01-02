@@ -103,6 +103,10 @@ impl Key {
     fn account(username: &str, client_ip: &str) -> Self {
         Self::Account(blake3::hash(canonical(username).as_bytes()).into(), client_ip.to_string())
     }
+
+    fn exact_account(username: &str, client_ip: &str) -> Self {
+        Self::Account(blake3::hash(username.as_bytes()).into(), client_ip.to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -172,16 +176,26 @@ impl LoginThrottle {
         self.retry_after_at(username, client_ip, Instant::now())
     }
 
+    /// Like [`Self::retry_after`], matching `username` case-sensitively.
+    pub fn retry_after_exact(&self, username: &str, client_ip: &str) -> Option<Duration> {
+        let key = Key::exact_account(username, client_ip);
+        self.retry_after_for_key(Some(&key), client_ip, Instant::now())
+    }
+
     fn retry_after_at(&self, username: &str, client_ip: &str, now: Instant) -> Option<Duration> {
         self.retry_after_for(Some(username), client_ip, now)
     }
 
     fn retry_after_for(&self, username: Option<&str>, client_ip: &str, now: Instant) -> Option<Duration> {
-        let address_key = Key::Address(client_ip.to_string());
         let account_key = username.map(|user| Key::account(user, client_ip));
-        std::iter::once(address_key)
+        self.retry_after_for_key(account_key.as_ref(), client_ip, now)
+    }
+
+    fn retry_after_for_key(&self, account_key: Option<&Key>, client_ip: &str, now: Instant) -> Option<Duration> {
+        let address_key = Key::Address(client_ip.to_string());
+        std::iter::once(&address_key)
             .chain(account_key)
-            .filter_map(|key| self.entries.get(&key).and_then(|entry| entry.blocked_until).filter(|until| *until > now))
+            .filter_map(|key| self.entries.get(key).and_then(|entry| entry.blocked_until).filter(|until| *until > now))
             .map(|until| until.duration_since(now))
             .max()
     }
@@ -191,14 +205,18 @@ impl LoginThrottle {
         self.record_failure_at(username, client_ip, Instant::now());
     }
 
-    fn record_failure_at(&self, username: &str, client_ip: &str, now: Instant) {
-        self.count_failure(Some(username), client_ip, None, now);
+    /// Like [`Self::record_failure`], matching `username` case-sensitively.
+    pub fn record_failure_exact(&self, username: &str, client_ip: &str) {
+        self.count_failure(Some(Key::exact_account(username, client_ip)), client_ip, None, Instant::now());
     }
 
-    fn count_failure(&self, username: Option<&str>, client_ip: &str, secret: Option<SecretDigest>, now: Instant) {
+    fn record_failure_at(&self, username: &str, client_ip: &str, now: Instant) {
+        self.count_failure(Some(Key::account(username, client_ip)), client_ip, None, now);
+    }
+
+    fn count_failure(&self, account_key: Option<Key>, client_ip: &str, secret: Option<SecretDigest>, now: Instant) {
         let secret = secret.map(|digest| (digest, true));
         let address_key = Key::Address(client_ip.to_string());
-        let account_key = username.map(|user| Key::account(user, client_ip));
         for key in std::iter::once(address_key).chain(account_key) {
             let mut entry = self.entries.entry(key).or_insert_with(|| Attempts::new(now));
             if entry.count(secret, now) {
@@ -211,9 +229,8 @@ impl LoginThrottle {
     /// Counts a secret refused by a block towards the cap of its account at that address, whether
     /// it is right or not, so the count tells nothing about it. The block only grows when the cap
     /// is crossed, so a retrying device cannot keep it alive.
-    fn count_refused(&self, username: &str, client_ip: &str, secret: SecretDigest, now: Instant) {
+    fn count_refused(&self, key: Key, secret: SecretDigest, now: Instant) {
         {
-            let key = Key::account(username, client_ip);
             let mut entry = self.entries.entry(key).or_insert_with(|| Attempts::new(now));
             if entry.count(Some((secret, false)), now) && entry.consecutive_failures == MAX_DISTINCT_FAILURES + 1 {
                 entry.blocked_until = Some(now + MAX_BACKOFF);
@@ -235,8 +252,17 @@ impl LoginThrottle {
     /// Clear both dimensions. A correct password releases the block of its
     /// address and account immediately.
     pub fn record_success(&self, username: &str, client_ip: &str) {
+        self.record_success_key(&Key::account(username, client_ip), client_ip);
+    }
+
+    /// Like [`Self::record_success`], matching `username` case-sensitively.
+    pub fn record_success_exact(&self, username: &str, client_ip: &str) {
+        self.record_success_key(&Key::exact_account(username, client_ip), client_ip);
+    }
+
+    fn record_success_key(&self, account_key: &Key, client_ip: &str) {
         self.entries.remove(&Key::Address(client_ip.to_string()));
-        self.entries.remove(&Key::account(username, client_ip));
+        self.entries.remove(account_key);
     }
 
     /// Runs `lookup` behind the backoff and counts only its distinct failures.
@@ -297,20 +323,23 @@ impl LoginThrottle {
     ) -> Result<T, ApiUserAuthError> {
         let digest = self.secret_digest(username.unwrap_or(""), secret);
         let credential = (client_ip.to_string(), digest);
+        let account_key = username.map(|user| Key::exact_account(user, client_ip));
 
-        let is_over_cap = username.is_some_and(|user| {
-            self.entries.get(&Key::account(user, client_ip)).is_some_and(|entry| entry.is_over_cap(now))
-        });
+        let is_over_cap =
+            account_key.as_ref().is_some_and(|key| self.entries.get(key).is_some_and(|entry| entry.is_over_cap(now)));
         let is_proven = !is_over_cap
             && self
                 .proven
                 .get(&credential)
                 .is_some_and(|last_use| now.saturating_duration_since(*last_use) < PROVEN_IDLE_EVICTION);
         if !is_proven {
-            if let Some(retry_after) = self.retry_after_for(username, client_ip, now) {
-                if let Some(user) = username {
-                    self.count_refused(user, client_ip, digest, now);
-                }
+            if let Some(retry_after) = self.retry_after_for_key(account_key.as_ref(), client_ip, now) {
+                let retry_after = if let Some(key) = account_key.as_ref() {
+                    self.count_refused(key.clone(), digest, now);
+                    self.retry_after_for_key(Some(key), client_ip, now).unwrap_or(retry_after)
+                } else {
+                    retry_after
+                };
                 return Err(ApiUserAuthError::Throttled(retry_after));
             }
         }
@@ -323,7 +352,7 @@ impl LoginThrottle {
             return Ok(found);
         }
         self.proven.remove(&credential);
-        self.count_failure(username, client_ip, Some(digest), now);
+        self.count_failure(account_key, client_ip, Some(digest), now);
         Err(ApiUserAuthError::AuthFailed)
     }
 
@@ -385,9 +414,9 @@ fn backoff_for(failures: u32) -> Option<Duration> {
     Some(BASE_BACKOFF.saturating_mul(1u32 << doublings).min(MAX_BACKOFF))
 }
 
-/// Usernames are matched case-insensitively everywhere else in the auth path,
-/// so the throttle must match too - otherwise `Alice` and `alice` get separate
-/// budgets against the same account.
+/// Web login matches usernames case-insensitively, so its throttle folds case
+/// to keep `Alice` and `alice` in one budget; player accounts are case-sensitive
+/// and use exact keys.
 fn canonical(username: &str) -> String { username.trim().to_ascii_lowercase() }
 
 #[cfg(test)]
@@ -661,7 +690,7 @@ mod tests {
         assert_eq!(throttle.guarded_lookup_at("alice", "alice-pass", "10.0.0.1", t0, || Some(())).ok(), Some(()));
 
         // 51st distinct secret ends alice's proven bypass and arms MAX_BACKOFF for alice only.
-        assert_throttled(&throttle.guarded_lookup_at("alice", "bad50", "10.0.0.1", t0, || None::<()>), BASE_BACKOFF);
+        assert_throttled(&throttle.guarded_lookup_at("alice", "bad50", "10.0.0.1", t0, || None::<()>), MAX_BACKOFF);
         assert_throttled(&throttle.guarded_lookup_at("alice", "alice-pass", "10.0.0.1", t0, || Some(())), MAX_BACKOFF);
         assert_eq!(throttle.guarded_lookup_at("bob", "bob-pass", "10.0.0.1", t0, || Some(())).ok(), Some(()));
 
@@ -672,12 +701,16 @@ mod tests {
                 &throttle.guarded_lookup_at("alice", &format!("bad{index}"), "10.0.0.2", t0, || None::<()>),
             );
         }
-        for index in (FREE_ATTEMPTS + 1)..=MAX_DISTINCT_FAILURES {
+        for index in (FREE_ATTEMPTS + 1)..MAX_DISTINCT_FAILURES {
             assert_throttled(
                 &throttle.guarded_lookup_at("alice", &format!("bad{index}"), "10.0.0.2", t0, || None::<()>),
                 BASE_BACKOFF,
             );
         }
+        assert_throttled(
+            &throttle.guarded_lookup_at("alice", &format!("bad{MAX_DISTINCT_FAILURES}"), "10.0.0.2", t0, || None::<()>),
+            MAX_BACKOFF,
+        );
         assert_throttled(&throttle.guarded_lookup_at("bob", "bob-pass", "10.0.0.2", t0, || Some(())), BASE_BACKOFF);
         let t1 = t0 + BASE_BACKOFF;
         assert_eq!(throttle.guarded_lookup_at("bob", "bob-pass", "10.0.0.2", t1, || Some(())).ok(), Some(()));
@@ -796,5 +829,47 @@ mod tests {
         // The 51st distinct secret ends the proven bypass.
         assert_throttled(&attempt(&throttle, t1, "r46", false), MAX_BACKOFF);
         assert_throttled(&attempt(&throttle, t1, "right", true), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn player_lookups_keep_case_sensitive_account_caps_and_blocks() {
+        let throttle = LoginThrottle::new();
+        let t0 = Instant::now();
+        let ip = "player:10.0.0.1";
+
+        assert_eq!(throttle.guarded_lookup_at("Alice", "Alice-pass", ip, t0, || Some(())).ok(), Some(()));
+
+        for index in 0..=FREE_ATTEMPTS {
+            assert_auth_failed(&throttle.guarded_lookup_at("alice", &format!("bad{index}"), ip, t0, || None::<()>));
+        }
+        for index in (FREE_ATTEMPTS + 1)..MAX_DISTINCT_FAILURES {
+            assert_throttled(
+                &throttle.guarded_lookup_at("alice", &format!("bad{index}"), ip, t0, || None::<()>),
+                BASE_BACKOFF,
+            );
+        }
+        assert_throttled(
+            &throttle.guarded_lookup_at("alice", &format!("bad{MAX_DISTINCT_FAILURES}"), ip, t0, || None::<()>),
+            MAX_BACKOFF,
+        );
+        // Crossing the cap for `alice` must not end `Alice`'s proven bypass.
+        assert_eq!(throttle.guarded_lookup_at("Alice", "Alice-pass", ip, t0, || Some(())).ok(), Some(()));
+
+        // Account block on `alice` after address block expires must not block `Alice`.
+        let ip2 = "player:10.0.0.2";
+        for index in 0..=FREE_ATTEMPTS {
+            assert_auth_failed(&throttle.guarded_lookup_at("carol", &format!("c{index}"), ip2, t0, || None::<()>));
+        }
+        for index in 0..6 {
+            assert_throttled(
+                &throttle.guarded_lookup_at("alice", &format!("a{index}"), ip2, t0, || None::<()>),
+                BASE_BACKOFF,
+            );
+        }
+        let t1 = t0 + BASE_BACKOFF;
+        assert_auth_failed(&throttle.guarded_lookup_at("alice", "a0", ip2, t1, || None::<()>));
+        let t2 = t1 + BASE_BACKOFF * 2;
+        assert_throttled(&throttle.guarded_lookup_at("alice", "a1", ip2, t2, || None::<()>), BASE_BACKOFF * 2);
+        assert_eq!(throttle.guarded_lookup_at("Alice", "Alice-pass", ip2, t2, || Some(())).ok(), Some(()));
     }
 }

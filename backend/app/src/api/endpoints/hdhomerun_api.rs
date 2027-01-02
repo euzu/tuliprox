@@ -500,12 +500,14 @@ fn authorize_device_user(
         return Err(Box::new(axum::http::StatusCode::NOT_FOUND.into_response()));
     };
     if let Some((username, password)) = basic_auth {
-        throttled_lookup(&app_state.app_state, fingerprint, username, password, || {
-            let username_matches = constant_time_eq(username.as_bytes(), credentials.username.as_bytes());
-            let password_matches = constant_time_eq(password.as_bytes(), credentials.password.as_bytes());
-            (username_matches && password_matches).then_some(())
+        let authenticated = throttled_lookup(&app_state.app_state, fingerprint, username, password, || {
+            cfg.get_user_credentials(username)
+                .filter(|user| constant_time_eq(password.as_bytes(), user.password.as_bytes()))
         })
         .map_err(|err| Box::new(err.into_player_response(axum::http::StatusCode::UNAUTHORIZED)))?;
+        if !constant_time_eq(authenticated.username.as_bytes(), credentials.username.as_bytes()) {
+            return Err(Box::new(axum::http::StatusCode::UNAUTHORIZED.into_response()));
+        }
     }
     let credentials = app_state
         .app_state
@@ -1229,6 +1231,47 @@ mod tests {
 
         let other = lineup_status(&state, [203, 0, 113, 8], "hdhr:secret").await;
         assert_eq!(other.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn valid_credentials_for_another_device_return_401_without_losing_proven_bypass() {
+        let (_temp, state_b) = m3u_device(vec![m3u_item(1, "VOX", Some("vox.de"))]).await;
+        let mut api_proxy = (*state_b.app_state.app_config.api_proxy.load_full().unwrap()).clone();
+        let mut user_a = ProxyUserCredentials::default();
+        user_a.username = "alice".to_string();
+        user_a.password = "alice-secret".to_string();
+        user_a.proxy = ProxyType::Reverse(None);
+        user_a.output_clusters = ClusterFlags::all();
+        api_proxy.user[0].credentials.push(Arc::new(user_a));
+        state_b.app_state.app_config.set_api_proxy(api_proxy).unwrap();
+
+        let mut device_a = (*state_b.device).clone();
+        device_a.t_username = "alice".to_string();
+        let state_a = Arc::new(HdHomerunAppState {
+            app_state: Arc::clone(&state_b.app_state),
+            device: Arc::new(device_a),
+            hd_scan_state: Arc::new(AtomicI8::new(-1)),
+        });
+
+        let addr = [198, 51, 100, 11];
+        assert_eq!(lineup_status(&state_a, addr, "alice:alice-secret").await.status(), StatusCode::OK);
+
+        // Block the shared address using failed guesses against device B.
+        for attempt in 1..=4 {
+            let resp = lineup_status(&state_b, addr, &format!("hdhr:wrong{attempt}")).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+
+        // Account A's valid credentials sent to device B must fail with 401 without dropping A's proven bypass.
+        assert_eq!(lineup_status(&state_b, addr, "alice:alice-secret").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(lineup_status(&state_a, addr, "alice:alice-secret").await.status(), StatusCode::OK);
+
+        // Repeated valid credentials of A sent to B from a fresh address must not count as failed secrets.
+        let fresh = [203, 0, 113, 12];
+        for _ in 0..5 {
+            assert_eq!(lineup_status(&state_b, fresh, "alice:alice-secret").await.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(lineup_status(&state_b, fresh, "hdhr:secret").await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

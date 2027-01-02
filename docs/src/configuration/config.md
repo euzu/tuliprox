@@ -249,7 +249,8 @@ A playlist or EPG URL typed into the Web UI must use `http` or `https`. Tuliprox
 Private network addresses stay allowed.
 
 With an outgoing proxy (`proxy` or the proxy environment variables) the proxy resolves host names, so Tuliprox cannot
-pin the connection to a checked address. Address literals and `localhost` are still refused in redirects.
+pin the connection to a checked address. Address literals in the blocked ranges, `localhost`, and redirects to the
+proxy's own host or IP are still refused.
 
 ### 2.2 Stream Display Visibility (`stream_info`)
 

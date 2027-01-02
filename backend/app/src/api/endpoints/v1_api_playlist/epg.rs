@@ -1,5 +1,5 @@
 use super::{
-    custom_url::{custom_url_client, validate_custom_playlist_url},
+    custom_url::{custom_url_client_for_selection, validate_custom_playlist_url_for_selection},
     resolve_provider_url_with_input,
 };
 use crate::{
@@ -264,10 +264,20 @@ pub(super) async fn load_epg_channels_for_input(
 }
 
 pub(super) async fn playlist_epg(
+    accept: ExtractAcceptHeader,
+    state: axum::extract::State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    playlist_epg_req: axum::extract::Json<PlaylistEpgRequest>,
+) -> impl IntoResponse + Send {
+    playlist_epg_with_selection(accept, state, headers, playlist_epg_req, &crate::model::ProxySelection::Default).await
+}
+
+pub(super) async fn playlist_epg_with_selection(
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     axum::extract::Json(playlist_epg_req): axum::extract::Json<PlaylistEpgRequest>,
+    selection: &crate::model::ProxySelection,
 ) -> impl IntoResponse + Send {
     match playlist_epg_req {
         PlaylistEpgRequest::Target(target_id) => {
@@ -322,10 +332,11 @@ pub(super) async fn playlist_epg(
             }
         }
         PlaylistEpgRequest::Custom(url) => {
-            if let Err(err_resp) = validate_custom_playlist_url(&app_state, &url).await {
-                return err_resp.into_response();
-            }
-            let client = match custom_url_client(&app_state) {
+            let parsed = match validate_custom_playlist_url_for_selection(&app_state, &url, selection).await {
+                Ok(parsed) => parsed,
+                Err(err_resp) => return err_resp.into_response(),
+            };
+            let client = match custom_url_client_for_selection(&app_state, selection, &parsed) {
                 Ok(client) => client,
                 Err(response) => return *response,
             };

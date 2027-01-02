@@ -5,7 +5,8 @@ use crate::{
     },
     utils::request::{
         create_client_for_selection_in, create_client_in, create_client_with_redirect_for_selection_in,
-        create_client_with_redirect_in, guarded_redirect_policy, PublicIpResolver, ResourceDestinationResolver,
+        create_client_with_redirect_in, guarded_redirect_policy_excluding, proxy_hosts_for_selection_in,
+        PublicIpResolver, ResourceDestinationResolver,
     },
 };
 use log::{error, warn};
@@ -141,13 +142,82 @@ fn create_public_http_client_no_redirect_in(config: &Config) -> Result<Client, T
 /// Builder of the client for a URL a user typed into the Web UI.
 ///
 /// One client serves every hop, so a redirect cannot leave the guard: the redirect policy refuses
-/// local address literals and the resolver pins the connection to the addresses it has checked.
-/// A configured proxy is honoured and resolves the target itself, so pinning does not apply then.
+/// local address literals and proxy hostnames, and the resolver pins the connection to the
+/// addresses it has checked. A configured proxy is honoured and resolves the target itself.
 pub fn custom_url_client_builder(config: &Config) -> Result<reqwest::ClientBuilder, TuliproxError> {
-    let mut builder =
-        create_client_with_redirect_for_selection_in(config, &ProxySelection::Default, guarded_redirect_policy())?
-            .dns_resolver(ResourceDestinationResolver::allowing_proxy_hosts_in(config))
-            .http1_only();
+    custom_url_client_builder_for_selection(config, &ProxySelection::Default)
+}
+
+/// Builder of the custom URL client for an explicit proxy `selection`.
+pub fn custom_url_client_builder_for_selection(
+    config: &Config,
+    selection: &ProxySelection,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    custom_url_client_builder_with_overrides(config, selection, None, None)
+}
+
+/// Builder of the custom URL client for an explicit proxy `selection` and initial `url`,
+/// exempting a proxy host only when `url` will actually be routed through that proxy.
+pub fn custom_url_client_builder_for_url(
+    config: &Config,
+    selection: &ProxySelection,
+    url: &url::Url,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    custom_url_client_builder_with_overrides(config, selection, Some(url), None)
+}
+
+#[cfg(test)]
+pub(crate) fn custom_url_client_builder_with_resolver_overrides(
+    config: &Config,
+    selection: &ProxySelection,
+    overrides: std::collections::HashMap<String, Vec<std::net::SocketAddr>>,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    custom_url_client_builder_with_overrides(config, selection, None, Some(overrides))
+}
+
+#[cfg(test)]
+pub(crate) fn custom_url_client_builder_for_url_with_env_and_overrides(
+    config: &Config,
+    selection: &ProxySelection,
+    url: &url::Url,
+    env: Vec<(String, String)>,
+    overrides: std::collections::HashMap<String, Vec<std::net::SocketAddr>>,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    let resolver = ResourceDestinationResolver::for_url_in_with_env(config, selection, url, false, env)
+        .with_host_overrides(overrides);
+    build_custom_url_client_builder(config, selection, resolver)
+}
+
+fn custom_url_client_builder_with_overrides(
+    config: &Config,
+    selection: &ProxySelection,
+    url: Option<&url::Url>,
+    overrides: Option<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    let mut resolver = match url {
+        Some(url) => ResourceDestinationResolver::for_url_in(config, selection, url, false),
+        None => ResourceDestinationResolver::for_selection_in(config, selection, false),
+    };
+    if let Some(overrides) = overrides {
+        resolver = resolver.with_host_overrides(overrides);
+    }
+    build_custom_url_client_builder(config, selection, resolver)
+}
+
+fn build_custom_url_client_builder(
+    config: &Config,
+    selection: &ProxySelection,
+    resolver: ResourceDestinationResolver,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    // Exempt any proxy host only for the proxy connection itself, never for redirect destinations.
+    let redirect_blocked: Arc<[Arc<str>]> = proxy_hosts_for_selection_in(config, selection).into();
+    let mut builder = create_client_with_redirect_for_selection_in(
+        config,
+        selection,
+        guarded_redirect_policy_excluding(redirect_blocked),
+    )?
+    .dns_resolver(resolver)
+    .http1_only();
     if config.connect_timeout_secs > 0 {
         builder = builder.connect_timeout(Duration::from_secs(u64::from(config.connect_timeout_secs)));
     }

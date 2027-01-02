@@ -29,6 +29,10 @@ impl reqwest::dns::Resolve for PublicIpResolver {
 
 pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     let addresses = lookup_socket_addrs(host, port).await?;
+    check_public_socket_addrs(addresses)
+}
+
+fn check_public_socket_addrs(addresses: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
     if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
         return Err(Error::new(ErrorKind::PermissionDenied, "destination resolves to a non-public address"));
     }
@@ -40,6 +44,10 @@ pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> std::io::Resu
 /// Private network destinations stay allowed: self-hosted services are a normal resource source.
 pub async fn resolve_resource_socket_addrs(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     let addresses = lookup_socket_addrs(host, port).await?;
+    check_resource_socket_addrs(addresses)
+}
+
+fn check_resource_socket_addrs(addresses: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
     if addresses.is_empty() {
         return Err(Error::new(ErrorKind::PermissionDenied, "destination does not resolve"));
     }
@@ -69,50 +77,167 @@ pub(super) fn proxy_hosts_for_selection(app_config: &AppConfig, selection: &Prox
     proxy_hosts_for_selection_in(&config, selection)
 }
 
+fn extract_proxy_host(raw_url: &str) -> Option<Arc<str>> {
+    crate::model::parse_proxy_url_with_http_fallback(raw_url)
+        .or_else(|| url::Url::parse(raw_url.trim()).ok())
+        .and_then(|url| url.host_str().map(Arc::from))
+}
+
+fn push_unique_host(hosts: &mut Vec<Arc<str>>, raw_url: &str) {
+    if let Some(host) = extract_proxy_host(raw_url) {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+}
+
+fn first_non_empty_env<'a>(env: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|target| {
+        env.iter().find(|(key, value)| key == target && !value.trim().is_empty()).map(|(_, value)| value.as_str())
+    })
+}
+
+fn no_proxy_matches(no_proxy_list: &str, host: &str) -> bool {
+    let host = host_literal(host);
+    let ip = host.parse::<IpAddr>().ok();
+    for part in no_proxy_list.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        if part == "*" {
+            return true;
+        }
+        if let Some(addr) = ip {
+            if part.parse::<ipnet::IpNet>().is_ok_and(|net| net.contains(&addr))
+                || part.parse::<IpAddr>().is_ok_and(|exact| exact == addr)
+            {
+                return true;
+            }
+            continue;
+        }
+        let suffix = part.strip_prefix('.').unwrap_or(part);
+        if host.eq_ignore_ascii_case(suffix)
+            || (host.len() > suffix.len()
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Hosts of `selection` from one configuration, for work that keeps the proxy definitions it was
 /// routed with rather than following later reloads.
-pub(super) fn proxy_hosts_for_selection_in(config: &Config, selection: &ProxySelection) -> Vec<Arc<str>> {
+pub fn proxy_hosts_for_selection_in(config: &Config, selection: &ProxySelection) -> Vec<Arc<str>> {
+    proxy_hosts_for_selection_in_with_env(
+        config,
+        selection,
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
+}
+
+fn proxy_hosts_for_selection_in_with_env(
+    config: &Config,
+    selection: &ProxySelection,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Vec<Arc<str>> {
     const ENV_KEYS: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
     let mut hosts = Vec::new();
-    let push_proxy_host = |hosts: &mut Vec<Arc<str>>, raw_url: &str| {
-        let host = crate::model::parse_proxy_url_with_http_fallback(raw_url)
-            .or_else(|| url::Url::parse(raw_url.trim()).ok())
-            .and_then(|url| url.host_str().map(Arc::from));
-        if let Some(host) = host {
-            if !hosts.contains(&host) {
-                hosts.push(host);
-            }
-        }
-    };
     match selection {
         ProxySelection::Direct => {}
         ProxySelection::Named(name) => {
             if let Some(proxy) = config.find_proxy(name) {
-                push_proxy_host(&mut hosts, &proxy.url);
+                push_unique_host(&mut hosts, &proxy.url);
             }
         }
         ProxySelection::Default => {
             if let Some(proxy) = config.proxy.as_ref() {
-                push_proxy_host(&mut hosts, &proxy.url);
+                push_unique_host(&mut hosts, &proxy.url);
             }
-            for (key, value) in std::env::vars_os() {
-                let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
-                    continue;
-                };
-                if !ENV_KEYS.iter().any(|candidate| candidate.eq_ignore_ascii_case(key)) {
-                    continue;
+            let env: Vec<(String, String)> = env.into_iter().collect();
+            let wildcard_no_proxy = first_non_empty_env(&env, &["NO_PROXY", "no_proxy"])
+                .is_some_and(|list| list.split(',').any(|entry| entry.trim() == "*"));
+            if !wildcard_no_proxy {
+                for (key, value) in &env {
+                    if ENV_KEYS.iter().any(|candidate| candidate.eq_ignore_ascii_case(key)) {
+                        push_unique_host(&mut hosts, value);
+                    }
                 }
-                push_proxy_host(&mut hosts, value);
             }
         }
     }
     hosts
 }
 
-/// Whether the default route goes through a configured or environment proxy, which then resolves the names.
-pub fn default_route_uses_proxy(config: &Config) -> bool {
-    !proxy_hosts_for_selection_in(config, &ProxySelection::Default).is_empty()
+/// Proxy host(s) that `selection` will actually route `url` through, matching reqwest's scheme and
+/// `NO_PROXY` rules when environment proxies apply.
+pub fn proxy_hosts_for_url_in(config: &Config, selection: &ProxySelection, url: &Url) -> Vec<Arc<str>> {
+    proxy_hosts_for_url_in_with_env(
+        config,
+        selection,
+        url,
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
 }
+
+pub fn proxy_hosts_for_url_in_with_env(
+    config: &Config,
+    selection: &ProxySelection,
+    url: &Url,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Vec<Arc<str>> {
+    let mut hosts = Vec::new();
+    match selection {
+        ProxySelection::Direct => {}
+        ProxySelection::Named(name) => {
+            if let Some(proxy) = config.find_proxy(name) {
+                push_unique_host(&mut hosts, &proxy.url);
+            }
+        }
+        ProxySelection::Default => {
+            if let Some(proxy) = config.proxy.as_ref() {
+                push_unique_host(&mut hosts, &proxy.url);
+                return hosts;
+            }
+            let env: Vec<(String, String)> = env.into_iter().collect();
+            if url.host_str().is_some_and(|host| {
+                first_non_empty_env(&env, &["NO_PROXY", "no_proxy"]).is_some_and(|list| no_proxy_matches(list, host))
+            }) {
+                return hosts;
+            }
+            let proxy_url = match url.scheme() {
+                "http" => first_non_empty_env(&env, &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]),
+                "https" => first_non_empty_env(&env, &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]),
+                _ => None,
+            };
+            if let Some(raw_url) = proxy_url {
+                push_unique_host(&mut hosts, raw_url);
+            }
+        }
+    }
+    hosts
+}
+
+/// Whether `selection` goes through a configured or environment proxy, which then resolves names.
+pub fn selection_uses_proxy(config: &Config, selection: &ProxySelection) -> bool {
+    !proxy_hosts_for_selection_in(config, selection).is_empty()
+}
+
+/// Whether `selection` actually routes `url` through a proxy.
+pub fn url_uses_proxy(config: &Config, selection: &ProxySelection, url: &Url) -> bool {
+    !proxy_hosts_for_url_in(config, selection, url).is_empty()
+}
+
+/// Like [`url_uses_proxy`] with explicit environment variables.
+pub fn url_uses_proxy_with_env(
+    config: &Config,
+    selection: &ProxySelection,
+    url: &Url,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> bool {
+    !proxy_hosts_for_url_in_with_env(config, selection, url, env).is_empty()
+}
+
+/// Whether the default route goes through a configured or environment proxy, which then resolves the names.
+pub fn default_route_uses_proxy(config: &Config) -> bool { selection_uses_proxy(config, &ProxySelection::Default) }
 
 impl ResourceDestinationResolver {
     /// Resolver for the default route: it resolves the proxy hosts of the global and environment
@@ -139,12 +264,46 @@ impl ResourceDestinationResolver {
     /// Resolver for a client on `selection`. Only the proxy that client connects through is exempt
     /// from the local-address guard; a direct client exempts nothing.
     pub fn for_selection(app_config: &AppConfig, selection: &ProxySelection, public_only: bool) -> Self {
-        Self { allowed_hosts: proxy_hosts_for_selection(app_config, selection).into(), public_only }
+        Self {
+            allowed_hosts: proxy_hosts_for_selection(app_config, selection).into(),
+            public_only,
+            host_overrides: None,
+        }
     }
 
     /// Resolver for a client on `selection` from one configuration.
     pub fn for_selection_in(config: &Config, selection: &ProxySelection, public_only: bool) -> Self {
-        Self { allowed_hosts: proxy_hosts_for_selection_in(config, selection).into(), public_only }
+        Self {
+            allowed_hosts: proxy_hosts_for_selection_in(config, selection).into(),
+            public_only,
+            host_overrides: None,
+        }
+    }
+
+    /// Resolver for a client on `selection` from one configuration, scoped to `url`.
+    pub fn for_url_in(config: &Config, selection: &ProxySelection, url: &Url, public_only: bool) -> Self {
+        Self { allowed_hosts: proxy_hosts_for_url_in(config, selection, url).into(), public_only, host_overrides: None }
+    }
+
+    /// Resolver for a client on `selection` from one configuration, scoped to `url` with explicit env vars.
+    pub fn for_url_in_with_env(
+        config: &Config,
+        selection: &ProxySelection,
+        url: &Url,
+        public_only: bool,
+        env: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        Self {
+            allowed_hosts: proxy_hosts_for_url_in_with_env(config, selection, url, env).into(),
+            public_only,
+            host_overrides: None,
+        }
+    }
+
+    /// Overrides host resolution for tests while keeping the destination address checks intact.
+    pub fn with_host_overrides(mut self, overrides: std::collections::HashMap<String, Vec<SocketAddr>>) -> Self {
+        self.host_overrides = Some(Arc::new(overrides));
+        self
     }
 }
 
@@ -153,8 +312,20 @@ impl reqwest::dns::Resolve for ResourceDestinationResolver {
         let host = name.as_str().to_owned();
         let allowed = self.allowed_hosts.iter().any(|allowed| allowed.as_ref().eq_ignore_ascii_case(&host));
         let public_only = self.public_only;
+        let overridden = self
+            .host_overrides
+            .as_ref()
+            .and_then(|overrides| overrides.get(&host.to_ascii_lowercase()).or_else(|| overrides.get(&host)).cloned());
         Box::pin(async move {
-            let addresses = if allowed {
+            let addresses = if let Some(addrs) = overridden {
+                if allowed {
+                    Ok(addrs)
+                } else if public_only {
+                    check_public_socket_addrs(addrs)
+                } else {
+                    check_resource_socket_addrs(addrs)
+                }
+            } else if allowed {
                 lookup_socket_addrs(&host, 0).await
             } else if public_only {
                 resolve_public_socket_addrs(&host, 0).await
@@ -173,11 +344,20 @@ const GUARDED_MAX_REDIRECTS: usize = 10;
 /// Redirect policy for a URL a user typed in: every hop must be `http` or `https` and must not
 /// name this host. Address literals are judged here, because no resolver is asked for them; names
 /// are judged by the [`ResourceDestinationResolver`] of the client while it connects.
-pub fn guarded_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+pub fn guarded_redirect_policy() -> reqwest::redirect::Policy { guarded_redirect_policy_excluding(Arc::from([])) }
+
+/// Like [`guarded_redirect_policy`], and also refuses redirect destinations whose host is in
+/// `blocked_hosts` (such as proxy hosts exempt only for the proxy connection itself).
+pub fn guarded_redirect_policy_excluding(blocked_hosts: Arc<[Arc<str>]>) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > GUARDED_MAX_REDIRECTS {
             attempt.error("too many redirects")
-        } else if is_allowed_guarded_url(attempt.url()) {
+        } else if is_allowed_guarded_url(attempt.url())
+            && !attempt.url().host_str().is_some_and(|host| {
+                let host = host.trim_end_matches('.');
+                blocked_hosts.iter().any(|blocked| blocked.as_ref().eq_ignore_ascii_case(host))
+            })
+        {
             attempt.follow()
         } else {
             attempt.error("redirect target is not allowed")
@@ -385,8 +565,57 @@ pub(super) fn verdict_for_addresses(addresses: &[IpAddr]) -> (ResourceDestinatio
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_guarded_url;
+    use super::{is_allowed_guarded_url, ResourceDestinationResolver};
+    use crate::model::{Config, ProxySelection};
+    use reqwest::dns::Resolve;
+    use std::{collections::HashMap, net::SocketAddr};
     use url::Url;
+
+    #[tokio::test]
+    async fn proxy_host_exemption_requires_request_to_use_that_proxy() {
+        let overrides = HashMap::from([("proxy.invalid".to_string(), vec![SocketAddr::from(([127, 0, 0, 1], 8080))])]);
+        let config = Config::default();
+        let name = || -> reqwest::dns::Name { "proxy.invalid".parse().expect("dns name") };
+
+        // With only HTTP_PROXY set, https://<proxyhost>/ goes direct and must reject loopback.
+        let https_url = Url::parse("https://proxy.invalid/playlist.m3u").expect("url");
+        let resolver = ResourceDestinationResolver::for_url_in_with_env(
+            &config,
+            &ProxySelection::Default,
+            &https_url,
+            false,
+            [("HTTP_PROXY".to_string(), "http://proxy.invalid:8118".to_string())],
+        )
+        .with_host_overrides(overrides.clone());
+        assert!(resolver.resolve(name()).await.is_err(), "https request must not exempt HTTP_PROXY host");
+
+        // With NO_PROXY matching the target host, http://<proxyhost>/ goes direct and must reject loopback.
+        let bypass_url = Url::parse("http://proxy.invalid/playlist.m3u").expect("url");
+        let resolver = ResourceDestinationResolver::for_url_in_with_env(
+            &config,
+            &ProxySelection::Default,
+            &bypass_url,
+            false,
+            [
+                ("HTTP_PROXY".to_string(), "http://proxy.invalid:8118".to_string()),
+                ("NO_PROXY".to_string(), "proxy.invalid".to_string()),
+            ],
+        )
+        .with_host_overrides(overrides.clone());
+        assert!(resolver.resolve(name()).await.is_err(), "NO_PROXY host must not exempt proxy host");
+
+        // When the request actually uses HTTP_PROXY, the proxy host stays exempt for the proxy connection.
+        let proxied_url = Url::parse("http://other.invalid/playlist.m3u").expect("url");
+        let resolver = ResourceDestinationResolver::for_url_in_with_env(
+            &config,
+            &ProxySelection::Default,
+            &proxied_url,
+            false,
+            [("HTTP_PROXY".to_string(), "http://proxy.invalid:8118".to_string())],
+        )
+        .with_host_overrides(overrides);
+        assert!(resolver.resolve(name()).await.is_ok(), "active proxy host stays exempt");
+    }
 
     #[test]
     fn redirect_targets_on_this_host_are_refused_and_other_hosts_allowed() {

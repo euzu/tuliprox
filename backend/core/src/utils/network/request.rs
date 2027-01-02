@@ -35,6 +35,7 @@ pub struct PublicIpResolver;
 pub struct ResourceDestinationResolver {
     allowed_hosts: Arc<[Arc<str>]>,
     public_only: bool,
+    host_overrides: Option<Arc<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>>,
 }
 
 /// Reachability class of a resource destination.
@@ -167,7 +168,7 @@ mod retry;
 use self::attempt::resolve_attempt_target;
 pub(crate) use self::destination::classify_host;
 #[cfg(test)]
-use self::destination::{proxy_hosts_for_selection, proxy_hosts_for_selection_in, verdict_for_addresses};
+use self::destination::{proxy_hosts_for_selection, verdict_for_addresses};
 #[cfg(test)]
 use self::download::create_atomic_download_file;
 #[cfg(test)]
@@ -205,8 +206,10 @@ pub use self::{
         get_client_request,
     },
     destination::{
-        classify_ip, default_route_uses_proxy, guarded_redirect_policy, is_allowed_guarded_url, is_public_ip,
-        resolve_public_socket_addrs, resolve_resource_socket_addrs,
+        classify_ip, default_route_uses_proxy, guarded_redirect_policy, guarded_redirect_policy_excluding,
+        is_allowed_guarded_url, is_public_ip, proxy_hosts_for_selection_in, proxy_hosts_for_url_in,
+        resolve_public_socket_addrs, resolve_resource_socket_addrs, selection_uses_proxy, url_uses_proxy,
+        url_uses_proxy_with_env,
     },
     download::{
         classify_resource_destination, download_text_content, download_text_content_as_stream,
