@@ -1,14 +1,17 @@
 use crate::{
     app::components::{
-        build_options, input::Input, select::Select, selection_first, BlockId, BlockInstance, Card, DropDownOption,
-        DropDownSelection, EditMode, EditorFormShell, SourceEditorContext,
+        input::Input, select::Select, selection_first, BlockId, BlockInstance, Card, DropDownOption, DropDownSelection,
+        EditMode, EditorFormShell, EpgStrategyEditor, FilterInput, SourceEditorContext,
     },
-    config_field, config_field_child, config_field_optional, edit_field_list, edit_field_text, edit_field_text_option,
-    generate_form_reducer,
+    config_field, config_field_bool, config_field_child, config_field_optional, edit_field_bool, edit_field_list,
+    edit_field_number_u16, edit_field_number_usize, edit_field_text, edit_field_text_option, generate_form_reducer,
     hooks::use_service_context,
-    i18n::use_translation,
+    i18n::{use_translation, YewI18n},
+    use_default_form_reducer,
 };
-use shared::model::{EpgSourceTypeDto, IcsEpgSourceConfigDto, NamedEpgSourceDto};
+use shared::model::{
+    EpgSourceTypeDto, EpgStrategyDto, GeneratedEpgSourceDto, IcsEpgSourceConfigDto, NamedEpgSourceDto,
+};
 use std::rc::Rc;
 use yew::{component, html, use_context, use_effect_with, use_reducer, Callback, Html, Properties, UseReducerHandle};
 
@@ -22,9 +25,17 @@ const LABEL_CHANNEL_ID: &str = "LABEL.EPG_CHANNEL_ID";
 const LABEL_CHANNEL_TITLE: &str = "LABEL.EPG_CHANNEL_TITLE";
 const LABEL_MATCH_NAMES: &str = "LABEL.EPG_MATCH_NAMES";
 const LABEL_TIMEZONE: &str = "LABEL.TIMEZONE";
+const LABEL_FILTER: &str = "LABEL.FILTER";
+const LABEL_DAYS_PAST: &str = "LABEL.DAYS_PAST";
+const LABEL_DAYS_FUTURE: &str = "LABEL.DAYS_FUTURE";
+const LABEL_MAX_CHANNELS: &str = "LABEL.MAX_CHANNELS";
+const LABEL_EPG_OVERRIDE: &str = "LABEL.EPG_OVERRIDE";
+const LABEL_EPG_STRATEGIES: &str = "LABEL.EPG_STRATEGIES";
+const LABEL_EPG_GENERATED: &str = "LABEL.EPG_GENERATED";
 
 const TYPE_XMLTV: &str = "XMLTV";
 const TYPE_ICS: &str = "ICS";
+const TYPE_GENERATED: &str = "Generated";
 
 const AUTO_URL: &str = "auto";
 
@@ -44,11 +55,25 @@ generate_form_reducer!(
     }
 );
 
-const fn type_name(source_type: EpgSourceTypeDto) -> &'static str {
+generate_form_reducer!(
+    state: GeneratedEpgFormState { form: GeneratedEpgSourceDto },
+    action_name: GeneratedEpgFormAction,
+    fields {
+        Filter => filter: String,
+        Timezone => timezone: String,
+        DaysPast => days_past: u16,
+        DaysFuture => days_future: u16,
+        MaxChannels => max_channels: usize,
+        OverrideEpg => override_epg: bool,
+        Strategies => strategies: Vec<EpgStrategyDto>,
+    }
+);
+
+fn type_label(source_type: EpgSourceTypeDto, translate: &YewI18n) -> String {
     match source_type {
-        EpgSourceTypeDto::Xmltv => TYPE_XMLTV,
-        EpgSourceTypeDto::Ics => TYPE_ICS,
-        EpgSourceTypeDto::Generated => "Generated",
+        EpgSourceTypeDto::Xmltv => TYPE_XMLTV.to_string(),
+        EpgSourceTypeDto::Ics => TYPE_ICS.to_string(),
+        EpgSourceTypeDto::Generated => translate.t(LABEL_EPG_GENERATED),
     }
 }
 
@@ -63,6 +88,28 @@ fn checked_source(form: &NamedEpgSourceDto, taken: &[String]) -> Result<NamedEpg
     if taken.contains(&source.name) {
         return Err("MESSAGES.EPG_SOURCE_NAME_TAKEN");
     }
+    if source.source_type == EpgSourceTypeDto::Generated {
+        source.url = String::new();
+        source.input = None;
+        source.cache_duration = None;
+        source.channel_id = None;
+        source.channel_title = None;
+        source.match_names = Vec::new();
+        source.ics = None;
+        let mut generated = source.generated.take().unwrap_or_default();
+        generated.filter = generated.filter.trim().to_string();
+        generated.timezone = generated.timezone.trim().to_string();
+        if generated.filter.is_empty() {
+            return Err("MESSAGES.EPG_SOURCE_FILTER_REQUIRED");
+        }
+        if generated.strategies.is_empty() {
+            return Err("MESSAGES.EPG_SOURCE_STRATEGY_REQUIRED");
+        }
+        source.generated = Some(generated);
+        return Ok(source);
+    }
+
+    source.generated = None;
     if source.url.is_empty() {
         return Err("MESSAGES.EPG_SOURCE_URL_REQUIRED");
     }
@@ -85,13 +132,12 @@ fn checked_source(form: &NamedEpgSourceDto, taken: &[String]) -> Result<NamedEpg
             source.match_names = Vec::new();
             source.ics = None;
         }
-        // Configured in the source file, the editor has no fields for it yet.
-        EpgSourceTypeDto::Generated => {}
         EpgSourceTypeDto::Ics => {
             if source.channel_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
                 return Err("MESSAGES.EPG_SOURCE_CHANNEL_ID_REQUIRED");
             }
         }
+        EpgSourceTypeDto::Generated => {}
     }
     Ok(source)
 }
@@ -111,26 +157,37 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
     let services = use_service_context();
     let source_editor_ctx = use_context::<SourceEditorContext>().expect("SourceEditorContext not found");
     let form_state: UseReducerHandle<NamedEpgSourceFormState> =
-        use_reducer(|| NamedEpgSourceFormState { form: props.source.as_ref().clone(), modified: false });
+        use_default_form_reducer!(NamedEpgSourceFormState { form: props.source.as_ref().clone() });
+    let generated_state: UseReducerHandle<GeneratedEpgFormState> =
+        use_default_form_reducer!(GeneratedEpgFormState { form: props.source.generated.clone().unwrap_or_default() });
 
     {
         let form_state = form_state.clone();
+        let generated_state = generated_state.clone();
         use_effect_with(props.source.clone(), move |source| {
             form_state.dispatch(NamedEpgSourceFormAction::SetAll(source.as_ref().clone()));
+            generated_state.dispatch(GeneratedEpgFormAction::SetAll(source.generated.clone().unwrap_or_default()));
         });
     }
 
     let handle_apply = {
         let source_editor_ctx = source_editor_ctx.clone();
         let form_state = form_state.clone();
+        let generated_state = generated_state.clone();
         let translate = translate.clone();
         let block_id = props.block_id;
-        Callback::from(move |_| match checked_source(&form_state.form, &source_editor_ctx.other_epg_sources) {
-            Ok(source) => {
-                source_editor_ctx.on_form_change.emit((block_id, BlockInstance::EpgSource(Rc::new(source))));
-                source_editor_ctx.edit_mode.set(EditMode::Inactive);
+        Callback::from(move |_| {
+            let mut candidate = form_state.form.clone();
+            if candidate.source_type == EpgSourceTypeDto::Generated {
+                candidate.generated = Some(generated_state.form.clone());
             }
-            Err(key) => services.toastr.error(translate.t(key)),
+            match checked_source(&candidate, &source_editor_ctx.other_epg_sources) {
+                Ok(source) => {
+                    source_editor_ctx.on_form_change.emit((block_id, BlockInstance::EpgSource(Rc::new(source))));
+                    source_editor_ctx.edit_mode.set(EditMode::Inactive);
+                }
+                Err(key) => services.toastr.error(translate.t(key)),
+            }
         })
     };
     let handle_cancel = {
@@ -140,7 +197,8 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
 
     let form = &form_state.form;
     let is_ics = form.source_type == EpgSourceTypeDto::Ics;
-    let account = form.input.clone().filter(|_| !is_ics);
+    let is_generated = form.source_type == EpgSourceTypeDto::Generated;
+    let account = form.input.clone().filter(|_| !is_ics && !is_generated);
     let timezone =
         form.ics.as_ref().map_or_else(|| IcsEpgSourceConfigDto::default().timezone, |ics| ics.timezone.clone());
 
@@ -150,6 +208,7 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
             Callback::from(move |(_, selection): (String, DropDownSelection)| {
                 let source_type = match selection_first(&selection) {
                     Some(TYPE_ICS) => EpgSourceTypeDto::Ics,
+                    Some(TYPE_GENERATED) => EpgSourceTypeDto::Generated,
                     _ => EpgSourceTypeDto::Xmltv,
                 };
                 if source_type == EpgSourceTypeDto::Ics && form_state.form.input.is_some() {
@@ -189,26 +248,44 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                 form_state.dispatch(NamedEpgSourceFormAction::Ics(Some(ics)));
             })
         };
-        let types = Rc::new(build_options(
-            [TYPE_XMLTV.to_string(), TYPE_ICS.to_string()],
-            &type_name(form.source_type).to_string(),
-            |value| html! { value.clone() },
-        ));
+        let on_generated_filter = {
+            let generated_state = generated_state.clone();
+            Callback::from(move |new_filter: Option<String>| {
+                generated_state.dispatch(GeneratedEpgFormAction::Filter(new_filter.unwrap_or_default()));
+            })
+        };
+        let on_generated_strategies = {
+            let generated_state = generated_state.clone();
+            Callback::from(move |strategies: Vec<EpgStrategyDto>| {
+                generated_state.dispatch(GeneratedEpgFormAction::Strategies(strategies));
+            })
+        };
+        let types = Rc::new(vec![
+            DropDownOption::new(TYPE_XMLTV, html! { TYPE_XMLTV }, form.source_type == EpgSourceTypeDto::Xmltv),
+            DropDownOption::new(TYPE_ICS, html! { TYPE_ICS }, form.source_type == EpgSourceTypeDto::Ics),
+            DropDownOption::new(
+                TYPE_GENERATED,
+                html! { translate.t(LABEL_EPG_GENERATED) },
+                form.source_type == EpgSourceTypeDto::Generated,
+            ),
+        ]);
         html! {
             <Card class="tp__config-view__card">
                 { edit_field_text!(form_state, translate.t(LABEL_NAME), name, NamedEpgSourceFormAction::Name) }
                 { config_field_child!(translate.t(LABEL_TYPE), "NAMED_EPG_SOURCE.TYPE", {
                     html! { <Select name="epg_source_type" aria_label={Some(translate.t(LABEL_TYPE))} multi_select={false} on_select={on_type} options={types} /> }
                 })}
-                if !is_ics {
+                if !is_ics && !is_generated {
                     { config_field_child!(translate.t(LABEL_ACCOUNT), "NAMED_EPG_SOURCE.INPUT", {
                         html! { <Select name="epg_source_input" aria_label={Some(translate.t(LABEL_ACCOUNT))} multi_select={false} on_select={on_account} options={accounts} /> }
                     })}
                 }
-                if account.is_none() {
+                if !is_generated && account.is_none() {
                     { edit_field_text!(form_state, translate.t(LABEL_URL), url, NamedEpgSourceFormAction::Url) }
                 }
-                { edit_field_text_option!(form_state, translate.t(LABEL_CACHE_DURATION), cache_duration, NamedEpgSourceFormAction::CacheDuration) }
+                if !is_generated {
+                    { edit_field_text_option!(form_state, translate.t(LABEL_CACHE_DURATION), cache_duration, NamedEpgSourceFormAction::CacheDuration) }
+                }
                 if is_ics {
                     { edit_field_text_option!(form_state, translate.t(LABEL_CHANNEL_ID), channel_id, NamedEpgSourceFormAction::ChannelId) }
                     { edit_field_text_option!(form_state, translate.t(LABEL_CHANNEL_TITLE), channel_title, NamedEpgSourceFormAction::ChannelTitle) }
@@ -223,6 +300,26 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                         />
                     </div>
                 }
+                if is_generated {
+                    { config_field_child!(translate.t(LABEL_FILTER), "NAMED_EPG_SOURCE.FILTER", {
+                        let filter_value = (!generated_state.form.filter.is_empty()).then(|| generated_state.form.filter.clone());
+                        html! { <FilterInput filter={filter_value} on_change={on_generated_filter} /> }
+                    })}
+                    { edit_field_text!(generated_state, translate.t(LABEL_TIMEZONE), timezone, GeneratedEpgFormAction::Timezone, false, Some("NAMED_EPG_SOURCE.TIMEZONE".to_string())) }
+                    { edit_field_number_u16!(generated_state, translate.t(LABEL_DAYS_PAST), days_past, GeneratedEpgFormAction::DaysPast, Some("NAMED_EPG_SOURCE.DAYS_PAST".to_string())) }
+                    { edit_field_number_u16!(generated_state, translate.t(LABEL_DAYS_FUTURE), days_future, GeneratedEpgFormAction::DaysFuture, Some("NAMED_EPG_SOURCE.DAYS_FUTURE".to_string())) }
+                    { edit_field_number_usize!(generated_state, translate.t(LABEL_MAX_CHANNELS), max_channels, GeneratedEpgFormAction::MaxChannels, Some("NAMED_EPG_SOURCE.MAX_CHANNELS".to_string())) }
+                    { edit_field_bool!(generated_state, translate.t(LABEL_EPG_OVERRIDE), override_epg, GeneratedEpgFormAction::OverrideEpg, Some("NAMED_EPG_SOURCE.OVERRIDE".to_string())) }
+                    { config_field_child!(translate.t(LABEL_EPG_STRATEGIES), "NAMED_EPG_SOURCE.STRATEGIES", {
+                        html! {
+                            <EpgStrategyEditor
+                                strategies={Rc::new(generated_state.form.strategies.clone())}
+                                readonly={false}
+                                on_change={on_generated_strategies}
+                            />
+                        }
+                    })}
+                }
             </Card>
         }
     };
@@ -231,16 +328,18 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
             <Card class="tp__config-view__card">
                 { config_field!(form, translate.t(LABEL_NAME), name) }
                 { config_field_child!(translate.t(LABEL_TYPE), "NAMED_EPG_SOURCE.TYPE", {
-                    html! { <span class="tp__form-field__value">{type_name(form.source_type)}</span> }
+                    html! { <span class="tp__form-field__value">{type_label(form.source_type, &translate)}</span> }
                 })}
-                if let Some(account) = &account {
-                    { config_field_child!(translate.t(LABEL_ACCOUNT), "NAMED_EPG_SOURCE.INPUT", {
-                        html! { <span class="tp__form-field__value">{account.clone()}</span> }
-                    })}
-                } else {
-                    { config_field!(form, translate.t(LABEL_URL), url) }
+                if !is_generated {
+                    if let Some(account) = &account {
+                        { config_field_child!(translate.t(LABEL_ACCOUNT), "NAMED_EPG_SOURCE.INPUT", {
+                            html! { <span class="tp__form-field__value">{account.clone()}</span> }
+                        })}
+                    } else {
+                        { config_field!(form, translate.t(LABEL_URL), url) }
+                    }
+                    { config_field_optional!(form, translate.t(LABEL_CACHE_DURATION), cache_duration) }
                 }
-                { config_field_optional!(form, translate.t(LABEL_CACHE_DURATION), cache_duration) }
                 if is_ics {
                     { config_field_optional!(form, translate.t(LABEL_CHANNEL_ID), channel_id) }
                     { config_field_optional!(form, translate.t(LABEL_CHANNEL_TITLE), channel_title) }
@@ -249,6 +348,32 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                     })}
                     { config_field_child!(translate.t(LABEL_TIMEZONE), "NAMED_EPG_SOURCE.TIMEZONE", {
                         html! { <span class="tp__form-field__value">{timezone.clone()}</span> }
+                    })}
+                }
+                if is_generated {
+                    { config_field_child!(translate.t(LABEL_FILTER), "NAMED_EPG_SOURCE.FILTER", {
+                        html! { <span class="tp__form-field__value">{generated_state.form.filter.clone()}</span> }
+                    })}
+                    { config_field_child!(translate.t(LABEL_TIMEZONE), "NAMED_EPG_SOURCE.TIMEZONE", {
+                        html! { <span class="tp__form-field__value">{generated_state.form.timezone.clone()}</span> }
+                    })}
+                    { config_field_child!(translate.t(LABEL_DAYS_PAST), "NAMED_EPG_SOURCE.DAYS_PAST", {
+                        html! { <span class="tp__form-field__value">{generated_state.form.days_past.to_string()}</span> }
+                    })}
+                    { config_field_child!(translate.t(LABEL_DAYS_FUTURE), "NAMED_EPG_SOURCE.DAYS_FUTURE", {
+                        html! { <span class="tp__form-field__value">{generated_state.form.days_future.to_string()}</span> }
+                    })}
+                    { config_field_child!(translate.t(LABEL_MAX_CHANNELS), "NAMED_EPG_SOURCE.MAX_CHANNELS", {
+                        html! { <span class="tp__form-field__value">{generated_state.form.max_channels.to_string()}</span> }
+                    })}
+                    { config_field_bool!(generated_state.form, translate.t(LABEL_EPG_OVERRIDE), override_epg, Some("NAMED_EPG_SOURCE.OVERRIDE".to_string())) }
+                    { config_field_child!(translate.t(LABEL_EPG_STRATEGIES), "NAMED_EPG_SOURCE.STRATEGIES", {
+                        html! {
+                            <EpgStrategyEditor
+                                strategies={Rc::new(generated_state.form.strategies.clone())}
+                                readonly={true}
+                            />
+                        }
                     })}
                 }
             </Card>
@@ -265,6 +390,7 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::ChannelNameStrategyDto;
 
     fn source() -> NamedEpgSourceDto {
         NamedEpgSourceDto {
@@ -274,9 +400,35 @@ mod tests {
         }
     }
 
+    fn generated_source() -> NamedEpgSourceDto {
+        NamedEpgSourceDto {
+            name: " events ".into(),
+            source_type: EpgSourceTypeDto::Generated,
+            url: "https://example.invalid/ignored.xml".into(),
+            input: Some("main".into()),
+            cache_duration: Some("1h".into()),
+            channel_id: Some("ch1".into()),
+            channel_title: Some("Channel 1".into()),
+            match_names: vec!["alias".into()],
+            ics: Some(IcsEpgSourceConfigDto::default()),
+            generated: Some(GeneratedEpgSourceDto {
+                filter: r#" Group ~ "Sport" "#.into(),
+                timezone: " UTC ".into(),
+                strategies: vec![EpgStrategyDto::ChannelName(ChannelNameStrategyDto::default())],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_form_is_applied_trimmed_and_without_settings_of_the_other_type() {
-        let form = NamedEpgSourceDto { channel_id: Some("f1".into()), ics: Some(Default::default()), ..source() };
+        let form = NamedEpgSourceDto {
+            channel_id: Some("f1".into()),
+            ics: Some(Default::default()),
+            generated: Some(GeneratedEpgSourceDto::default()),
+            ..source()
+        };
         let expected = NamedEpgSourceDto {
             name: "guide".into(),
             url: "https://example.invalid/x.xml".into(),
@@ -284,7 +436,36 @@ mod tests {
         };
         assert_eq!(checked_source(&form, &["other".into()]), Ok(expected));
         let calendar = NamedEpgSourceDto { source_type: EpgSourceTypeDto::Ics, ..form };
-        assert_eq!(checked_source(&calendar, &[]).unwrap().channel_id.as_deref(), Some("f1"));
+        let checked_calendar = checked_source(&calendar, &[]).unwrap();
+        assert_eq!(checked_calendar.channel_id.as_deref(), Some("f1"));
+        assert_eq!(checked_calendar.generated, None);
+    }
+
+    #[test]
+    fn a_generated_source_needs_no_url_and_clears_download_and_calendar_fields() {
+        let checked = checked_source(&generated_source(), &[]).expect("valid generated source");
+        assert_eq!(checked.name, "events");
+        assert_eq!(checked.url, "");
+        assert_eq!(checked.input, None);
+        assert_eq!(checked.cache_duration, None);
+        assert_eq!(checked.channel_id, None);
+        assert_eq!(checked.channel_title, None);
+        assert_eq!(checked.match_names, Vec::<String>::new());
+        assert_eq!(checked.ics, None);
+        let generated = checked.generated.expect("generated settings");
+        assert_eq!(generated.filter, r#"Group ~ "Sport""#);
+        assert_eq!(generated.timezone, "UTC");
+    }
+
+    #[test]
+    fn a_generated_source_requires_filter_and_at_least_one_strategy() {
+        let mut no_filter = generated_source();
+        no_filter.generated.as_mut().unwrap().filter = "   ".into();
+        assert_eq!(checked_source(&no_filter, &[]).unwrap_err(), "MESSAGES.EPG_SOURCE_FILTER_REQUIRED");
+
+        let mut no_strategy = generated_source();
+        no_strategy.generated.as_mut().unwrap().strategies.clear();
+        assert_eq!(checked_source(&no_strategy, &[]).unwrap_err(), "MESSAGES.EPG_SOURCE_STRATEGY_REQUIRED");
     }
 
     #[test]
