@@ -339,3 +339,18 @@ docker run --rm --network none \
 
 Expected: `Status: VALID`, your original user count and `Recovery History: VERIFIED`.
 The repaired database is in `$REPAIR_DIR/working`. The original backup remains in `$REPAIR_DIR/original`.
+
+---
+
+## 7. No Generated Guide for a Channel
+
+A channel selected for a [generated EPG](configuration/source.md#generated-epg) shows no generated programmes. Read the
+`generated EPG` line of the update in the log and set the log level to `debug` to see missed names.
+
+* **Not counted at all:** check that the input links the source and that `filter` matches. The filter sees the channel
+  after renames and mappings that run before the EPG step, not after `after_epg` mappings.
+* **`pattern_missed`:** the `pattern` does not match the name that `field` selects.
+* **`bad_time`:** `time_format`, `date_format` or the timezone abbreviation does not fit. Add it to `tz_aliases`.
+* **`skipped_real_epg`:** the channel has a real guide, possibly attached by Smart Match. Narrow `smart_match` or set
+  `override: true`.
+* **Old or missing days:** the guide moves forward only on updates. Schedule at least one a day.

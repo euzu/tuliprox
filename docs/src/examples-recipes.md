@@ -378,3 +378,14 @@ verifies the HS256 signature with the same secret, checks `exp` against its own 
 `path` with the path of the request, and forwards accepted requests. Without the `path` check a
 token opens every stream of the origin until it expires. Any JWT library with HS256 support works; no Tuliprox-specific code
 is needed on the origin.
+
+---
+
+## 6. Guide for Event and 24/7 Channels
+
+Channels without a guide can get one from their names with an `epg_sources` entry of `type: generated`. Complete
+examples:
+
+* [Event channels](configuration/source.md#event-channels) with the time in the name, such as
+  `NFL 01: Bills vs Jets 20:00 ET`.
+* [24/7 channels and holes in a real guide](configuration/source.md#247-channels-and-holes-in-a-real-guide).
