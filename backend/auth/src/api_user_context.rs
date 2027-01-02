@@ -1,8 +1,9 @@
+use crate::too_many_attempts;
 use arc_swap::ArcSwapOption;
 use axum::response::IntoResponse;
 use log::debug;
 use shared::utils::sanitize_sensitive_info;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tuliprox_core::model::{AppConfig, ProxyUserPermissionDenyReason};
 use tuliprox_repository::{
     evaluate_network_access, log_network_access_allowed_geoip_unavailable, log_network_access_denied, GeoIp,
@@ -35,6 +36,8 @@ impl From<ProxyUserPermissionDenyReason> for PermissionDenyReason {
 #[derive(Debug)]
 pub enum ApiUserAuthError {
     AuthFailed,
+    /// Too many failed lookups; the wait before the next one counts.
+    Throttled(Duration),
     PermissionDenied(PermissionDenyReason),
     NetworkDenied(NetworkAccessDenyReason),
 }
@@ -43,6 +46,7 @@ impl std::fmt::Display for ApiUserAuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApiUserAuthError::AuthFailed => write!(f, "Authentication failed"),
+            ApiUserAuthError::Throttled(_) => write!(f, "Too many failed sign-ins"),
             ApiUserAuthError::PermissionDenied(reason) => match reason {
                 PermissionDenyReason::Expired => write!(f, "User access denied, expired"),
                 PermissionDenyReason::Disabled => write!(f, "User access denied, status disabled"),
@@ -66,6 +70,7 @@ impl ApiUserAuthError {
     /// expect empty responses with HTTP status codes only.
     pub fn into_player_response(self, auth_error_status: axum::http::StatusCode) -> axum::response::Response {
         let status = match &self {
+            ApiUserAuthError::Throttled(retry_after) => return too_many_attempts(*retry_after),
             ApiUserAuthError::AuthFailed => auth_error_status,
             ApiUserAuthError::PermissionDenied(_) | ApiUserAuthError::NetworkDenied(_) => {
                 axum::http::StatusCode::FORBIDDEN
@@ -299,6 +304,17 @@ mod tests {
         let via_proxy = fingerprint("203.0.113.7:5000", &[("x-forwarded-for", "192.168.1.5")]);
         assert_eq!(via_proxy.trusted_ip.map(|ip| ip.to_string()), Some("192.168.1.5".to_string()));
         assert!(check_network_access_only(&user, &via_proxy, &app_config, &geoip).is_ok());
+
+        // A header the server cannot read is not the proxy's own home network address.
+        publish(&[]);
+        let mut unreadable = HeaderMap::new();
+        unreadable.insert("x-forwarded-for", HeaderValue::from_bytes(b"\xc3\xa9").unwrap());
+        let unreadable = crate::Fingerprint::from_headers_and_addr(&unreadable, "192.168.1.1:5000".parse().unwrap());
+        assert!(matches!(
+            check_network_access_only(&user, &unreadable, &app_config, &geoip),
+            Err(ApiUserAuthError::NetworkDenied(NetworkAccessDenyReason::MalformedClientIp))
+        ));
+        publish(&["203.0.113.0/24"]);
 
         // Contradicting headers through a listed proxy prove no client and deny.
         let contradicted =

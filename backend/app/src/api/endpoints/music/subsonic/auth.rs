@@ -10,7 +10,7 @@
 use super::{params::SubsonicParams, response::SubsonicError};
 use crate::{
     api::model::AppState,
-    auth::Fingerprint,
+    auth::{throttle_address, Fingerprint},
     repository::{
         evaluate_network_access, log_network_access_allowed_geoip_unavailable, log_network_access_denied,
         NetworkAccessDecision,
@@ -80,7 +80,9 @@ pub fn authenticate(
 
 /// Scoped throttle keys keep /rest failures out of the web login
 /// buckets (and the other way round) on shared addresses.
-fn scoped_addr(client_ip: &str) -> String { format!("subsonic:{client_ip}") }
+fn scoped_addr(fingerprint: &Fingerprint) -> String {
+    format!("subsonic:{}", throttle_address(fingerprint.trusted_addr()))
+}
 
 fn authenticate_api_key(
     state: &AppState,
@@ -91,7 +93,7 @@ fn authenticate_api_key(
     // The throttle key hashes the key, so the raw secret never sits in the
     // throttle map or a log line.
     let throttle_user = format!("subsonic:apiKey:{}", hex::encode(blake3::hash(key.as_bytes()).as_bytes()));
-    let throttle_addr = scoped_addr(client_ip);
+    let throttle_addr = scoped_addr(fingerprint);
     if state.auth.login_throttle.retry_after(&throttle_user, &throttle_addr).is_some() {
         warn!("Subsonic apiKey throttled from {client_ip}");
         return Err(SubsonicError::invalid_api_key());
@@ -142,7 +144,7 @@ fn authenticate_user(
         return Err(SubsonicError::missing_parameter("p"));
     }
     let throttle_user = format!("subsonic:{username}");
-    let throttle_addr = scoped_addr(client_ip);
+    let throttle_addr = scoped_addr(fingerprint);
     if state.auth.login_throttle.retry_after(&throttle_user, &throttle_addr).is_some() {
         warn!("Subsonic sign-in throttled for '{}' from {client_ip}", sanitize_sensitive_info(username));
         return Err(SubsonicError::wrong_credentials());

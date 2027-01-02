@@ -477,9 +477,9 @@ The `secure_link` signature covers, in this order, the expiry, the request path,
 (only with `bind_client_ip`) and the secret, MD5-hashed and base64url-encoded without padding,
 which is the format the nginx module produces. The `hmac_sha256` signature covers the request
 path and the expiry separated by `:`, plus `:` and the client IP when bound. Both sign the path of
-the provider URL, also when a template puts the signature into the path. The client IP comes from
-`X-Real-IP` or `X-Forwarded-For` when present, so use `bind_client_ip` only behind a reverse proxy
-that sets these headers itself. Stream previews of Stalker channels in the Web UI are signed without
+the provider URL, also when a template puts the signature into the path. The client IP is the connection
+address; `X-Real-IP` and `X-Forwarded-For` count only from a
+[trusted proxy](./reverse-proxy.md#trusted-proxies-trusted_proxies). Stream previews of Stalker channels in the Web UI are signed without
 a client IP. Existing query
 parameters, IPv6 hosts and percent-encoding of the final URL stay intact; only a parameter with
 the name of a signing parameter is replaced. The template applies to stream URLs only.

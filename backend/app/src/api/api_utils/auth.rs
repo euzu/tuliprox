@@ -3,9 +3,11 @@ use crate::{
         api_utils::PlaybackSource,
         model::{AppState, UserApiRequest},
     },
+    auth::{throttle_address, ApiUserAuthError, Fingerprint},
     model::{AppConfig, ConfigInput, ConfigTarget, ProxyUserCredentials},
 };
-use shared::model::ProxyType;
+use log::debug;
+use shared::{model::ProxyType, utils::sanitize_sensitive_info};
 use std::sync::Arc;
 
 pub fn get_user_target_by_username(
@@ -18,31 +20,85 @@ pub fn get_user_target_by_username(
     None
 }
 
+fn throttled_lookup_inner<T>(
+    app_state: &AppState,
+    fingerprint: &Fingerprint,
+    username: Option<&str>,
+    secret: &str,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Result<T, ApiUserAuthError> {
+    let client = format!("player:{}", throttle_address(fingerprint.trusted_addr()));
+    let result = match username {
+        Some(username) => app_state.auth.login_throttle.guarded_lookup(username, secret, &client, lookup),
+        None => app_state.auth.login_throttle.guarded_token_lookup(secret, &client, lookup),
+    };
+    if let Err(ApiUserAuthError::Throttled(retry_after)) = &result {
+        debug!(
+            "Player sign-in throttled for '{}' from {}; {}s remaining",
+            sanitize_sensitive_info(username.unwrap_or("")),
+            fingerprint.trusted_addr(),
+            retry_after.as_secs()
+        );
+    }
+    result
+}
+
+/// Runs one password check of a player request behind the failed-attempt backoff.
+///
+/// Player requests have their own buckets, so a device with an old password does not
+/// hold back the web sign-in from the same address.
+pub fn throttled_lookup<T>(
+    app_state: &AppState,
+    fingerprint: &Fingerprint,
+    username: &str,
+    secret: &str,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Result<T, ApiUserAuthError> {
+    throttled_lookup_inner(app_state, fingerprint, Some(username), secret, lookup)
+}
+
+/// Runs one token check of a player request behind the address-level backoff.
+pub fn throttled_token_lookup<T>(
+    app_state: &AppState,
+    fingerprint: &Fingerprint,
+    token: &str,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Result<T, ApiUserAuthError> {
+    throttled_lookup_inner(app_state, fingerprint, None, token, lookup)
+}
+
 pub fn get_user_target_by_credentials<'a>(
+    fingerprint: &Fingerprint,
     username: &str,
     password: &str,
     api_req: &'a UserApiRequest,
     app_state: &'a AppState,
-) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {
+) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
     if !username.is_empty() && !password.is_empty() {
-        app_state.app_config.get_target_for_user(username, password)
+        throttled_lookup(app_state, fingerprint, username, password, || {
+            app_state.app_config.get_target_for_user(username, password)
+        })
     } else {
         let token = api_req.token.as_str().trim();
         if token.is_empty() {
-            None
+            // Nothing was guessed.
+            Err(ApiUserAuthError::AuthFailed)
         } else {
-            app_state.app_config.get_target_for_user_by_token(token)
+            throttled_token_lookup(app_state, fingerprint, token, || {
+                app_state.app_config.get_target_for_user_by_token(token)
+            })
         }
     }
 }
 
 pub fn get_user_target<'a>(
+    fingerprint: &Fingerprint,
     api_req: &'a UserApiRequest,
     app_state: &'a AppState,
-) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {
+) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
     let username = api_req.username.as_str().trim();
     let password = api_req.password.as_str().trim();
-    get_user_target_by_credentials(username, password, api_req, app_state)
+    get_user_target_by_credentials(fingerprint, username, password, api_req, app_state)
 }
 
 pub fn get_username_from_auth_header(token: &str, app_state: &Arc<AppState>) -> Option<String> {
