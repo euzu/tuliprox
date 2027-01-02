@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Security: HDHomeRun basic auth validates credentials before checking device ownership so a valid account does not
+  lose its throttle bypass on another device's port; player and Subsonic login throttling now use case-sensitive
+  account keys so distinct accounts differing only by case do not share caps or blocks; custom URL redirects to a
+  proxy's own host or IP are refused and proxy-host exemptions apply only when the request actually uses that proxy.
 - Security: log sanitization masks credentials and access tokens on all registered credential and token routes
   (`/resource/...`, `/m3u-stream/...`, `/{username}/{password}/{stream_id}`, `/hls/...`, `/cvs/...`, `/token/...`,
   `/m3u-catchup/...`, `/provider/resolve/...`, `/stremio/...` and the `/api/v1` token and session routes), also with a

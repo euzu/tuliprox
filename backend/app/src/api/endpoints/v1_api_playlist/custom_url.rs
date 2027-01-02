@@ -1,8 +1,8 @@
 use super::create_config_input_for_xtream;
 use crate::{
-    api::model::{custom_url_client_builder, AppState},
+    api::model::{custom_url_client_builder_for_url, AppState},
     iptv::xtream,
-    model::{AppConfig, InputSource},
+    model::{AppConfig, InputSource, ProxySelection},
 };
 use axum::response::IntoResponse;
 use serde_json::json;
@@ -11,12 +11,20 @@ use shared::{
     utils::sanitize_sensitive_info,
 };
 use std::sync::Arc;
-use tuliprox_core::utils::request::{default_route_uses_proxy, is_allowed_guarded_url, resolve_resource_socket_addrs};
+use tuliprox_core::utils::request::{is_allowed_guarded_url, resolve_resource_socket_addrs, url_uses_proxy};
 use url::Url;
 
 pub(super) async fn validate_custom_playlist_url(
     app_state: &AppState,
     raw_url: &str,
+) -> Result<Url, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    validate_custom_playlist_url_for_selection(app_state, raw_url, &ProxySelection::Default).await
+}
+
+pub(super) async fn validate_custom_playlist_url_for_selection(
+    app_state: &AppState,
+    raw_url: &str,
+    selection: &ProxySelection,
 ) -> Result<Url, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     let Ok(parsed) = Url::parse(raw_url) else {
         return Err((
@@ -36,7 +44,7 @@ pub(super) async fn validate_custom_playlist_url(
     let port = parsed.port_or_known_default().unwrap_or(80);
     // A proxy may know names this host cannot resolve. A connection that still goes direct is guarded by the
     // resolver of the client.
-    let proxied = default_route_uses_proxy(&app_state.app_config.config.load());
+    let proxied = url_uses_proxy(&app_state.app_config.config.load(), selection, &parsed);
     let allowed =
         if proxied { is_allowed_guarded_url(&parsed) } else { resolve_resource_socket_addrs(host, port).await.is_ok() };
     if !allowed {
@@ -49,9 +57,20 @@ pub(super) async fn validate_custom_playlist_url(
 }
 
 /// The guarded client for a validated custom URL. Fails closed when the configured proxy is unusable.
-pub(super) fn custom_url_client(app_state: &AppState) -> Result<reqwest::Client, Box<axum::response::Response>> {
+pub(super) fn custom_url_client(
+    app_state: &AppState,
+    url: &Url,
+) -> Result<reqwest::Client, Box<axum::response::Response>> {
+    custom_url_client_for_selection(app_state, &ProxySelection::Default, url)
+}
+
+pub(super) fn custom_url_client_for_selection(
+    app_state: &AppState,
+    selection: &ProxySelection,
+    url: &Url,
+) -> Result<reqwest::Client, Box<axum::response::Response>> {
     let config = app_state.app_config.config.load();
-    let client = custom_url_client_builder(&config)
+    let client = custom_url_client_builder_for_url(&config, selection, url)
         .map_err(|err| err.to_string())
         .and_then(|builder| builder.build().map_err(|err| err.to_string()));
     client.map_err(|err| {
@@ -392,11 +411,12 @@ mod tests {
     async fn custom_url_without_proxy_rejects_an_unresolvable_name() {
         let state = create_test_app_state(Config::default());
 
-        let response = playlist_epg(
+        let response = super::super::epg::playlist_epg_with_selection(
             ExtractAcceptHeader(None),
             axum::extract::State(Arc::clone(&state)),
             HeaderMap::new(),
             axum::extract::Json(PlaylistEpgRequest::Custom("http://only-the-proxy.invalid/epg.xml".to_string())),
+            &crate::model::ProxySelection::Direct,
         )
         .await
         .into_response();
@@ -440,5 +460,95 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!((proxy.hits(), target.hits()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn custom_playlist_refuses_a_redirect_to_an_inactive_proxy_host_resolving_to_loopback() {
+        let target = serve(ok(PLAYLIST)).await;
+        let redirector = serve(found(&format!("http://proxy.invalid:{}/secret.m3u", target.addr.port()))).await;
+        let config = Config {
+            proxy: Some(crate::model::ProxyConfig {
+                url: "http://proxy.invalid:8118".to_string(),
+                username: None,
+                password: None,
+            }),
+            ..Default::default()
+        };
+        let state = create_test_app_state(config.clone());
+        let overrides = std::collections::HashMap::from([(
+            "proxy.invalid".to_string(),
+            vec![SocketAddr::from(([127, 0, 0, 1], target.addr.port()))],
+        )]);
+        let expected_hits = [(crate::model::ProxySelection::Direct, 3), (crate::model::ProxySelection::Default, 1)];
+        let mut total_redirector_hits = 0;
+        for (selection, expected_new_hits) in expected_hits {
+            let client = crate::api::model::custom_url_client_builder_with_resolver_overrides(
+                &config,
+                &selection,
+                overrides.clone(),
+            )
+            .expect("builder")
+            .no_proxy()
+            .resolve("provider.invalid", redirector.addr)
+            .build()
+            .expect("client");
+
+            let response =
+                preview(&state, &client, &format!("http://provider.invalid:{}/x", redirector.addr.port())).await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{selection:?}");
+            total_redirector_hits += expected_new_hits;
+            assert_eq!((redirector.hits(), target.hits()), (total_redirector_hits, 0), "{selection:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_playlist_refuses_initial_url_when_http_proxy_or_no_proxy_goes_direct() {
+        let target = serve(ok(PLAYLIST)).await;
+        let config = Config::default();
+        let state = create_test_app_state(config.clone());
+        let overrides = std::collections::HashMap::from([(
+            "proxy.invalid".to_string(),
+            vec![SocketAddr::from(([127, 0, 0, 1], target.addr.port()))],
+        )]);
+
+        let cases = [
+            (
+                format!("https://proxy.invalid:{}/playlist.m3u", target.addr.port()),
+                vec![("HTTP_PROXY".to_string(), "http://proxy.invalid:8118".to_string())],
+            ),
+            (
+                format!("http://proxy.invalid:{}/playlist.m3u", target.addr.port()),
+                vec![
+                    ("HTTP_PROXY".to_string(), "http://proxy.invalid:8118".to_string()),
+                    ("NO_PROXY".to_string(), "proxy.invalid".to_string()),
+                ],
+            ),
+        ];
+
+        for (raw_url, env) in cases {
+            let parsed = url::Url::parse(&raw_url).expect("url");
+            assert!(!tuliprox_core::utils::request::url_uses_proxy_with_env(
+                &config,
+                &crate::model::ProxySelection::Default,
+                &parsed,
+                env.clone(),
+            ));
+            let client = crate::api::model::custom_url_client_builder_for_url_with_env_and_overrides(
+                &config,
+                &crate::model::ProxySelection::Default,
+                &parsed,
+                env,
+                overrides.clone(),
+            )
+            .expect("builder")
+            .no_proxy()
+            .build()
+            .expect("client");
+
+            let response = preview(&state, &client, &raw_url).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{raw_url}");
+        }
+        assert_eq!(target.hits(), 0);
     }
 }
