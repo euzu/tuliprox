@@ -1320,4 +1320,69 @@ mod tests {
         let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body_bytes.len(), tuliprox_dvr::recording_worker::CLIP_HEADER_LEN + (752 - 564));
     }
+
+    #[tokio::test]
+    async fn download_recording_rejects_unauthenticated_and_other_users_private_recording() {
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let recording_dto = shared::model::RecordingConfigDto {
+            enabled: true,
+            directory: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let rec_cfg = crate::model::RecordingConfig::from(&recording_dto);
+        let cfg = crate::model::Config {
+            video: Some(crate::model::VideoConfig {
+                extensions: Vec::new(),
+                web_search: None,
+                recording: Some(rec_cfg.clone()),
+            }),
+            ..crate::model::Config::default()
+        };
+        let state = create_test_app_state(cfg);
+        let metadata = shared::model::recording::RecordingMetadata::new_live(
+            shared::model::recording::RecordingOwner::User(UserId::web("alice")),
+            shared::model::recording::RecordingVisibility::Private,
+            shared::model::recording::RecordingSource::new("target", "42", "provider"),
+            1000,
+            2000,
+            0,
+            0,
+        );
+        let mut task = crate::api::model::RecordingTask::new(
+            shared::model::RecordingKind::Live,
+            "https://example.com/live",
+            "alice.ts",
+            &rec_cfg,
+            Some(Arc::from("provider")),
+            rec_cfg.priority,
+            metadata,
+        )
+        .unwrap();
+        task.uuid = "priv-rec-1".to_string();
+        state.recording.queue.finished.write().await.push(task);
+
+        let router = super::recording_media_api_register(Router::new()).with_state(Arc::clone(&state));
+        let unauth = router
+            .clone()
+            .oneshot(Request::builder().uri("/library/recording/download/priv-rec-1").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let mut bob_claims = builtin_admin_claims();
+        bob_claims.username = "bob".to_string();
+        bob_claims.subject_id = Some(UserId::web("bob"));
+        bob_claims.roles = shared::model::RoleSet::new();
+        let resp = super::download_recording(
+            axum::extract::State(state),
+            AuthClaims(bob_claims),
+            AxumPath("priv-rec-1".to_string()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
 }

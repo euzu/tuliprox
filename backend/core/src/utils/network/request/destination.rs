@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
+use url::{Host, Url};
 
 impl reqwest::dns::Resolve for PublicIpResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -158,6 +159,37 @@ impl reqwest::dns::Resolve for ResourceDestinationResolver {
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
+    }
+}
+
+/// Most hops a fetch of a user supplied URL follows.
+const GUARDED_MAX_REDIRECTS: usize = 10;
+
+/// Redirect policy for a URL a user typed in: every hop must be `http` or `https` and must not
+/// name this host. Address literals are judged here, because no resolver is asked for them; names
+/// are judged by the [`ResourceDestinationResolver`] of the client while it connects.
+pub fn guarded_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > GUARDED_MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if is_allowed_redirect_target(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect target is not allowed")
+        }
+    })
+}
+
+fn is_allowed_redirect_target(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Ipv4(address)) => classify_ip(address.into()) != ResourceDestination::Blocked,
+        Some(Host::Ipv6(address)) => classify_ip(address.into()) != ResourceDestination::Blocked,
+        // `localhost` is loopback by definition, also where a proxy does the resolving.
+        Some(Host::Domain(name)) => name.trim_end_matches('.').rsplit('.').next() != Some("localhost"),
+        None => false,
     }
 }
 
@@ -342,4 +374,34 @@ pub(super) fn verdict_for_addresses(addresses: &[IpAddr]) -> (ResourceDestinatio
         ResourceDestination::Private | ResourceDestination::Blocked => RESOURCE_DESTINATION_PRIVATE_TTL,
     };
     (verdict, ttl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_redirect_target;
+    use url::Url;
+
+    #[test]
+    fn redirect_targets_on_this_host_are_refused_and_other_hosts_allowed() {
+        let cases = [
+            ("http://cdn.example/a", true),
+            ("https://192.168.1.5/a", true),
+            ("http://[fc00::1]/a", true),
+            ("http://localhost.example/a", true),
+            ("http://127.0.0.1/a", false),
+            ("http://2130706433/a", false),
+            ("http://[::1]/a", false),
+            ("http://[::ffff:127.0.0.1]/a", false),
+            ("http://169.254.169.254/latest", false),
+            ("http://0.0.0.0/a", false),
+            ("http://224.0.0.1/a", false),
+            ("http://LOCALHOST./a", false),
+            ("http://api.localhost/a", false),
+            ("ftp://cdn.example/a", false),
+            ("file:///etc/passwd", false),
+        ];
+        for (url, allowed) in cases {
+            assert_eq!(is_allowed_redirect_target(&Url::parse(url).expect("url")), allowed, "{url}");
+        }
+    }
 }

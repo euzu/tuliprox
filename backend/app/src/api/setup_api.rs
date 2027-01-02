@@ -526,7 +526,7 @@ async fn setup_root_file(
             if !canonical_file_path.starts_with(&canonical_web_dir) {
                 return StatusCode::NOT_FOUND.into_response();
             }
-            if canonical_file_path.is_file() {
+            if tokio::fs::metadata(&canonical_file_path).await.is_ok_and(|meta| meta.is_file()) {
                 let mime_type = mime_guess::from_path(&canonical_file_path).first_or_octet_stream().to_string();
                 return serve_file(&canonical_file_path, mime_type, None).await.into_response();
             }

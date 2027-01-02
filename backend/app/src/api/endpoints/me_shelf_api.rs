@@ -269,7 +269,7 @@ pub(super) async fn episode_series_id(app_state: &AppState, target: &ConfigTarge
         let target_path = get_target_storage_path(&config, target.name.as_str())?;
         get_target_id_mapping_file(&target_path)
     };
-    if !mapping_file.exists() {
+    if !crate::utils::file_exists_async(&mapping_file).await {
         return None;
     }
     let file_lock = app_state.app_config.file_locks.read_lock(&mapping_file).await;

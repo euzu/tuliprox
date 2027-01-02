@@ -2,12 +2,14 @@ use crate::{
     api::{
         auth_middleware::{authenticate_with_account, effective_permissions, sign_in_still_valid},
         endpoints::v1_api::create_status_check,
+        http_layers::origin_allowed,
         model::{AppState, EventMessage},
     },
     auth::{validate_token_claims, Fingerprint},
 };
 use axum::{
     extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use log::{error, trace};
@@ -64,24 +66,38 @@ impl From<io::Error> for WebSocketApiError {
     fn from(value: io::Error) -> Self { Self::Protocol(value) }
 }
 
+fn upgrade_websocket(
+    app_state: Arc<AppState>,
+    headers: &HeaderMap,
+    fingerprint: Fingerprint,
+    ws: WebSocketUpgrade,
+    auth_required: bool,
+) -> axum::response::Response {
+    if !origin_allowed(headers, &[]) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    trace!("Websocket connected");
+    ws.on_upgrade(move |socket| handle_socket(socket, app_state, auth_required, fingerprint)).into_response()
+}
+
 // WebSocket upgrade handler
 async fn websocket_handler(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    headers: HeaderMap,
     fingerprint: Fingerprint,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    trace!("Websocket connected");
-    ws.on_upgrade(move |socket| handle_socket(socket, app_state, false, fingerprint))
+    upgrade_websocket(app_state, &headers, fingerprint, ws, false)
 }
 
 // WebSocket upgrade handler
 async fn websocket_handler_auth(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    headers: HeaderMap,
     fingerprint: Fingerprint,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    trace!("Websocket connected");
-    ws.on_upgrade(move |socket| handle_socket(socket, app_state, true, fingerprint))
+    upgrade_websocket(app_state, &headers, fingerprint, ws, true)
 }
 
 pub fn ws_api_register(web_auth_enabled: bool, web_ui_path: &str) -> axum::Router<Arc<AppState>> {
@@ -2023,6 +2039,50 @@ mod tests {
             TungMessage::Close(Some(close)) => assert_eq!(u16::from(close.code), 1008),
             other => panic!("expected policy close, got: {other:?}"),
         }
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_origin_check_with_auth_off() -> Result<(), Box<dyn std::error::Error>> {
+        use futures::{SinkExt as _, StreamExt as _};
+        use std::net::SocketAddr;
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{client::IntoClientRequest as _, Error as TungError, Message as TungMessage},
+        };
+
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let router = super::ws_api_register(false, "").with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr: SocketAddr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut foreign = url.as_str().into_client_request()?;
+        foreign.headers_mut().insert(axum::http::header::ORIGIN, "http://evil.example".parse()?);
+        match connect_async(foreign).await {
+            Err(TungError::Http(resp)) => assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN),
+            other => panic!("expected 403 for foreign Origin, got: {other:?}"),
+        }
+
+        let mut same_origin = url.as_str().into_client_request()?;
+        same_origin.headers_mut().insert(axum::http::header::ORIGIN, format!("http://{addr}").parse()?);
+        let (mut socket, resp) = connect_async(same_origin).await?;
+        assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        socket.send(TungMessage::Binary(bytes::Bytes::from_static(&[PROTOCOL_VERSION]))).await?;
+        let echo = socket.next().await.expect("version echo")?;
+        assert_eq!(echo, TungMessage::Binary(bytes::Bytes::from_static(&[PROTOCOL_VERSION])));
+        drop(socket);
+
+        let (mut socket, resp) = connect_async(url.as_str()).await?;
+        assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        socket.send(TungMessage::Binary(bytes::Bytes::from_static(&[PROTOCOL_VERSION]))).await?;
+        let echo = socket.next().await.expect("version echo")?;
+        assert_eq!(echo, TungMessage::Binary(bytes::Bytes::from_static(&[PROTOCOL_VERSION])));
 
         handle.abort();
         Ok(())

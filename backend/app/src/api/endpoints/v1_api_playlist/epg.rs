@@ -1,4 +1,7 @@
-use super::resolve_provider_url_with_input;
+use super::{
+    custom_url::{custom_url_client, validate_custom_playlist_url},
+    resolve_provider_url_with_input,
+};
 use crate::{
     api::{
         api_utils::json_or_bin_response,
@@ -29,7 +32,6 @@ use shared::{
     utils::{concat_path_leading_slash, sanitize_sensitive_info, Internable},
 };
 use std::{path::Path, sync::Arc};
-use url::Url;
 
 #[cfg(test)]
 pub(super) fn merge_epg_channels(mut channels_by_source: Vec<(i16, Vec<EpgChannel>)>) -> Vec<EpgChannel> {
@@ -320,17 +322,14 @@ pub(super) async fn playlist_epg(
             }
         }
         PlaylistEpgRequest::Custom(url) => {
-            let valid_custom_url = Url::parse(&url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
-            if !valid_custom_url {
-                return (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    axum::Json(serde_json::json!({"error": "Invalid EPG URL"})),
-                )
-                    .into_response();
+            if let Err(err_resp) = validate_custom_playlist_url(&url).await {
+                return err_resp.into_response();
             }
-            match parse_xmltv_for_web_ui_from_url(&app_state.app_config, &app_state.http_clients.default.load(), &url)
-                .await
-            {
+            let client = match custom_url_client(&app_state) {
+                Ok(client) => client,
+                Err(response) => return *response,
+            };
+            match parse_xmltv_for_web_ui_from_url(&app_state.app_config, &client, &url).await {
                 Ok(epg) => {
                     let config = app_state.app_config.config.load();
                     let web_ui_path = config.web_ui.as_ref().and_then(|w| w.path.as_ref()).map_or("", String::as_str);

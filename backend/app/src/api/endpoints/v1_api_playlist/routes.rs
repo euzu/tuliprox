@@ -72,11 +72,8 @@ pub fn v1_api_playlist_register_protected(router: Router<Arc<AppState>>) -> axum
 pub fn v1_api_playlist_register_public(router: Router<Arc<AppState>>) -> axum::Router<Arc<AppState>> {
     router
         .route("/playlist/resource/{resource}", axum::routing::get(playlist_resource))
-        .route(
-            "/playlist/webplayer/{token}/{target_id}/{cluster}/{stream_id}",
-            axum::routing::get(playlist_webplayer_stream),
-        )
-        .route("/playlist/recording/{token}/{cluster}/{virtual_id}", axum::routing::get(playlist_recording_stream))
+        .route(shared::utils::ROUTE_V1_PLAYLIST_WEBPLAYER, axum::routing::get(playlist_webplayer_stream))
+        .route(shared::utils::ROUTE_V1_PLAYLIST_RECORDING, axum::routing::get(playlist_recording_stream))
 }
 
 pub fn v1_api_playlist_register_with_permissions(

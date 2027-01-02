@@ -5,7 +5,7 @@ use crate::{
     },
     utils::request::{
         create_client_for_selection_in, create_client_in, create_client_with_redirect_for_selection_in,
-        create_client_with_redirect_in, PublicIpResolver, ResourceDestinationResolver,
+        create_client_with_redirect_in, guarded_redirect_policy, PublicIpResolver, ResourceDestinationResolver,
     },
 };
 use log::{error, warn};
@@ -136,6 +136,22 @@ fn create_public_http_client_no_redirect_in(config: &Config) -> Result<Client, T
         builder = builder.connect_timeout(Duration::from_secs(u64::from(config.connect_timeout_secs)));
     }
     builder.build().map_err(|err| TuliproxError::Config(format!("Failed to create public-only HTTP client: {err}")))
+}
+
+/// Builder of the client for a URL a user typed into the Web UI.
+///
+/// One client serves every hop, so a redirect cannot leave the guard: the redirect policy refuses
+/// local address literals and the resolver pins the connection to the addresses it has checked.
+/// A configured proxy is honoured and resolves the target itself, so pinning does not apply then.
+pub fn custom_url_client_builder(config: &Config) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    let mut builder =
+        create_client_with_redirect_for_selection_in(config, &ProxySelection::Default, guarded_redirect_policy())?
+            .dns_resolver(ResourceDestinationResolver::allowing_proxy_hosts_in(config))
+            .http1_only();
+    if config.connect_timeout_secs > 0 {
+        builder = builder.connect_timeout(Duration::from_secs(u64::from(config.connect_timeout_secs)));
+    }
+    Ok(builder)
 }
 
 /// Creates the no-redirect client that plugin outbound traffic uses.

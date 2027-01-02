@@ -34,11 +34,11 @@ pub fn stremio_api_register() -> Router<Arc<AppState>> {
         .allow_headers(tower_http::cors::Any)
         .max_age(std::time::Duration::from_hours(1));
     Router::new()
-        .route("/stremio/{token}/{target}/manifest.json", get(catalog::manifest))
-        .route("/stremio/{token}/{target}/catalog/{stremio_type}/{id_json}", get(catalog::catalog))
-        .route("/stremio/{token}/{target}/catalog/{stremio_type}/{id}/{extra_json}", get(catalog::catalog_with_extra))
-        .route("/stremio/{token}/{target}/meta/{stremio_type}/{id_json}", get(meta::meta))
-        .route("/stremio/{token}/{target}/stream/{stremio_type}/{id_json}", get(stream::stream))
+        .route(shared::utils::ROUTE_STREMIO_MANIFEST, get(catalog::manifest))
+        .route(shared::utils::ROUTE_STREMIO_CATALOG, get(catalog::catalog))
+        .route(shared::utils::ROUTE_STREMIO_CATALOG_EXTRA, get(catalog::catalog_with_extra))
+        .route(shared::utils::ROUTE_STREMIO_META, get(meta::meta))
+        .route(shared::utils::ROUTE_STREMIO_STREAM, get(stream::stream))
         .layer(cors)
 }
 

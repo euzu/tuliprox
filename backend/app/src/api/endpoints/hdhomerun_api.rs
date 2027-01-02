@@ -1615,4 +1615,49 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn hdhr_discovery_and_lineup_status_and_post_enforce_access_controls() {
+        use axum::http::Method;
+        use tower::ServiceExt;
+
+        let (_temp, state, _target) =
+            hdhomerun_device(vec![m3u_item(1, "VOX", Some("vox.de"))], Some(LineupSource::M3u)).await;
+        let router = super::hdhr_api_register(false).with_state(Arc::clone(&state));
+
+        let send = |method: Method, uri: &str, ip: &str| {
+            let r = router.clone();
+            let uri = uri.to_string();
+            let addr: std::net::SocketAddr = format!("{ip}:40000").parse().unwrap();
+            async move {
+                let mut req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+                r.oneshot(req).await.unwrap()
+            }
+        };
+
+        for uri in ["/device.xml", "/device.json", "/discover.json"] {
+            let resp = send(Method::GET, uri, "127.0.0.1").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        }
+
+        let status_resp = send(Method::GET, "/lineup_status.json", "127.0.0.1").await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = axum::body::to_bytes(status_resp.into_body(), 4096).await.unwrap();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["ScanPossible"], 1);
+
+        let bad_scan = send(Method::POST, "/lineup.post?scan=bogus", "127.0.0.1").await;
+        assert_eq!(bad_scan.status(), StatusCode::BAD_REQUEST);
+
+        // Remove the device user so network access fails closed for lineup endpoints.
+        state.app_state.app_config.set_api_proxy(ApiProxyConfig::default()).unwrap();
+        let denied_post = send(Method::POST, "/lineup.post?scan=start", "127.0.0.1").await;
+        assert_eq!(denied_post.status(), StatusCode::FORBIDDEN);
+
+        let denied_status = send(Method::GET, "/lineup_status.json", "127.0.0.1").await;
+        let denied_body = axum::body::to_bytes(denied_status.into_body(), 4096).await.unwrap();
+        let denied_json: serde_json::Value = serde_json::from_slice(&denied_body).unwrap();
+        assert_eq!(denied_json["ScanPossible"], 0);
+    }
 }

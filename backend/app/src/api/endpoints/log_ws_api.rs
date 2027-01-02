@@ -2,6 +2,7 @@ use super::websocket_api::{close_unauthorized, RECHECK_INTERVAL};
 use crate::{
     api::{
         auth_middleware::{authenticate_with_account, effective_permissions, sign_in_still_valid},
+        http_layers::origin_allowed,
         model::AppState,
     },
     utils::{get_log_history, subscribe_logs, LogTargetFilter},
@@ -11,6 +12,7 @@ use axum::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use log::{trace, warn};
@@ -227,22 +229,36 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
     }
 }
 
+fn upgrade_log_websocket(
+    query: LogWsQuery,
+    app_state: Arc<AppState>,
+    headers: &HeaderMap,
+    ws: WebSocketUpgrade,
+    auth_required: bool,
+) -> axum::response::Response {
+    if !origin_allowed(headers, &[]) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    trace!("Log Websocket connected ({})", if auth_required { "auth required" } else { "no auth" });
+    ws.on_upgrade(move |socket| handle_socket(socket, app_state, auth_required, query)).into_response()
+}
+
 async fn log_websocket_handler(
     Query(query): Query<LogWsQuery>,
     State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    trace!("Log Websocket connected (no auth)");
-    ws.on_upgrade(move |socket| handle_socket(socket, app_state, false, query))
+    upgrade_log_websocket(query, app_state, &headers, ws, false)
 }
 
 async fn log_websocket_handler_auth(
     Query(query): Query<LogWsQuery>,
     State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    trace!("Log Websocket connected (auth required)");
-    ws.on_upgrade(move |socket| handle_socket(socket, app_state, true, query))
+    upgrade_log_websocket(query, app_state, &headers, ws, true)
 }
 
 pub fn log_ws_api_register(web_auth_enabled: bool, web_ui_path: &str) -> axum::Router<Arc<AppState>> {
@@ -540,5 +556,55 @@ mod tests {
         .await;
         assert!(matches!(refusal, LogWsMessage::Forbidden), "got: {refusal:?}");
         assert_eq!(code, 1008);
+    }
+
+    #[tokio::test]
+    async fn log_ws_origin_check_with_auth_off() {
+        use futures::StreamExt as _;
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{client::IntoClientRequest as _, Error as TungError},
+        };
+
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let router = super::log_ws_api_register(false, "").with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws/logs");
+        let mut foreign = url.as_str().into_client_request().unwrap();
+        foreign.headers_mut().insert(axum::http::header::ORIGIN, "http://evil.example".parse().unwrap());
+        match connect_async(foreign).await {
+            Err(TungError::Http(resp)) => assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN),
+            other => panic!("expected 403 for foreign Origin, got: {other:?}"),
+        }
+
+        let mut same_origin = url.as_str().into_client_request().unwrap();
+        same_origin.headers_mut().insert(axum::http::header::ORIGIN, format!("http://{addr}").parse().unwrap());
+        let (mut socket, resp) = connect_async(same_origin).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+            .await
+            .expect("history frame")
+            .unwrap()
+            .unwrap();
+        let msg: LogWsMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert!(matches!(msg, LogWsMessage::History(_)), "got: {msg:?}");
+        drop(socket);
+
+        let (mut socket, resp) = connect_async(url.as_str()).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+            .await
+            .expect("history frame")
+            .unwrap()
+            .unwrap();
+        let msg: LogWsMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert!(matches!(msg, LogWsMessage::History(_)), "got: {msg:?}");
+
+        handle.abort();
     }
 }

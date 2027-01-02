@@ -125,30 +125,12 @@ pub(in crate::api) use session::*;
 
 pub fn hls_api_register() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
-        .route(
-            "/hls/shared/live/{proxy_session_id}/{hls_access_lease_id}/manifest.m3u8",
-            axum::routing::get(hls_proxy_manifest),
-        )
-        .route(
-            "/hls/shared/live/{proxy_session_id}/{hls_access_lease_id}/terminal/{generation}/{terminal_file}",
-            axum::routing::get(hls_proxy_terminal_segment),
-        )
-        .route(
-            "/hls/shared/live/{proxy_session_id}/{hls_access_lease_id}/{segment_file}",
-            axum::routing::get(hls_proxy_segment),
-        )
-        .route(
-            "/hls/shared/live/{proxy_session_id}/{hls_access_lease_id}/map/{map_file}",
-            axum::routing::get(hls_proxy_map),
-        )
-        .route(
-            "/hls/shared/live/{proxy_session_id}/{hls_access_lease_id}/r/{resource_file}",
-            axum::routing::get(hls_proxy_resource),
-        )
-        .route(
-            "/hls/{username}/{password}/{target_id}/{input_id}/{stream_id}/{*token}",
-            axum::routing::get(hls_api_stream),
-        )
+        .route(shared::utils::ROUTE_HLS_SHARED_MANIFEST, axum::routing::get(hls_proxy_manifest))
+        .route(shared::utils::ROUTE_HLS_SHARED_TERMINAL, axum::routing::get(hls_proxy_terminal_segment))
+        .route(shared::utils::ROUTE_HLS_SHARED_SEGMENT, axum::routing::get(hls_proxy_segment))
+        .route(shared::utils::ROUTE_HLS_SHARED_MAP, axum::routing::get(hls_proxy_map))
+        .route(shared::utils::ROUTE_HLS_SHARED_RESOURCE, axum::routing::get(hls_proxy_resource))
+        .route(shared::utils::ROUTE_HLS_STREAM, axum::routing::get(hls_api_stream))
     //cfg.service(web::resource("/hls/{token}/{stream}").route(web::get().to(xtream_player_api_hls_stream)));
     //cfg.service(web::resource("/play/{token}/{type}").route(web::get().to(xtream_player_api_play_stream)));
 }

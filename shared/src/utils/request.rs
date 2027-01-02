@@ -361,10 +361,10 @@ fn mask_url_reference(reference: &str) -> String {
     let (path, query) =
         before_fragment.split_once('?').map_or((before_fragment, None), |(path, query)| (path, Some(query)));
     let path = &mask_stremio_token(path);
-    // Preserve ordinary paths and the established Xtream credential masking.
-    // Origin HLS segment paths carry their credential in the hex directory.
-    let stream_path = CONSTANTS.re_stream_path.replace(path, "/${context}/***/");
-    let mut result = CONSTANTS.re_hls_segment_path.replace(&stream_path, "$1***$2").into_owned();
+    // Preserve ordinary paths while masking credential/token routes and
+    // origin HLS segment paths carrying credentials in the hex directory.
+    let route_masked = super::mask_path_by_routes(path);
+    let mut result = CONSTANTS.re_hls_segment_path.replace(route_masked.as_ref(), "$1***$2").into_owned();
     if let Some(query) = query {
         result.push('?');
         result.push_str(&mask_stremio_token(&mask_query_values(query)));
@@ -1199,6 +1199,135 @@ mod tests {
             "username=user&password=secret&token=secret&api_key=secret",
         ] {
             assert_eq!(sanitize_sensitive_info(input), input);
+        }
+    }
+
+    #[test]
+    fn sanitize_sensitive_info_masks_all_credential_and_token_routes() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let cases = [
+            ("/alice/SECRETPASS/12345.ts", "/***/***/12345.ts"),
+            ("/live/alice/SECRETPASS/12345.ts", "/live/***/12345.ts"),
+            ("/movie/alice/SECRETPASS/12345.mp4", "/movie/***/12345.mp4"),
+            ("/series/alice/SECRETPASS/12345.mkv", "/series/***/12345.mkv"),
+            ("/timeshift/alice/SECRETPASS/30/2026-01-01:12-00/12345.ts", "/timeshift/***/30/2026-01-01:12-00/12345.ts"),
+            ("/resource/live/alice/SECRETPASS/12345/logo.png", "/resource/live/***/***/12345/logo.png"),
+            ("/resource/movie/alice/SECRETPASS/12345/cover.jpg", "/resource/movie/***/***/12345/cover.jpg"),
+            ("/resource/series/alice/SECRETPASS/12345/poster.jpg", "/resource/series/***/***/12345/poster.jpg"),
+            ("/resource/m3u/alice/SECRETPASS/12345/logo.png", "/resource/m3u/***/***/12345/logo.png"),
+            ("/resource/epg/alice/SECRETPASS/icon.png", "/resource/epg/***/***/icon.png"),
+            ("/m3u-stream/alice/SECRETPASS/12345", "/m3u-stream/***/***/12345"),
+            ("/m3u-stream/live/alice/SECRETPASS/12345", "/m3u-stream/live/***/***/12345"),
+            ("/m3u-stream/movie/alice/SECRETPASS/12345", "/m3u-stream/movie/***/***/12345"),
+            ("/m3u-stream/series/alice/SECRETPASS/12345", "/m3u-stream/series/***/***/12345"),
+            ("/m3u-stream/alice/SECRETPASS/12345/index.m3u8", "/m3u-stream/***/***/12345/index.m3u8"),
+            ("/m3u-stream/live/alice/SECRETPASS/12345/index.m3u8", "/m3u-stream/live/***/***/12345/index.m3u8"),
+            ("/hls/alice/SECRETPASS/1/2/3/SECRETTOKEN", "/hls/***/***/1/2/3/***"),
+            ("/hls/shared/live/sess1/LEASE_SECRET/manifest.m3u8", "/hls/shared/live/sess1/***/manifest.m3u8"),
+            ("/hls/shared/live/sess1/LEASE_SECRET/terminal/4/seg.ts", "/hls/shared/live/sess1/***/terminal/4/seg.ts"),
+            ("/hls/shared/live/sess1/LEASE_SECRET/seg_0.ts", "/hls/shared/live/sess1/***/seg_0.ts"),
+            ("/hls/shared/live/sess1/LEASE_SECRET/map/init.mp4", "/hls/shared/live/sess1/***/map/init.mp4"),
+            ("/hls/shared/live/sess1/LEASE_SECRET/r/key.bin", "/hls/shared/live/sess1/***/r/key.bin"),
+            ("/cvs/alice/SECRETPASS/ts", "/cvs/***/***/ts"),
+            ("/cvs/alt/alice/SECRETPASS/ts", "/cvs/alt/***/***/ts"),
+            ("/cvs/hls/alice/SECRETPASS/provisioning.m3u8", "/cvs/hls/***/***/provisioning.m3u8"),
+            ("/token/SECRETTOKEN/1/live/12345", "/token/***/1/live/12345"),
+            ("/m3u-catchup/SECRETTOKEN", "/m3u-catchup/***"),
+            ("/provider/resolve/SECRETTOKEN", "/provider/resolve/***"),
+            ("/stremio/SECRETTOKEN/target/manifest.json", "/stremio/***/target/manifest.json"),
+            ("/api/v1/playlist/webplayer/SECRETTOKEN/1/live/12345", "/api/v1/playlist/webplayer/***/1/live/12345"),
+            ("/api/v1/playlist/recording/SECRETTOKEN/live/12345", "/api/v1/playlist/recording/***/live/12345"),
+            ("/api/v1/player/stream/SESSION_SECRET/video.mp4", "/api/v1/player/stream/***/video.mp4"),
+        ];
+        for (input, expected) in cases {
+            let output = sanitize_sensitive_info(input);
+            assert_eq!(output, expected, "input: {input}");
+            assert!(!output.contains("SECRETPASS"), "password leaked for {input}: {output}");
+            assert!(!output.contains("SECRETTOKEN"), "token leaked for {input}: {output}");
+            assert_eq!(sanitize_sensitive_info(expected), expected, "idempotent for {input}");
+        }
+    }
+
+    #[test]
+    fn sanitize_sensitive_info_masks_credentials_before_an_empty_tail() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let cases = [
+            ("/live/alice/SECRETPASS/", "/live/***/"),
+            ("/movie/alice/SECRETPASS/1.mp4/", "/movie/***/1.mp4/"),
+            ("/timeshift/alice/SECRETPASS/30//1.ts", "/timeshift/***/30//1.ts"),
+            ("/m3u-stream/alice/SECRETPASS/1/", "/m3u-stream/***/***/1/"),
+            ("/cvs/alice/SECRETPASS/ts/", "/cvs/***/***/ts/"),
+            ("/alice/SECRETPASS/1.ts/", "/***/***/1.ts/"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_sensitive_info(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn sanitize_sensitive_info_masks_bearer_ids_in_paths() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let cases = [
+            ("/api/v1/me/player/sessions/SECRET", "/api/v1/me/player/sessions/***"),
+            ("/api/v1/me/player/sessions/SECRET/heartbeat", "/api/v1/me/player/sessions/***/heartbeat"),
+            ("/api/v1/playlist/player/sessions/SECRET", "/api/v1/playlist/player/sessions/***"),
+            (
+                "/tv/api/v1/playlist/player/sessions/SECRET/heartbeat",
+                "/tv/api/v1/playlist/player/sessions/***/heartbeat",
+            ),
+            ("/api/v1/user/alice/session/SECRET", "/api/v1/user/***/session/***"),
+            ("/api/v1/playlist/resource/SECRET", "/api/v1/playlist/resource/***"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_sensitive_info(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn matched_route_pattern_masks_the_player_session_id() {
+        let cases = [
+            ("/api/v1/me/player/sessions/{id}", "/api/v1/me/player/sessions/SECRET", "/api/v1/me/player/sessions/***"),
+            (
+                "/api/v1/playlist/player/sessions/{id}/heartbeat",
+                "/api/v1/playlist/player/sessions/SECRET/heartbeat",
+                "/api/v1/playlist/player/sessions/***/heartbeat",
+            ),
+            (
+                "/api/v1/user/{username}/session/{session_token}",
+                "/api/v1/user/alice/session/SECRET",
+                "/api/v1/user/***/session/***",
+            ),
+            ("/api/v1/jobs/{lane}/{id}", "/api/v1/jobs/recording/42", "/api/v1/jobs/recording/42"),
+        ];
+        for (pattern, path, expected) in cases {
+            assert_eq!(crate::utils::mask_path_with_route_pattern(path, pattern), expected, "pattern: {pattern}");
+        }
+    }
+
+    #[test]
+    fn sanitize_sensitive_info_masks_unmatched_m3u_stream_and_resource_paths() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let cases = [
+            ("/m3u-stream/u/PASS/1/a/b", "/m3u-stream/***/***/1/a/b"),
+            ("/m3u-stream/live/u/PASS/1/a/b", "/m3u-stream/live/***/***/1/a/b"),
+            ("/m3u-stream/movie/u/PASS/1/a/b", "/m3u-stream/movie/***/***/1/a/b"),
+            ("/m3u-stream/series/u/PASS/1/a/b", "/m3u-stream/series/***/***/1/a/b"),
+            ("/m3u-stream/live/u/PASS", "/m3u-stream/live/***/***"),
+            ("/resource/live/u/PASS/123", "/resource/live/***/***/123"),
+            ("/resource/movie/u/PASS/123", "/resource/movie/***/***/123"),
+            ("/resource/series/u/PASS/123", "/resource/series/***/***/123"),
+            ("/resource/m3u/u/PASS/123", "/resource/m3u/***/***/123"),
+            ("/resource/live/u/PASS", "/resource/live/***/***"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(crate::utils::mask_path_by_routes(input), expected, "mask_path_by_routes: {input}");
+            let output = sanitize_sensitive_info(input);
+            assert_eq!(output, expected, "sanitize_sensitive_info: {input}");
+            assert!(!output.contains("PASS"), "password leaked for {input}: {output}");
         }
     }
 }

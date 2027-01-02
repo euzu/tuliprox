@@ -1257,4 +1257,83 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         }
     }
+
+    #[tokio::test]
+    async fn revoke_endpoints_require_auth_and_user_write_permission_and_index_config_serves_json() {
+        use crate::auth::create_jwt_web_user;
+        use shared::model::{PermissionSet, UserId, WebAuthConfigDto, WebUiConfigDto};
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_dir = dir.path().join("web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(
+            web_dir.join("config.json"),
+            r#"{"api":{"apiUrl":"/api/v1","authUrl":"/auth"},"appLogo":"/logo.png","wsUrl":"/ws"}"#,
+        )
+        .unwrap();
+        let userfile = dir.path().join("user.txt");
+        let groupfile = dir.path().join("groups.txt");
+        std::fs::write(&userfile, "Admin:hash:admin\nViewer:hash:viewer\n").unwrap();
+        std::fs::write(&groupfile, "viewer:config.read\n").unwrap();
+
+        let web_ui = WebUiConfigDto {
+            path: Some("admin".to_string()),
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "web-index-test".into(),
+                secret: "0123456789abcdef0123456789abcdef".into(),
+                userfile: Some(userfile.to_string_lossy().into_owned()),
+                groupfile: Some(groupfile.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut config = Config { web_ui: Some((&web_ui).into()), ..Default::default() };
+        config.api.web_root = web_dir.to_string_lossy().into_owned();
+        let auth = config.web_ui.as_mut().and_then(|ui| ui.auth.as_mut()).unwrap();
+        auth.prepare(dir.path().to_str().unwrap()).unwrap();
+        let viewer_token = create_jwt_web_user(
+            auth,
+            "Viewer",
+            PermissionSet::new(),
+            crate::model::WebAuthConfig::pwd_version_from_hash("hash"),
+            UserId::web("Viewer"),
+        )
+        .unwrap();
+
+        let app_state = create_test_app_state(config);
+        let router = super::index_register_with_path(&web_dir, "admin").with_state(app_state);
+
+        for uri in ["/admin/auth/revoke", "/admin/auth/revoke/Viewer"] {
+            let unauth = router
+                .clone()
+                .oneshot(Request::builder().method("POST").uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{uri} unauthenticated");
+
+            let wrong_perm = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {viewer_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong_perm.status(), StatusCode::FORBIDDEN, "{uri} wrong permission");
+        }
+
+        let cfg_resp =
+            router.oneshot(Request::builder().uri("/admin/config.json").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_bytes = to_bytes(cfg_resp.into_body(), 4096).await.unwrap();
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        assert_eq!(cfg_json["webPath"], "/admin");
+        assert_eq!(cfg_json["api"]["apiUrl"], "/admin/api/v1");
+    }
 }

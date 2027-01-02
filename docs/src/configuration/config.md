@@ -242,6 +242,15 @@ web_ui:
 | `landing_page`                | String | `dashboard` | Set the initial landing page for the webui. Possible values are `dashboard`, `stats`, `streams`, `stream_history`, `users`, `plans`, `config`, `source_editor`, `mappings`, `templates`, `playlist_update`, `playlist_stats`, `playlist_settings`, `playlist_explorer`, `playlist_epg`, `failover_groups`, `recording_library`, `recording_rules`, `plugins`, `metadata_queue`, `logs`, `jobs`, `rbac`, `web_player` |
 | `stream_info`                 | Object | `null`      | Optional visibility controls for fields shown in the active stream display. If omitted, or if all nested `hide_*` flags are `false`, the default dashboard view is unchanged.                                                                                                                                                                                                                                        |
 
+#### Custom playlist and EPG URLs
+
+A playlist or EPG URL typed into the Web UI must use `http` or `https`. Tuliprox refuses loopback, link-local
+(including `169.254.169.254`), unspecified and multicast destinations, for the URL itself and for every redirect hop.
+Private network addresses stay allowed.
+
+With an outgoing proxy (`proxy` or the proxy environment variables) the proxy resolves host names, so Tuliprox cannot
+pin the connection to a checked address. Address literals and `localhost` are still refused in redirects.
+
 ### 2.2 Stream Display Visibility (`stream_info`)
 
 Use this optional block to hide selected fields in the active stream display shown in the dashboard.
@@ -303,6 +312,16 @@ Users with the `ConfigRead` permission get `web_ui.auth.secret` and `reverse_pro
 
 * **File Resolution:** If `userfile` is not defined with an absolute path, Tuliprox automatically looks for it within
   your global `config_dir`. Ensure the process has sufficient read permissions for this directory.
+* **File Permissions:** On Unix, files that Tuliprox writes atomically (`user.txt`, EPG XML, CSV and metadata files
+  among them) are created owner-only (`0600`). An existing file keeps its mode. Widen the mode once if another program
+  has to read such a file.
+* **Origin Policy (CORS):** With `web_ui.auth.enabled: false`, `/api/v1` and `/auth` send no
+  `Access-Control-Allow-Origin` header, so pages of another origin cannot read them, except the token-authenticated
+  player routes (`/api/v1/playlist/webplayer`, `/api/v1/playlist/recording`, `/api/v1/player/stream`). With
+  authentication on, and on the player, M3U, HLS, Subsonic and Stremio endpoints, the header is `*`.
+* **WebSocket Origin Policy:** The Web UI status and log WebSocket endpoints (`/ws` and `/ws/logs`) check the
+  `Origin` header when present and reject cross-origin upgrades whose authority differs from `Host` with `403`.
+  Same-origin browser clients and non-browser clients without an `Origin` header remain allowed.
 * **RBAC (Role-Based Access Control):** This system manages **Web UI access levels** (e.g., Admins vs. Bouquet-Editors)
   by assigning users to specific permission groups defined in `groups.txt`.
 
@@ -426,6 +445,10 @@ startup. The report includes:
 
 The report is intended for diagnostics and verification of effective defaults. Sensitive values are redacted before
 logging.
+
+With `sanitize_sensitive_info: true`, request and URL logging masks credentials and access tokens across all
+registered player, stream, resource, HLS, CVS, Stremio, catch-up, and resolve routes, and web player session ids,
+while leaving non-secret path segments readable.
 
 ### External Log Shipping (`log.syslog`)
 
@@ -1097,7 +1120,9 @@ always human-readable.
 #### Loading Methods
 
 1. **Raw String:** Define the template directly in your `config.yaml` (best for simple one-liners).
-2. **URI:** Reference a local file (`file://...`) or a remote resource (`http://...`).
+2. **URI:** Reference a local file (`file://...`) inside `<config_path>/messaging_templates/` or a remote resource
+   (`http://...`). Local paths or `file://` URLs outside `<config_path>/messaging_templates/` are not loaded from
+   disk and are rendered as literal strings.
 
 > **Note:** If you save your configuration via the **Web UI**, raw template strings are automatically moved to
 > individual files in `/config/messaging_templates/` to keep your main configuration clean.

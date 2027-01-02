@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Security: log sanitization masks credentials and access tokens on all registered credential and token routes
+  (`/resource/...`, `/m3u-stream/...`, `/{username}/{password}/{stream_id}`, `/hls/...`, `/cvs/...`, `/token/...`,
+  `/m3u-catchup/...`, `/provider/resolve/...`, `/stremio/...` and the `/api/v1` token and session routes), also with
+  a trailing slash and on requests that match no route. On Unix, atomically written files (`user.txt`, EPG XML, CSV
+  and metadata files among them) are now created owner-only (`0600`); existing files keep their mode. Messaging
+  templates load local files only from `<config_path>/messaging_templates/`; other paths stay literal text. With Web
+  UI authentication off, `/api/v1` and `/auth` no longer send `Access-Control-Allow-Origin`, except the
+  token-authenticated player routes (`/api/v1/playlist/webplayer`, `/api/v1/playlist/recording`,
+  `/api/v1/player/stream`); player, M3U, HLS, Subsonic and Stremio endpoints keep `*`. `/ws` and `/ws/logs` reject
+  cross-origin WebSocket upgrades (`Origin` authority differing from `Host`) with `403`, while same-origin browsers and
+  non-browser clients without `Origin` stay allowed. Playlist and EPG URLs typed into the Web UI refuse loopback,
+  link-local (including `169.254.169.254`), unspecified and multicast targets, also through redirects; private LAN
+  addresses stay allowed. With an outgoing proxy the proxy resolves host names, so the check cannot pin them. `HEAD` on
+  `/hls/shared/live/.../manifest.m3u8` answers from the published manifest without starting sessions or taking slots
+  (`405` when there is none).
 - Security: empty or invalid `reverse_proxy.rewrite_secret` when `resource_rewrite_disabled: true` now falls back to
   the random per-process encryption secret instead of 16 zero bytes; `web_ui.auth.secret` values that are shorter than
   32 bytes or hold an unresolved `${env:VAR}` reference are replaced at runtime with a random per-process secret and an
