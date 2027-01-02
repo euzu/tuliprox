@@ -572,20 +572,20 @@ async fn change_signal_wakes_waiters_on_pause_and_delete() {
     assert!(woken_version > seen);
 }
 
-async fn bind_title_test_ctx(
+async fn bind_test_ctx_with_input(
     manager: &Arc<MetadataUpdateManager>,
     storage_dir: &str,
-    input_name: &str,
+    input: tuliprox_core::model::ConfigInput,
 ) -> Arc<tuliprox_session::EventManager> {
     use arc_swap::{ArcSwap, ArcSwapOption};
     use shared::model::ConfigPaths;
-    use tuliprox_core::model::{AppConfig, ConfigInput, HttpClients, MaintenanceRegistry, SourcesConfig, UpdateGuard};
+    use tuliprox_core::model::{AppConfig, HttpClients, MaintenanceRegistry, SourcesConfig, UpdateGuard};
     use tuliprox_repository::PlaylistStorageState;
     use tuliprox_session::{
         ActiveProviderManager, ActiveUserManager, ConnectionManager, EventManager, SharedStreamManager,
     };
 
-    let input = Arc::new(ConfigInput { id: 1, name: Arc::from(input_name), enabled: true, ..ConfigInput::default() });
+    let input = Arc::new(input);
     let config = tuliprox_core::model::Config {
         storage_dir: storage_dir.to_string(),
         ..tuliprox_core::model::Config::default()
@@ -657,6 +657,20 @@ async fn bind_title_test_ctx(
         })
         .await;
     event_manager
+}
+
+async fn bind_title_test_ctx(
+    manager: &Arc<MetadataUpdateManager>,
+    storage_dir: &str,
+    input_name: &str,
+) -> Arc<tuliprox_session::EventManager> {
+    let input = tuliprox_core::model::ConfigInput {
+        id: 1,
+        name: Arc::from(input_name),
+        enabled: true,
+        ..tuliprox_core::model::ConfigInput::default()
+    };
+    bind_test_ctx_with_input(manager, storage_dir, input).await
 }
 
 #[tokio::test]
@@ -1836,4 +1850,574 @@ async fn an_idle_worker_ends_only_when_no_task_was_admitted_and_refuses_later_on
         MetadataUpdateManager::submit_task(tx, Arc::clone(&pending), count, "input_a", 4, &generation, task).await;
     assert!(matches!(result, super::super::task_queue::SubmitTaskResult::ChannelClosed));
     assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn run_skips_resolve_exhausted_and_recent_no_change_tasks() {
+    use std::time::Instant;
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let exhausted_task = vod_task(101, ResolveReason::Info.into());
+    let recent_task = vod_task(102, ResolveReason::Info.into());
+    let pending = pending_with(&[(exhausted_task, 1), (recent_task, 2)]);
+    let pending_count = Arc::new(AtomicUsize::new(2));
+    let mut worker = create_test_worker("input_skip", tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+
+    worker.metadata_retry_loaded = true;
+    worker.last_retry_state_prune_at_ts = Some(chrono::Utc::now().timestamp());
+    worker.resolve_exhausted.insert(TaskKey::Vod(101), chrono::Utc::now().timestamp());
+    worker.scheduled_requeues.insert(TaskKey::Vod(101), chrono::Utc::now().timestamp() + 60);
+    worker.recently_completed_no_change.insert(TaskKey::Vod(102), (Instant::now(), ResolveReason::Info.into()));
+
+    tx.try_send(TaskKey::Vod(101)).expect("send exhausted");
+    tx.try_send(TaskKey::Vod(102)).expect("send recent");
+
+    let handle = tokio::spawn(worker.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("tasks should be skipped");
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+
+    assert!(pending.is_empty());
+    assert_eq!(pending_count.load(Ordering::Relaxed), 0);
+    assert!(!scheduled_requeues.contains_key(&TaskKey::Vod(101)));
+}
+
+fn assert_retry_state_eq(actual: Option<&RetryState>, expected: Option<&RetryState>, context: &str) {
+    type RetryStateTuple<'a> = (u8, i64, Option<i64>, Option<&'a str>, Option<u64>, Option<i64>);
+    fn as_tuple(state: &RetryState) -> RetryStateTuple<'_> {
+        (
+            state.attempts,
+            state.next_allowed_at_ts,
+            state.cooldown_until_ts,
+            state.last_error.as_deref(),
+            state.source_last_modified,
+            state.ignored_until_ts,
+        )
+    }
+    assert_eq!(actual.map(as_tuple), expected.map(as_tuple), "{context}");
+}
+
+fn assert_task_retry_eq(actual: Option<&TaskRetryState>, expected: Option<&TaskRetryState>, context: &str) {
+    match (actual, expected) {
+        (None, None) => {}
+        (Some(a), Some(e)) => {
+            assert_retry_state_eq(a.resolve.as_ref(), e.resolve.as_ref(), context);
+            assert_retry_state_eq(a.probe.as_ref(), e.probe.as_ref(), context);
+            assert_retry_state_eq(a.tmdb.as_ref(), e.tmdb.as_ref(), context);
+            assert_eq!(a.updated_at_ts, e.updated_at_ts, "{context}");
+        }
+        _ => panic!("{context}: actual present={}, expected present={}", actual.is_some(), expected.is_some()),
+    }
+}
+
+#[tokio::test]
+async fn run_handles_tmdb_unchanged_and_cooldown_branches() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let tmdb_only_unchanged = UpdateTask::ResolveVod {
+        id: ProviderIdType::Id(201),
+        reason: ResolveReason::Tmdb.into(),
+        delay: 0,
+        source_last_modified: Some(555),
+    };
+    let mixed_unchanged = UpdateTask::ResolveVod {
+        id: ProviderIdType::Id(202),
+        reason: ResolveReason::Tmdb | ResolveReason::Probe,
+        delay: 0,
+        source_last_modified: Some(777),
+    };
+    let tmdb_cooldown_active = UpdateTask::ResolveVod {
+        id: ProviderIdType::Id(203),
+        reason: ResolveReason::Tmdb.into(),
+        delay: 0,
+        source_last_modified: Some(999),
+    };
+    let tmdb_cooldown_expired = UpdateTask::ResolveVod {
+        id: ProviderIdType::Id(204),
+        reason: ResolveReason::Tmdb.into(),
+        delay: 0,
+        source_last_modified: None,
+    };
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(16);
+    let pending = pending_with(&[
+        (tmdb_only_unchanged, 1),
+        (mixed_unchanged, 1),
+        (tmdb_cooldown_active, 1),
+        (tmdb_cooldown_expired, 1),
+    ]);
+    let pending_count = Arc::new(AtomicUsize::new(4));
+    let mut worker =
+        create_test_worker("input_tmdb_run", tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+    worker.metadata_retry_loaded = true;
+    worker.metadata_retry_state_path = Some(path.clone());
+    worker.last_retry_state_prune_at_ts = Some(now_ts);
+
+    let tmdb_entry = |cooldown_until_ts, source_last_modified| TaskRetryState {
+        resolve: None,
+        probe: None,
+        tmdb: Some(RetryState {
+            attempts: 0,
+            next_allowed_at_ts: cooldown_until_ts,
+            cooldown_until_ts: Some(cooldown_until_ts),
+            last_error: Some("no match".to_string()),
+            source_last_modified,
+            ignored_until_ts: None,
+        }),
+        updated_at_ts: now_ts,
+    };
+
+    let state_201 = tmdb_entry(now_ts + 3600, Some(555));
+    let state_202 = tmdb_entry(now_ts + 3600, Some(777));
+    let state_203 = tmdb_entry(now_ts + 3600, Some(111));
+    let state_204 = tmdb_entry(now_ts - 60, Some(222));
+
+    for (id, state) in [(201, &state_201), (202, &state_202), (203, &state_203), (204, &state_204)] {
+        let key = TaskKey::Vod(id);
+        worker.retry_states.insert(key.clone(), state.clone());
+        persist_metadata_retry_state_to_disk(&path, &key, Some(state)).expect("seed retry state on disk");
+    }
+    worker.tmdb_source_markers.insert(ScopedTaskKey::new(Arc::from("input_tmdb_run"), TaskKey::Vod(204)), 222);
+
+    for id in [201, 202, 203, 204] {
+        tx.try_send(TaskKey::Vod(id)).expect("send tmdb task");
+    }
+
+    let handle = tokio::spawn(worker.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pending.contains_key(&TaskKey::Vod(201))
+            || pending.contains_key(&TaskKey::Vod(203))
+            || !scheduled_requeues.contains_key(&TaskKey::Vod(202))
+            || !scheduled_requeues.contains_key(&TaskKey::Vod(204))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all tmdb tasks processed or skipped");
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("retry state loads");
+    assert_task_retry_eq(loaded.get(&TaskKey::Vod(201)), Some(&state_201), "201 skipped state unchanged");
+    assert_task_retry_eq(loaded.get(&TaskKey::Vod(203)), Some(&state_203), "203 active cooldown unchanged");
+
+    let mixed_state = loaded.get(&TaskKey::Vod(202)).expect("mixed task executed stripped probe");
+    assert_retry_state_eq(mixed_state.tmdb.as_ref(), state_202.tmdb.as_ref(), "mixed task preserved active tmdb state");
+    assert_eq!(mixed_state.probe.as_ref().map(|s| s.attempts), Some(1), "tmdb was stripped leaving Probe domain");
+    assert!(mixed_state.resolve.is_none(), "resolve domain must not be recorded");
+
+    let expired_state = loaded.get(&TaskKey::Vod(204)).expect("expired tmdb cooldown cleared and executed");
+    assert!(expired_state.tmdb.is_none(), "expired tmdb cooldown was cleared before execution");
+    assert_eq!(
+        expired_state.resolve.as_ref().map(|s| s.attempts),
+        Some(1),
+        "task executed in resolve domain after clearing expired tmdb"
+    );
+}
+
+#[tokio::test]
+async fn run_respects_active_cooldown_and_defers_retry_backoff() {
+    let now_ts = chrono::Utc::now().timestamp();
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let cooldown_task = vod_task(301, ResolveReason::Info.into());
+    let backoff_task = vod_task(302, ResolveReason::Info.into());
+    let pending = pending_with(&[(cooldown_task, 1), (backoff_task, 1)]);
+    let pending_count = Arc::new(AtomicUsize::new(2));
+    let mut worker =
+        create_test_worker("input_backoff", tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+    worker.metadata_retry_loaded = true;
+    worker.last_retry_state_prune_at_ts = Some(now_ts);
+
+    worker.retry_states.insert(
+        TaskKey::Vod(301),
+        TaskRetryState {
+            resolve: Some(RetryState {
+                attempts: 4,
+                next_allowed_at_ts: now_ts + 3600,
+                cooldown_until_ts: Some(now_ts + 3600),
+                last_error: Some("cooldown".to_string()),
+                source_last_modified: None,
+                ignored_until_ts: None,
+            }),
+            probe: None,
+            tmdb: None,
+            updated_at_ts: now_ts,
+        },
+    );
+    worker.scheduled_requeues.insert(TaskKey::Vod(301), now_ts + 30);
+
+    let defer_until_ts = now_ts + 120;
+    worker.retry_states.insert(
+        TaskKey::Vod(302),
+        TaskRetryState {
+            resolve: Some(RetryState {
+                attempts: 1,
+                next_allowed_at_ts: defer_until_ts,
+                cooldown_until_ts: None,
+                last_error: Some("retry".to_string()),
+                source_last_modified: None,
+                ignored_until_ts: None,
+            }),
+            probe: None,
+            tmdb: None,
+            updated_at_ts: now_ts,
+        },
+    );
+
+    tx.try_send(TaskKey::Vod(301)).expect("send cooldown");
+    tx.try_send(TaskKey::Vod(302)).expect("send backoff");
+
+    let handle = tokio::spawn(worker.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pending.contains_key(&TaskKey::Vod(301)) || !scheduled_requeues.contains_key(&TaskKey::Vod(302)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cooldown skipped and backoff deferred");
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+
+    assert!(!pending.contains_key(&TaskKey::Vod(301)), "cooldown task removed");
+    assert!(!scheduled_requeues.contains_key(&TaskKey::Vod(301)));
+    assert!(pending.contains_key(&TaskKey::Vod(302)), "backoff task stays pending");
+    assert_eq!(scheduled_requeues.get(&TaskKey::Vod(302)).map(|e| *e), Some(defer_until_ts));
+}
+
+#[tokio::test]
+async fn run_transient_error_releases_db_handles_and_schedules_requeue() {
+    let dir = tempdir().expect("tempdir");
+    let storage_dir = dir.path().display().to_string();
+    let input = "input_transient";
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let events = bind_title_test_ctx(&manager, &storage_dir, input).await;
+    let mut event_rx = events.get_event_channel();
+    let bound_ctx = manager.ctx.lock().await.clone().expect("bound ctx");
+
+    // Hold playlist lock so process_task_static returns TASK_ERR_UPDATE_IN_PROGRESS.
+    let playlist_permit = bound_ctx.update_guard.acquire_playlist_lock().await.expect("playlist lock");
+
+    let db_path = dir.path().join("dummy.db");
+    tuliprox_repository::BPlusTree::<u32, XtreamPlaylistItem>::new().store(&db_path).expect("store dummy db");
+    let locks = tuliprox_core::utils::FileLockManager::default();
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let task = vod_task(401, ResolveReason::Info.into());
+    let pending = pending_with(&[(task, 1)]);
+    let mut worker = create_test_worker(input, tx.clone(), rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(1)));
+    worker.bound_ctx = Some(bound_ctx);
+    worker.metadata_retry_loaded = true;
+    worker.last_retry_state_prune_at_ts = Some(chrono::Utc::now().timestamp());
+    worker.db_handles.insert(
+        XtreamCluster::Video,
+        super::super::publication::DbHandle {
+            _guard: locks.read_lock(&db_path).await,
+            query: Arc::new(parking_lot::Mutex::new(
+                tuliprox_repository::BPlusTreeQuery::try_new(&db_path).expect("open db"),
+            )),
+        },
+    );
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+
+    tx.try_send(TaskKey::Vod(401)).expect("send transient task");
+    let handle = tokio::spawn(worker.run());
+
+    let started = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("started event")
+        .expect("event channel");
+    assert_eq!(started, shared::model::EventMessage::InputMetadataUpdatesStarted(Arc::from(input)));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !scheduled_requeues.contains_key(&TaskKey::Vod(401)) || locks.try_write_lock(&db_path).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("transient error scheduled requeue and released db_handles");
+
+    drop(playlist_permit);
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+    assert!(pending.contains_key(&TaskKey::Vod(401)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_exhausts_retries_and_emits_cycle_started_and_failed_events() {
+    let dir = tempdir().expect("tempdir");
+    let storage_dir = dir.path().display().to_string();
+    let input = "input_exhaust";
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let events = bind_title_test_ctx(&manager, &storage_dir, input).await;
+    let mut event_rx = events.get_event_channel();
+    let bound_ctx = manager.ctx.lock().await.clone().expect("bound ctx");
+    let settings = MetadataUpdateRuntimeSettings::from_ctx(Some(&bound_ctx));
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let task = vod_task(501, ResolveReason::Info.into());
+    let pending = pending_with(&[(task, 1)]);
+    let pending_count = Arc::new(AtomicUsize::new(1));
+    let mut worker = create_test_worker(input, tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    worker.bound_ctx = Some(bound_ctx);
+    worker.metadata_retry_loaded = true;
+    worker.last_retry_state_prune_at_ts = Some(now_ts);
+    // Pre-seed attempts to max_attempts_resolve - 1 so one failure exhausts retries.
+    worker.retry_states.insert(
+        TaskKey::Vod(501),
+        TaskRetryState {
+            resolve: Some(RetryState {
+                attempts: settings.max_attempts_resolve.saturating_sub(1),
+                next_allowed_at_ts: 0,
+                cooldown_until_ts: None,
+                last_error: None,
+                source_last_modified: None,
+                ignored_until_ts: None,
+            }),
+            probe: None,
+            tmdb: None,
+            updated_at_ts: now_ts,
+        },
+    );
+
+    tx.try_send(TaskKey::Vod(501)).expect("send failing task");
+    let handle = tokio::spawn(worker.run());
+
+    let started = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("started event")
+        .expect("event channel");
+    assert_eq!(started, shared::model::EventMessage::InputMetadataUpdatesStarted(Arc::from(input)));
+
+    let failed = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("failed event")
+        .expect("event channel");
+    match failed {
+        shared::model::EventMessage::InputMetadataUpdatesFailed(info) => {
+            assert_eq!(info.input.as_ref(), input);
+            assert_eq!(info.failed_tasks, 1);
+            assert!(!info.had_changes);
+            assert_eq!(info.last_error.as_deref(), Some("Failed to build info URL"));
+        }
+        other => panic!("expected InputMetadataUpdatesFailed, got {other:?}"),
+    }
+
+    // Advance past idle timeout so worker exits cleanly.
+    tokio::time::advance(Duration::from_secs(settings.worker_idle_timeout_secs + 5)).await;
+    handle.await.expect("worker run completes");
+    assert!(pending.is_empty());
+}
+
+fn expired_retry_state(now_ts: i64, reason: &str) -> RetryState {
+    RetryState {
+        attempts: 3,
+        next_allowed_at_ts: now_ts - 60,
+        cooldown_until_ts: Some(now_ts - 60),
+        last_error: Some(reason.to_string()),
+        source_last_modified: None,
+        ignored_until_ts: None,
+    }
+}
+
+#[tokio::test]
+async fn run_persists_cleared_cooldown_after_no_change_and_transient_error() {
+    let dir = tempdir().expect("tempdir");
+    let storage_dir = dir.path().display().to_string();
+    let db_path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+
+    // 1. Expired resolve cooldown clears before SkipVod NoChange success.
+    let input_ok = "input_clear_nochange";
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let _events = bind_test_ctx_with_input(
+        &manager,
+        &storage_dir,
+        tuliprox_core::model::ConfigInput {
+            id: 1,
+            name: Arc::from(input_ok),
+            enabled: true,
+            options: Some(tuliprox_core::model::ConfigInputOptions {
+                flags: tuliprox_core::model::ConfigInputFlags::SkipVod.into(),
+                ..tuliprox_core::model::ConfigInputOptions::defaults().clone()
+            }),
+            ..tuliprox_core::model::ConfigInput::default()
+        },
+    )
+    .await;
+    let bound_ok = manager.ctx.lock().await.clone().expect("bound ctx");
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let pending = pending_with(&[(vod_task(601, ResolveReason::Info.into()), 1)]);
+    let mut worker = create_test_worker(input_ok, tx.clone(), rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(1)));
+    let cancel_token = worker.cancel_token.clone();
+    worker.bound_ctx = Some(bound_ok);
+    worker.metadata_retry_loaded = true;
+    worker.metadata_retry_state_path = Some(db_path.clone());
+    worker.last_retry_state_prune_at_ts = Some(now_ts);
+    let state_601 = TaskRetryState {
+        resolve: Some(expired_retry_state(now_ts, "no metadata")),
+        probe: None,
+        tmdb: None,
+        updated_at_ts: now_ts,
+    };
+    worker.retry_states.insert(TaskKey::Vod(601), state_601.clone());
+    persist_metadata_retry_state_to_disk(&db_path, &TaskKey::Vod(601), Some(&state_601)).expect("seed 601");
+    tx.try_send(TaskKey::Vod(601)).expect("send 601");
+    let handle = tokio::spawn(worker.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("601 finished");
+    cancel_token.cancel();
+    handle.await.expect("worker stopped");
+    let loaded = load_metadata_retry_states_from_disk(&db_path).expect("load db");
+    assert!(!loaded.contains_key(&TaskKey::Vod(601)), "cleared resolve cooldown must not remain on disk");
+
+    // 2. Expired resolve cooldown clears before transient error defers task.
+    let input_err = "input_clear_transient";
+    let manager_err = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let _events_err = bind_title_test_ctx(&manager_err, &storage_dir, input_err).await;
+    let bound_err = manager_err.ctx.lock().await.clone().expect("bound err ctx");
+    let _permit = bound_err.update_guard.acquire_playlist_lock().await.expect("playlist lock");
+    let (tx2, rx2) = mpsc::channel::<TaskKey>(8);
+    let pending2 = pending_with(&[(vod_task(602, ResolveReason::Info.into()), 1)]);
+    let mut worker2 =
+        create_test_worker(input_err, tx2.clone(), rx2, Arc::clone(&pending2), Arc::new(AtomicUsize::new(1)));
+    let requeues2 = Arc::clone(&worker2.scheduled_requeues);
+    let cancel2 = worker2.cancel_token.clone();
+    worker2.bound_ctx = Some(bound_err);
+    worker2.metadata_retry_loaded = true;
+    worker2.metadata_retry_state_path = Some(db_path.clone());
+    worker2.last_retry_state_prune_at_ts = Some(now_ts);
+    let state_602 = TaskRetryState {
+        resolve: Some(expired_retry_state(now_ts, "no metadata")),
+        probe: None,
+        tmdb: None,
+        updated_at_ts: now_ts,
+    };
+    worker2.retry_states.insert(TaskKey::Vod(602), state_602.clone());
+    persist_metadata_retry_state_to_disk(&db_path, &TaskKey::Vod(602), Some(&state_602)).expect("seed 602");
+    tx2.try_send(TaskKey::Vod(602)).expect("send 602");
+    let handle2 = tokio::spawn(worker2.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !requeues2.contains_key(&TaskKey::Vod(602)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("602 deferred on transient error");
+    cancel2.cancel();
+    handle2.await.expect("worker2 stopped");
+    let loaded2 = load_metadata_retry_states_from_disk(&db_path).expect("load db 2");
+    assert!(!loaded2.contains_key(&TaskKey::Vod(602)), "cleared resolve cooldown must be deleted on transient error");
+}
+
+#[tokio::test]
+async fn run_persists_cleared_tmdb_state_before_defer_skip_and_live_ignore() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+    let input = "input_clear_defer";
+
+    let task_701 = vod_task(701, ResolveReason::Info | ResolveReason::Tmdb);
+    let task_702 = vod_task(702, ResolveReason::Info | ResolveReason::Tmdb);
+    let task_703 = vod_task(703, ResolveReason::Info | ResolveReason::Tmdb);
+    let (tx, rx) = mpsc::channel::<TaskKey>(16);
+    let pending = pending_with(&[(task_701, 1), (task_702, 1), (task_703, 1)]);
+    let mut worker = create_test_worker(input, tx.clone(), rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(3)));
+    let requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+    worker.metadata_retry_loaded = true;
+    worker.metadata_retry_state_path = Some(db_path.clone());
+    worker.last_retry_state_prune_at_ts = Some(now_ts);
+
+    let expired_tmdb = expired_retry_state(now_ts, "no match");
+    let state_701 =
+        TaskRetryState { resolve: None, probe: None, tmdb: Some(expired_tmdb.clone()), updated_at_ts: now_ts };
+    let resolve_backoff = RetryState {
+        attempts: 1,
+        next_allowed_at_ts: now_ts + 120,
+        cooldown_until_ts: None,
+        last_error: Some("retry".to_string()),
+        source_last_modified: None,
+        ignored_until_ts: None,
+    };
+    let state_702 = TaskRetryState {
+        resolve: Some(resolve_backoff.clone()),
+        probe: None,
+        tmdb: Some(expired_tmdb.clone()),
+        updated_at_ts: now_ts,
+    };
+    let resolve_ignored = RetryState {
+        attempts: 1,
+        next_allowed_at_ts: now_ts + 3600,
+        cooldown_until_ts: None,
+        last_error: None,
+        source_last_modified: None,
+        ignored_until_ts: Some(now_ts + 3600),
+    };
+    let state_703 = TaskRetryState {
+        resolve: Some(resolve_ignored.clone()),
+        probe: None,
+        tmdb: Some(expired_tmdb),
+        updated_at_ts: now_ts,
+    };
+
+    for (id, state) in [(701, &state_701), (702, &state_702), (703, &state_703)] {
+        let key = TaskKey::Vod(id);
+        worker.retry_states.insert(key.clone(), state.clone());
+        persist_metadata_retry_state_to_disk(&db_path, &key, Some(state)).expect("seed state on disk");
+    }
+    worker
+        .enqueue_suppressions
+        .insert((ScopedTaskKey::new(Arc::from(input), TaskKey::Vod(701)), RetryDomain::Resolve), now_ts + 3600);
+
+    for id in [701, 702, 703] {
+        tx.try_send(TaskKey::Vod(id)).expect("send task");
+    }
+
+    let handle = tokio::spawn(worker.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pending.contains_key(&TaskKey::Vod(701))
+            || pending.contains_key(&TaskKey::Vod(703))
+            || !requeues.contains_key(&TaskKey::Vod(702))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live-ignore, backoff defer, and persisted ignore handled");
+    cancel_token.cancel();
+    handle.await.expect("worker stopped");
+
+    let loaded = load_metadata_retry_states_from_disk(&db_path).expect("load db");
+    let expected_701_resolve = RetryState { ignored_until_ts: Some(now_ts + 3600), ..RetryState::new() };
+    let loaded_701 = loaded.get(&TaskKey::Vod(701)).expect("701 live ignore persisted on disk");
+    assert!(loaded_701.tmdb.is_none(), "expired tmdb must clear on live-ignore skip");
+    assert_retry_state_eq(loaded_701.resolve.as_ref(), Some(&expected_701_resolve), "701 live ignore persisted");
+    let loaded_702 = loaded.get(&TaskKey::Vod(702)).expect("702 backoff state stays on disk");
+    assert!(loaded_702.tmdb.is_none(), "expired tmdb must clear on retry backoff defer");
+    assert_retry_state_eq(loaded_702.resolve.as_ref(), Some(&resolve_backoff), "702 resolve backoff preserved");
+    let loaded_703 = loaded.get(&TaskKey::Vod(703)).expect("703 persisted ignore stays on disk");
+    assert!(loaded_703.tmdb.is_none(), "expired tmdb must clear on persisted ignore skip");
+    assert_retry_state_eq(loaded_703.resolve.as_ref(), Some(&resolve_ignored), "703 resolve ignore preserved");
 }
