@@ -1027,10 +1027,15 @@ async fn xtream_player_api_resource(
     resource_req: ApiStreamRequest<'_>,
 ) -> impl IntoResponse {
     let auth_status = app_state.app_config.get_auth_error_status();
-    let Some((user, target)) =
-        get_user_target_by_credentials(resource_req.username, resource_req.password, api_req, app_state)
-    else {
-        return auth_status.into_response();
+    let (user, target) = match get_user_target_by_credentials(
+        fingerprint,
+        resource_req.username,
+        resource_req.password,
+        api_req,
+        app_state,
+    ) {
+        Ok(found) => found,
+        Err(e) => return e.into_player_response(auth_status),
     };
     let user = match app_state.check_permission_and_network_access(&user, fingerprint) {
         Ok(user) => user,
@@ -1074,7 +1079,7 @@ async fn xtream_player_api_resource(
                             provider_id: pli.get_provider_id(),
                             virtual_id: pli.virtual_id.get(),
                             username: &user.username,
-                            client_ip: &fingerprint.client_ip,
+                            client_ip: &fingerprint.trusted_addr().to_string(),
                         };
                         resource_redirect_or_proxy(
                             app_state,
@@ -2062,8 +2067,9 @@ async fn xtream_player_api_inner(
 ) -> impl IntoResponse + Send {
     api_req.log_sanitized("xtream_player_api");
     let auth_status = app_state.app_config.get_auth_error_status();
-    let Some((user, target)) = get_user_target(&api_req, app_state) else {
-        return auth_status.into_response();
+    let (user, target) = match get_user_target(fingerprint, &api_req, app_state) {
+        Ok(found) => found,
+        Err(e) => return e.into_player_response(auth_status),
     };
     let user = match app_state.check_network_access(&user, fingerprint) {
         Ok(user) => user,
@@ -2103,7 +2109,7 @@ async fn xtream_player_api_inner(
                     &target,
                     api_req.series_id.trim(),
                     XtreamCluster::Series,
-                    &fingerprint.client_ip
+                    &fingerprint.trusted_addr().to_string()
                 )
                 .await
             );
@@ -2120,7 +2126,7 @@ async fn xtream_player_api_inner(
                     &target,
                     api_req.vod_id.trim(),
                     XtreamCluster::Video,
-                    &fingerprint.client_ip,
+                    &fingerprint.trusted_addr().to_string(),
                 )
                 .await
             );
@@ -2132,7 +2138,7 @@ async fn xtream_player_api_inner(
                 &target,
                 api_req.stream_id.trim(),
                 api_req.get_limit(),
-                &fingerprint.client_ip,
+                &fingerprint.trusted_addr().to_string(),
             )
             .await
             .into_response();

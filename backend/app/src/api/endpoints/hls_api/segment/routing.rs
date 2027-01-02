@@ -12,7 +12,7 @@ use crate::{
         api_utils::{
             create_api_proxy_user, create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity,
             create_recording_proxy_user, create_session_fingerprint_with_identity, force_hls_resource_response,
-            get_hls_session_ttl_secs, input_for_user, local_stream_response, try_option_bad_request,
+            get_hls_session_ttl_secs, input_for_user, local_stream_response, throttled_lookup, try_option_bad_request,
         },
         model::{AppState, CustomVideoStreamType},
     },
@@ -250,9 +250,13 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
         };
         (Arc::new(internal_user), target)
     } else {
-        let Some((user, target)) = app_state.app_config.get_target_for_user(&params.username, &params.password) else {
+        let found = throttled_lookup(&app_state, &fingerprint, &params.username, &params.password, || {
+            app_state.app_config.get_target_for_user(&params.username, &params.password)
+        });
+        let (user, target) = match found {
+            Ok(found) => found,
             // Credential failure is an auth error, not a malformed request
-            return app_state.app_config.get_auth_error_status().into_response();
+            Err(e) => return e.into_player_response(app_state.app_config.get_auth_error_status()),
         };
         if target.id != params.target_id {
             return axum::http::StatusCode::BAD_REQUEST.into_response();

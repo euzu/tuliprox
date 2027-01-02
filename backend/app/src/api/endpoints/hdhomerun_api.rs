@@ -1,9 +1,9 @@
 use crate::{
     api::{
-        api_utils::{coalesce_byte_stream, internal_server_error, try_unwrap_body},
+        api_utils::{coalesce_byte_stream, internal_server_error, throttled_lookup, try_unwrap_body},
         model::{AppState, HdHomerunAppState},
     },
-    auth::{AuthBasic, Fingerprint},
+    auth::{constant_time_eq, AuthBasic, Fingerprint},
     model::{AppConfig, ConfigInputFlags, ConfigTarget, ProxyUserCredentials},
     processing::parser::xtream::get_xtream_url,
     repository::{
@@ -500,9 +500,12 @@ fn authorize_device_user(
         return Err(Box::new(axum::http::StatusCode::NOT_FOUND.into_response()));
     };
     if let Some((username, password)) = basic_auth {
-        if *username != credentials.username || *password != credentials.password {
-            return Err(Box::new(axum::http::StatusCode::UNAUTHORIZED.into_response()));
-        }
+        throttled_lookup(&app_state.app_state, fingerprint, username, password, || {
+            let username_matches = constant_time_eq(username.as_bytes(), credentials.username.as_bytes());
+            let password_matches = constant_time_eq(password.as_bytes(), credentials.password.as_bytes());
+            (username_matches && password_matches).then_some(())
+        })
+        .map_err(|err| Box::new(err.into_player_response(axum::http::StatusCode::UNAUTHORIZED)))?;
     }
     let credentials = app_state
         .app_state
@@ -1194,6 +1197,38 @@ mod tests {
             let resp = hdhr_api_register(true).with_state(Arc::clone(&state)).oneshot(make_request(uri)).await.unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
         }
+    }
+
+    async fn lineup_status(
+        state: &Arc<HdHomerunAppState>,
+        peer: [u8; 4],
+        credentials: &str,
+    ) -> axum::response::Response {
+        use base64::Engine;
+        let basic = base64::engine::general_purpose::STANDARD.encode(credentials);
+        let mut req = Request::builder()
+            .uri("/lineup.json")
+            .header(header::AUTHORIZATION, format!("Basic {basic}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((peer, 1234))));
+        hdhr_api_register(true).with_state(Arc::clone(state)).oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_basic_auth_is_throttled_per_client_address() {
+        let (_temp, state) = m3u_device(vec![m3u_item(1, "VOX", Some("vox.de"))]).await;
+        let attacker = [198, 51, 100, 7];
+        for attempt in 1..=4 {
+            let resp = lineup_status(&state, attacker, &format!("hdhr:wrong{attempt}")).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+        let blocked = lineup_status(&state, attacker, "hdhr:secret").await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked.headers()[header::RETRY_AFTER], "1");
+
+        let other = lineup_status(&state, [203, 0, 113, 8], "hdhr:secret").await;
+        assert_eq!(other.status(), StatusCode::OK);
     }
 
     #[tokio::test]

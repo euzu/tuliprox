@@ -151,7 +151,7 @@ fn m3u_api_with_auth(
     app_state: &Arc<AppState>,
     api_req: &UserApiRequest,
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
-    let (user, target) = get_user_target(api_req, app_state).ok_or(ApiUserAuthError::AuthFailed)?;
+    let (user, target) = get_user_target(fingerprint, api_req, app_state)?;
     let user = app_state.check_network_access(&user, fingerprint)?;
     Ok((user, target))
 }
@@ -164,8 +164,8 @@ fn m3u_api_stream_network_auth(
     api_req: &UserApiRequest,
     stream_req: &ApiStreamRequest<'_>,
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
-    let (user, target) = get_user_target_by_credentials(stream_req.username, stream_req.password, api_req, app_state)
-        .ok_or(ApiUserAuthError::AuthFailed)?;
+    let (user, target) =
+        get_user_target_by_credentials(fingerprint, stream_req.username, stream_req.password, api_req, app_state)?;
     let user = app_state.check_network_access(&user, fingerprint)?;
     Ok((user, target))
 }
@@ -814,7 +814,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         stream_ext: effective_stream_ext,
         req_context: context,
         action_path: "", // TODO is there timeshift or something like that ?
-        client_ip: &fingerprint.client_ip,
+        client_ip: &fingerprint.trusted_addr().to_string(),
         provider_allocation_id,
     };
 
@@ -1715,8 +1715,7 @@ fn m3u_api_resource_auth(
     username: &str,
     password: &str,
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
-    let (user, target) =
-        get_user_target_by_credentials(username, password, api_req, app_state).ok_or(ApiUserAuthError::AuthFailed)?;
+    let (user, target) = get_user_target_by_credentials(fingerprint, username, password, api_req, app_state)?;
     let ctx = app_state.resolve_api_user_context(&user, target, fingerprint.clone())?;
     Ok((ctx.user, ctx.target))
 }
@@ -1780,7 +1779,7 @@ async fn m3u_api_resource(
                             provider_id: m3u_item.get_provider_id(),
                             virtual_id: m3u_item.virtual_id.get(),
                             username: &user.username,
-                            client_ip: &fingerprint.client_ip,
+                            client_ip: &fingerprint.trusted_addr().to_string(),
                         };
                         resource_redirect_or_proxy(
                             &app_state,

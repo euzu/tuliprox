@@ -11,6 +11,7 @@ mod maintenance;
 mod media_server_stream;
 mod network_access;
 mod per_input_proxy;
+mod player_access;
 mod provider_leases;
 mod provider_urls;
 mod resource_proxy;

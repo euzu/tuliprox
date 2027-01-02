@@ -91,9 +91,10 @@ node -e "console.log(require('crypto').randomBytes(16).toString('hex').toUpperCa
 ## Trusted Proxies (`trusted_proxies`)
 
 Some checks trust the client address a request reports: per-user `network_access` rules (including the
-GeoIP country check), `proxy_by_network`, the sign-in throttle, the request rate limiter (`rate_limit`), and the audit
-log. A client must not be able to name its own address with `X-Forwarded-For` or `X-Real-IP`, so those headers only
-count from a peer that is a trusted proxy:
+GeoIP country check), `proxy_by_network`, the [failed sign-in throttle](./api-proxy.md#failed-sign-ins), signed
+redirects with `bind_client_ip`, the request rate limiter (`rate_limit`), and the audit log. A client must not be able
+to name its own address with `X-Forwarded-For` or `X-Real-IP`, so those headers only count from a peer that is a
+trusted proxy:
 
 * Without this setting, a peer is a trusted proxy when its address is local: loopback, private, or
   link-local.
@@ -111,11 +112,13 @@ How the client is found behind a trusted proxy:
   before it, it can be a second proxy or an invented chain, so the client is unknown.
 * If `X-Real-IP` and `X-Forwarded-For` name different clients, the client is unknown. An `X-Real-IP` with the
   address of a listed proxy is ignored. If there is no `X-Forwarded-For` either, the client is unknown.
+* A header value that is not readable or not an address is not skipped: where it would name the client, the client
+  is unknown.
 * IPv4-mapped IPv6 addresses count as their IPv4 address.
 
 For an unknown client `network_access` denies the request, no `proxy_by_network` rule matches, and the
-sign-in throttle and `rate_limit` use the address of the proxy. Tuliprox logs a warning, at most once per proxy per
-hour.
+sign-in throttle, `bind_client_ip` and `rate_limit` use the address of the proxy. Tuliprox logs a warning, at most
+once per proxy per hour.
 
 The proxy must set `X-Real-IP` itself or append the address it saw to `X-Forwarded-For`. A proxy that passes
 the headers of the client on unchanged lets the client choose its address, and a proxy that sends no headers

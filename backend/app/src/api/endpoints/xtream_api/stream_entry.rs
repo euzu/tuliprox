@@ -118,10 +118,14 @@ fn resolve_stream_entry_user(
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>, axum::http::StatusCode), Box<axum::response::Response>> {
     let auth_status = req.app_state.app_config.get_auth_error_status();
     let (user, target) = match &req.user_target {
-        None => {
-            get_user_target_by_credentials(req.stream_req.username, req.stream_req.password, req.api_req, req.app_state)
-                .ok_or_else(|| Box::new(auth_status.into_response()))?
-        }
+        None => get_user_target_by_credentials(
+            req.fingerprint,
+            req.stream_req.username,
+            req.stream_req.password,
+            req.api_req,
+            req.app_state,
+        )
+        .map_err(|err| Box::new(err.into_player_response(auth_status)))?,
         Some((user, target)) => (Arc::clone(user), Arc::clone(target)),
     };
     // Network access check only - permission check is done later with full stream info
@@ -1212,7 +1216,7 @@ async fn serve_candidate_playback(
         stream_ext: session.stream_ext(),
         req_context: work.stream_req.context,
         action_path: work.action_path(),
-        client_ip: &req.fingerprint.client_ip,
+        client_ip: &req.fingerprint.trusted_addr().to_string(),
         provider_allocation_id: None,
     };
     if let Some(response) = redirect_response(req.app_state, &redirect_params).await {

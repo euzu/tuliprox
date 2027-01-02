@@ -1,6 +1,6 @@
 use crate::{
     api::{
-        api_utils::create_api_proxy_user,
+        api_utils::{create_api_proxy_user, throttled_lookup},
         endpoints::hls_api::{
             build_virtual_hls_entry_path, hls_panel_provisioning_poll_manifest_response,
             resolve_hls_virtual_source_for_target,
@@ -55,15 +55,25 @@ struct CvsApiResponseContext<'a> {
     app_state: &'a Arc<AppState>,
 }
 
+fn cvs_credential_lookup(
+    app_state: &Arc<AppState>,
+    fingerprint: &Fingerprint,
+    username: &str,
+    password: &str,
+) -> Result<CvsUserContext, Box<Response>> {
+    throttled_lookup(app_state, fingerprint, username, password, || {
+        app_state.app_config.get_target_for_user(username, password)
+    })
+    .map_err(|err| Box::new(err.into_player_response(app_state.app_config.get_auth_error_status())))
+}
+
 fn resolve_cvs_user_context(
     app_state: &Arc<AppState>,
     fingerprint: &Fingerprint,
     username: &str,
     password: &str,
 ) -> Result<CvsUserContext, Box<Response>> {
-    let Some((user, target)) = app_state.app_config.get_target_for_user(username, password) else {
-        return Err(Box::new(app_state.app_config.get_auth_error_status().into_response()));
-    };
+    let (user, target) = cvs_credential_lookup(app_state, fingerprint, username, password)?;
 
     let ctx = match app_state.resolve_api_user_context(&user, target, fingerprint.clone()) {
         Ok(ctx) => ctx,
@@ -79,9 +89,7 @@ fn resolve_hls_cvs_user_context(
     username: &str,
     password: &str,
 ) -> Result<CvsUserContext, Box<Response>> {
-    let Some((user, target)) = app_state.app_config.get_target_for_user(username, password) else {
-        return Err(Box::new(app_state.app_config.get_auth_error_status().into_response()));
-    };
+    let (user, target) = cvs_credential_lookup(app_state, fingerprint, username, password)?;
 
     let user = match app_state.check_network_access(&user, fingerprint) {
         Ok(user) => user,
