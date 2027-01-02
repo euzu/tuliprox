@@ -3,9 +3,14 @@ use crate::{
     input_cache::resolve_input_storage_path,
     metadata_sink::MetadataUpdateSink,
     processor::{
-        create_resolve_options_function_for_xtream_target, playlist::PlaylistProcessingContext,
-        process_foreground_retry_once, select_cancel_token, ProbeHandleGuard, ResolveOptions, ResolveOptionsFlags,
-        FOREGROUND_BATCH_SIZE as BATCH_SIZE, FOREGROUND_MIN_RETRY_DELAY_SECS,
+        create_resolve_options_function_for_xtream_target,
+        playlist::PlaylistProcessingContext,
+        process_foreground_retry_once, select_cancel_token,
+        xtream::{
+            acquire_probe_handle, build_metadata_resolver, execute_xtream_probe, load_existing_xtream_item,
+            probe_only_unresolved_error, record_probe_failure,
+        },
+        ResolveOptions, ResolveOptionsFlags, FOREGROUND_BATCH_SIZE as BATCH_SIZE, FOREGROUND_MIN_RETRY_DELAY_SECS,
         FOREGROUND_RETRY_BATCH_MAX_SIZE as RETRY_BATCH_MAX_SIZE,
     },
 };
@@ -24,6 +29,7 @@ use shared::{
 };
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -37,13 +43,13 @@ use tuliprox_core::{
     },
     utils::{
         debug_if_enabled,
-        ffmpeg::{is_supported_probe_url, FfmpegExecutor, ProbeFailureKind, ProbeUrlOutcome},
+        ffmpeg::{is_supported_probe_url, ProbeFailureKind, ProbeParams, ProbeUrlOutcome},
         trace_if_enabled,
     },
 };
 use tuliprox_iptv::xtream;
 use tuliprox_library::{
-    library::{MediaMetadata, MetadataResolver, MetadataStorage},
+    library::MediaMetadata,
     media_enrichment::{
         policy::MissingFactEnrichmentPolicy,
         xtream::{
@@ -627,7 +633,7 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
 ///   persistence, non-fatally (see [`enrich_resolved_metadata`]). Both callers reach it through the
 ///   `MaintenanceGate`: `playlist_resolve` skips inputs in maintenance (`target.rs`) and the background
 ///   worker requeues them (`task_processing.rs`).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub async fn update_vod_metadata<P: PluginHost>(
     plugins: &P,
     app_config: &Arc<AppConfig>,
@@ -651,384 +657,79 @@ pub async fn update_vod_metadata<P: PluginHost>(
     let storage_dir = &app_config.config.load().storage_dir;
     let storage_path = resolve_input_storage_path(storage_dir, &input.name).await;
 
-    // Check if we should skip based on input options
     if input.has_flag(ConfigInputFlags::SkipVod) {
         return Ok(None);
     }
 
-    // Try to load existing info first to check if we have title/o_name
-    let mut props: Option<VideoStreamProperties> = None;
-    let mut existing_item: Option<XtreamPlaylistItem> = None;
-
     let stream_id_opt = if let ProviderIdType::Id(vid) = id { Some(vid) } else { None };
-
-    if let Some(stream_id) = stream_id_opt {
-        if let Some(query) = db_query {
-            let query = Arc::clone(&query);
-            let item = match tokio::task::spawn_blocking(move || {
-                let mut guard = query.lock();
-                guard.query_zero_copy(&stream_id).ok().flatten()
-            })
-            .await
-            {
-                Ok(item) => item,
-                Err(err) => {
-                    error!("Failed to query VOD metadata from disk for {stream_id}: {err}");
-                    None
-                }
-            };
-
-            if let Some(item) = item {
-                existing_item = Some(item.clone());
-                if let Some(StreamProperties::Video(p)) = item.additional_properties.as_ref() {
-                    props = Some(*p.clone());
-                }
-            }
-        } else {
-            let xtream_path = xtream_get_file_path(&storage_path, XtreamCluster::Video);
-            if xtream_path.exists() {
-                let _file_lock = app_config.file_locks.read_lock(&xtream_path).await;
-                let xtream_path = xtream_path.clone();
-                let item = match tokio::task::spawn_blocking(move || {
-                    let mut query = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&xtream_path)?;
-                    query.query_zero_copy(&stream_id)
-                })
-                .await
-                {
-                    Ok(Ok(item)) => item,
-                    Ok(Err(err)) => {
-                        error!("Failed to query VOD metadata from disk for {stream_id}: {err}");
-                        None
-                    }
-                    Err(err) => {
-                        error!("Failed to query VOD metadata from disk for {stream_id}: {err}");
-                        None
-                    }
-                };
-
-                if let Some(item) = item {
-                    existing_item = Some(item.clone());
-                    if let Some(StreamProperties::Video(p)) = item.additional_properties.as_ref() {
-                        props = Some(*p.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut fetched_new = false;
-    let mut properties_updated = false;
-    let mut probe_failure: Option<ProbeFailureKind> = None;
-    let mut probe_pending = false;
-
-    // Determine the title to use for logging and fallback.
-    // Cloning here to satisfy borrow checker when 'props' is mutated later.
-    let display_title = playlist_title
-        .or_else(|| existing_item.as_ref().map(|i| i.title.as_ref()))
-        .or_else(|| props.as_ref().map(|p| p.name.as_ref()))
-        .unwrap_or("Unknown")
-        .to_string();
-
     let display_id = stream_id_opt.map_or_else(|| "StringID".to_string(), |v: u32| v.to_string());
-
-    // Input DB is canonical, but if details are missing we still need one info fetch to complete the record.
-    let should_fetch_info = fetch_info && props.as_ref().is_none_or(|p| p.details.is_none());
-
-    // 1. Fetch Info from Provider (only when missing in input DB)
-    if should_fetch_info {
-        if let Some(stream_id) = stream_id_opt {
-            let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Video, stream_id)
-                .ok_or_else(|| shared::error::TuliproxError::Config("Failed to build info URL".to_string()))?;
-
-            let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
-
-            match xtream::get_xtream_stream_info_content(app_config, client, &input_source, true).await {
-                Ok(content) => {
-                    if !content.is_empty() {
-                        if let Ok(video_props) = video_properties_from_provider_info(&content, existing_item.as_ref()) {
-                            props = Some(video_props);
-                            fetched_new = true;
-                            properties_updated = true;
-                        }
-                    }
-                }
-                Err(e) => {
-                    debug!("Failed to fetch VOD info for {display_title} ({display_id}): {e}");
-                }
-            }
-        }
-    }
-
-    // If no props yet, create dummy ones if we have enough info (at least a name/title)
-    if props.is_none() {
-        if let Some(title) = playlist_title.or_else(|| existing_item.as_ref().map(|i| i.title.as_ref())) {
-            let mut new_props = VideoStreamProperties {
-                name: title.into(),
-                stream_id: stream_id_opt.unwrap_or(0),
-                container_extension: "".into(), // Will be filled later or by probe
-                ..Default::default()
-            };
-            // Ensure details struct exists
-            new_props.details = Some(VideoStreamDetailProperties::default());
-            props = Some(new_props);
-        } else {
-            // We can't proceed without at least a name
-            return Err(shared::error::TuliproxError::Config(format!(
-                "No VOD properties available and no title found for {display_id}"
-            )));
-        }
-    }
-
-    let Some(mut properties) = props else {
-        return Err(shared::error::TuliproxError::Config(format!(
-            "No VOD properties available after fallback creation for {display_id}"
-        )));
-    };
+    let (existing_item, mut properties, display_title, fetched_new, mut properties_updated) =
+        load_or_fetch_vod_properties(
+            app_config,
+            client,
+            route,
+            input,
+            &storage_path,
+            stream_id_opt,
+            playlist_title,
+            &display_id,
+            fetch_info,
+            db_query,
+        )
+        .await?;
 
     // Xtream's legacy ResolveTmdb input flag currently gates missing identity/temporal fact enrichment.
     let has_resolve_tmdb = input.has_flag(ConfigInputFlags::ResolveTmdb);
-    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
-        .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
-
-    // 2. Resolve missing TMDB/date/rating/genre facts if allowed for this input
-    let missing_tmdb = properties.tmdb.is_none();
-    let missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
-    let missing_tmdb_rating = properties.tmdb_rating.is_none();
-    let missing_genre = properties.filled_genre().is_none();
-
-    if missing_fact_policy
-        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
+    if resolve_vod_missing_facts(
+        app_config,
+        tmdb_client,
+        &mut properties,
+        playlist_title,
+        existing_item.as_ref(),
+        &display_title,
+        &display_id,
+        has_resolve_tmdb,
+        resolve_missing_facts,
+        resolve_tmdb_rating,
+    )
+    .await
     {
-        // Try local parsing first
-        if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
-            let local_patch = {
-                let original_name_candidate = properties.details.as_ref().and_then(|d| d.o_name.as_deref());
-                let candidates = distinct_non_empty_title_candidates([
-                    playlist_title,
-                    existing_item.as_ref().map(|i| i.title.as_ref()),
-                    (!properties.name.is_empty()).then_some(properties.name.as_ref()),
-                    original_name_candidate,
-                ]);
-                video_fact_patch_from_title_candidates(&properties, candidates)
-            };
-            if let Some((title, year, patch)) = local_patch {
-                debug_if_enabled!("Parsed local year for '{}': {}", title, year);
-                if apply_fact_patch_to_video(&mut properties, &patch) {
-                    properties_updated = true;
-                }
-            }
-        }
-
-        // Re-check missing date after local parse
-        let still_missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
-
-        if missing_fact_policy
-            .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
-        {
-            let config = app_config.config.load();
-            let library_config = config.library.as_ref();
-            let metadata_update_config = config.metadata_update.as_ref();
-            let tmdb_storage = metadata_update_config
-                .filter(|cfg| cfg.tmdb.enabled)
-                .map(|cfg| MetadataStorage::new(std::path::PathBuf::from(&cfg.cache_path)));
-            let meta_resolver = MetadataResolver::from_config(
-                library_config,
-                metadata_update_config,
-                tmdb_client.clone(),
-                tmdb_storage,
-            );
-
-            let mut meta: Option<MediaMetadata> = None;
-            let original_name_candidate = properties.details.as_ref().and_then(|d| d.o_name.as_deref());
-            let candidates = distinct_non_empty_title_candidates([
-                playlist_title,
-                existing_item.as_ref().map(|i| i.title.as_ref()),
-                (!properties.name.is_empty()).then_some(properties.name.as_ref()),
-                original_name_candidate,
-            ]);
-
-            for title in candidates {
-                if meta.as_ref().is_some_and(|m| m.tmdb_id().is_some()) {
-                    break;
-                }
-                if Some(title) == playlist_title
-                    || existing_item.as_ref().is_some_and(|item| item.title.as_ref() == title)
-                {
-                    debug!("Resolving TMDB for VOD using Playlist Title '{title}' (ID: {display_id})...");
-                } else if title == properties.name.as_ref() {
-                    trace!("Fallback to API Name '{}'...", properties.name);
-                } else {
-                    trace!("Fallback to API Original Name '{title}'...");
-                }
-                meta = meta_resolver.resolve_from_title(title, properties.tmdb, true, true).await;
-            }
-
-            if let Some(m) = meta {
-                let patch = video_fact_patch_from_metadata(&properties, &m);
-                if apply_fact_patch_to_video(&mut properties, &patch) {
-                    properties_updated = true;
-                    let id_display = properties.tmdb.map_or("None".to_string(), |id| id.to_string());
-                    trace_if_enabled!("Resolved TMDB for '{}' (ID: {}): {}", display_title, display_id, id_display);
-                }
-            }
-        }
+        properties_updated = true;
     }
 
-    // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
-    if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
-        let item = metadata_hook_item(input, XtreamCluster::Video, &id, &display_title, existing_item.as_ref());
-        if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
-            properties_updated = true;
-        }
-    }
+    properties_updated |= enrich_and_report_vod_facts(
+        plugins,
+        input,
+        &id,
+        &display_title,
+        existing_item.as_ref(),
+        &mut properties,
+        fetch_info || resolve_missing_facts || resolve_tmdb_rating,
+        resolve_tmdb_rating,
+        resolve_missing_facts && has_resolve_tmdb,
+        tmdb_resolved_out,
+    )
+    .await;
 
-    // Report whether TMDB data is present (regardless of whether we updated it this call).
-    if let Some(out) = tmdb_resolved_out {
-        let has_tmdb = properties.tmdb.is_some();
-        let has_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_some();
-        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
-        let has_genre = !(resolve_missing_facts && has_resolve_tmdb) || properties.filled_genre().is_some();
-        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
-    }
-
-    // 4. Probe (if enabled globally in config)
+    let mut probe_failure: Option<ProbeFailureKind> = None;
+    let mut probe_pending = false;
     let ffprobe_enabled = app_config.is_ffprobe_enabled().await;
     if do_probe && ffprobe_enabled {
-        // Ensure details struct exists before probing
-        if properties.details.is_none() {
-            properties.details = Some(VideoStreamDetailProperties::default());
-        }
-
-        let (missing_video, missing_audio) = match properties.details.as_ref() {
-            Some(details) => (
-                !MediaQuality::is_valid_media_info(details.video.as_deref()),
-                !MediaQuality::is_valid_media_info(details.audio.as_deref()),
-            ),
-            None => (true, true),
-        };
-
-        if missing_video || missing_audio {
-            let input_url = input.url.as_str();
-            let username = input.username.as_deref().unwrap_or("");
-            let password = input.password.as_deref().unwrap_or("");
-            let stream_url = tuliprox_parser::xtream::create_xtream_url(
-                XtreamCluster::Video,
-                input_url,
-                username,
-                password,
-                &StreamProperties::Video(Box::new(properties.clone())),
-                true,
-                true,
-            );
-            let probe_url = input.resolve_url(&stream_url).map_err(|err| {
-                if err.kind() == shared::error::ErrorKind::ConfigInput {
-                    shared::error::TuliproxError::ConfigInput(format!(
-                        "Provider config resolution failed for VOD probe URL '{stream_url}': {err}"
-                    ))
-                } else {
-                    shared::error::TuliproxError::Config(format!(
-                        "Failed to resolve probe URL for VOD {display_id}: {err}"
-                    ))
-                }
-            })?;
-
-            if is_supported_probe_url(probe_url.as_ref()) {
-                let config = app_config.config.load();
-                let metadata_update = config.metadata_update.clone().unwrap_or_default();
-                let ffprobe_timeout = metadata_update.ffprobe.timeout.unwrap_or(60);
-                let user_agent = config.default_user_agent.clone();
-                let analyze_duration = metadata_update.ffprobe.analyze_duration_micros;
-                let probe_size = metadata_update.ffprobe.probe_size_bytes.get();
-
-                let probe_priority = config
-                    .metadata_update
-                    .as_ref()
-                    .map_or(default_probe_user_priority(), |cfg| cfg.probe.user_priority);
-
-                // Acquire Connection logic
-                let temp_handle = if active_handle.is_some() {
-                    None
-                } else {
-                    active_provider
-                        .acquire_connection_for_probe(&input.name, probe_priority)
-                        .map(|handle| ProbeHandleGuard::new(active_provider, handle))
-                };
-
-                if active_handle.is_some() || temp_handle.is_some() {
-                    debug_if_enabled!("Probing VOD '{}' (ID: {})", display_title, display_id);
-                    let cancel_token =
-                        select_cancel_token(temp_handle.as_ref().and_then(ProbeHandleGuard::handle), active_handle);
-                    let is_remote_probe =
-                        reqwest::Url::parse(probe_url.as_ref()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
-                    let probe_params = tuliprox_core::utils::ffmpeg::ProbeParams {
-                        url: probe_url.as_ref(),
-                        user_agent: user_agent.as_deref(),
-                        analyze_duration,
-                        probe_size,
-                        timeout_secs: ffprobe_timeout,
-                    };
-                    let probe_result = if is_remote_probe {
-                        FfmpegExecutor::new()
-                            .probe_remote_seekable_url_with_cancel(client, &probe_params, cancel_token)
-                            .await
-                    } else {
-                        let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
-                        FfmpegExecutor::new().probe_url_with_cancel(&probe_params, proxy, cancel_token).await
-                    };
-                    match probe_result {
-                        ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, stats) => {
-                            if let Some(details) = properties.details.as_mut() {
-                                if let Some(v) = raw_video {
-                                    details.video = Some(v.to_string().into());
-                                    properties_updated = true;
-                                }
-                                if let Some(a) = raw_audio {
-                                    details.audio = Some(a.to_string().into());
-                                    properties_updated = true;
-                                }
-                                if let Some(duration_secs) = stats.duration_secs {
-                                    details.duration_secs = Some(duration_secs.to_string().into());
-                                    properties_updated = true;
-                                }
-                                if let Some(bitrate) = stats.bitrate {
-                                    details.bitrate = bitrate;
-                                    properties_updated = true;
-                                }
-                            }
-                        }
-                        ProbeUrlOutcome::Failed(ProbeFailureKind::NotFound) => {
-                            probe_failure = Some(ProbeFailureKind::NotFound);
-                        }
-                        ProbeUrlOutcome::Failed(ProbeFailureKind::Other) => {
-                            probe_pending = true;
-                            if probe_failure.is_none() {
-                                probe_failure = Some(ProbeFailureKind::Other);
-                            }
-                        }
-                        ProbeUrlOutcome::Failed(ProbeFailureKind::Cancelled) => {
-                            probe_pending = true;
-                            if probe_failure.is_none() {
-                                probe_failure = Some(ProbeFailureKind::Cancelled);
-                            }
-                        }
-                    }
-                } else {
-                    probe_pending = true;
-                    warn!("Skipping probe for VOD {display_id} due to connection limits");
-                }
-
-                if let Some(guard) = temp_handle {
-                    guard.release();
-                }
-            } else {
-                debug_if_enabled!(
-                    "Skipping unsupported VOD probe for '{}' (ID: {}): {}",
-                    display_title,
-                    display_id,
-                    probe_url.as_ref()
-                );
-            }
-        }
+        let (updated, failure, pending) = probe_vod_stream(
+            app_config,
+            client,
+            route,
+            input,
+            active_handle,
+            active_provider,
+            &display_title,
+            &display_id,
+            &mut properties,
+        )
+        .await?;
+        properties_updated |= updated;
+        probe_failure = failure;
+        probe_pending = pending;
     }
 
     if let Some(out) = probe_pending_out {
@@ -1037,45 +738,438 @@ pub async fn update_vod_metadata<P: PluginHost>(
 
     let probe_only_unresolved =
         do_probe && !fetch_info && !resolve_missing_facts && !properties_updated && !fetched_new;
-    if probe_only_unresolved {
-        if let Some(kind) = probe_failure {
-            let err = match kind {
-                ProbeFailureKind::NotFound => shared::error::TuliproxError::Config(format!(
-                    "Probe failed with 404 Not Found for VOD {display_id}"
-                )),
-                ProbeFailureKind::Other => {
-                    shared::error::TuliproxError::Config(format!("Probe failed for VOD {display_id}"))
-                }
-                ProbeFailureKind::Cancelled => {
-                    shared::error::TuliproxError::Config(format!("Probe cancelled for VOD {display_id}"))
-                }
-            };
-            return Err(err);
-        }
-    }
+    probe_only_unresolved_error(probe_only_unresolved, probe_failure, "VOD", &display_id)?;
 
-    // 5. Persist if updated
-    if properties_updated || fetched_new {
-        if save {
-            if let Some(stream_id) = stream_id_opt {
-                persist_input_vod_info(
-                    app_config,
-                    &storage_path,
-                    XtreamCluster::Video,
-                    &input.name,
-                    stream_id,
-                    &properties,
-                )
-                .await
-                .map_err(|e| shared::error::TuliproxError::Config(format!("Persist error: {e}")))?;
+    persist_vod_metadata_if_needed(
+        app_config,
+        &storage_path,
+        &input.name,
+        stream_id_opt,
+        &display_title,
+        &display_id,
+        properties,
+        properties_updated || fetched_new,
+        save,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_or_fetch_vod_properties(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    storage_path: &Path,
+    stream_id_opt: Option<u32>,
+    playlist_title: Option<&str>,
+    display_id: &str,
+    fetch_info: bool,
+    db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
+) -> Result<(Option<XtreamPlaylistItem>, VideoStreamProperties, String, bool, bool), TuliproxError> {
+    let (existing_item, mut props) = load_vod_metadata_state(app_config, storage_path, stream_id_opt, db_query).await;
+    let display_title = playlist_title
+        .or_else(|| existing_item.as_ref().map(|i| i.title.as_ref()))
+        .or_else(|| props.as_ref().map(|p| p.name.as_ref()))
+        .unwrap_or("Unknown")
+        .to_string();
+    let mut fetched_new = false;
+    let mut properties_updated = false;
+    let should_fetch_info = fetch_info && props.as_ref().is_none_or(|p| p.details.is_none());
+    if should_fetch_info {
+        if let Some(stream_id) = stream_id_opt {
+            if let Some(video_props) = fetch_vod_provider_info(
+                app_config,
+                client,
+                route,
+                input,
+                stream_id,
+                &display_title,
+                display_id,
+                existing_item.as_ref(),
+            )
+            .await?
+            {
+                props = Some(video_props);
+                fetched_new = true;
+                properties_updated = true;
             }
-
-            debug_if_enabled!("Successfully updated VOD metadata for '{}' (ID: {})", display_title, display_id);
         }
-        return Ok(Some(properties));
+    }
+    let properties = ensure_vod_properties(props, playlist_title, existing_item.as_ref(), stream_id_opt, display_id)?;
+    Ok((existing_item, properties, display_title, fetched_new, properties_updated))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enrich_and_report_vod_facts<P: PluginHost>(
+    plugins: &P,
+    input: &ConfigInput,
+    id: &ProviderIdType,
+    display_title: &str,
+    existing_item: Option<&XtreamPlaylistItem>,
+    properties: &mut VideoStreamProperties,
+    run_plugin: bool,
+    resolve_tmdb_rating: bool,
+    expect_genre: bool,
+    tmdb_resolved_out: Option<&AtomicBool>,
+) -> bool {
+    let mut updated = false;
+    if run_plugin {
+        let item = metadata_hook_item(input, XtreamCluster::Video, id, display_title, existing_item);
+        if enrich_resolved_metadata(plugins, &input.name, &item, properties).await {
+            updated = true;
+        }
+    }
+    if let Some(out) = tmdb_resolved_out {
+        let has_tmdb = properties.tmdb.is_some();
+        let has_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_some();
+        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
+        let has_genre = !expect_genre || properties.filled_genre().is_some();
+        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
+    }
+    updated
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_vod_metadata_if_needed(
+    app_config: &Arc<AppConfig>,
+    storage_path: &Path,
+    input_name: &str,
+    stream_id_opt: Option<u32>,
+    display_title: &str,
+    display_id: &str,
+    properties: VideoStreamProperties,
+    changed: bool,
+    save: bool,
+) -> Result<Option<VideoStreamProperties>, TuliproxError> {
+    if !changed {
+        return Ok(None);
+    }
+    if save {
+        if let Some(stream_id) = stream_id_opt {
+            persist_input_vod_info(app_config, storage_path, XtreamCluster::Video, input_name, stream_id, &properties)
+                .await
+                .map_err(|e| TuliproxError::Config(format!("Persist error: {e}")))?;
+        }
+
+        debug_if_enabled!("Successfully updated VOD metadata for '{}' (ID: {})", display_title, display_id);
+    }
+    Ok(Some(properties))
+}
+
+async fn load_vod_metadata_state(
+    app_config: &AppConfig,
+    storage_path: &Path,
+    stream_id_opt: Option<u32>,
+    db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
+) -> (Option<XtreamPlaylistItem>, Option<VideoStreamProperties>) {
+    let Some(stream_id) = stream_id_opt else {
+        return (None, None);
+    };
+    let Some(item) =
+        load_existing_xtream_item(app_config, storage_path, XtreamCluster::Video, stream_id, db_query, "VOD", false)
+            .await
+    else {
+        return (None, None);
+    };
+    let props = if let Some(StreamProperties::Video(p)) = item.additional_properties.as_ref() {
+        Some(*p.clone())
+    } else {
+        None
+    };
+    (Some(item), props)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_vod_provider_info(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    stream_id: u32,
+    display_title: &str,
+    display_id: &str,
+    existing_item: Option<&XtreamPlaylistItem>,
+) -> Result<Option<VideoStreamProperties>, TuliproxError> {
+    let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Video, stream_id)
+        .ok_or_else(|| TuliproxError::Config("Failed to build info URL".to_string()))?;
+
+    let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
+    match xtream::get_xtream_stream_info_content(app_config, client, &input_source, true).await {
+        Ok(content) => {
+            if !content.is_empty() {
+                if let Ok(video_props) = video_properties_from_provider_info(&content, existing_item) {
+                    return Ok(Some(video_props));
+                }
+            }
+        }
+        Err(e) => {
+            debug!("Failed to fetch VOD info for {display_title} ({display_id}): {e}");
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_vod_properties(
+    props: Option<VideoStreamProperties>,
+    playlist_title: Option<&str>,
+    existing_item: Option<&XtreamPlaylistItem>,
+    stream_id_opt: Option<u32>,
+    display_id: &str,
+) -> Result<VideoStreamProperties, TuliproxError> {
+    if let Some(properties) = props {
+        return Ok(properties);
+    }
+    if let Some(title) = playlist_title.or_else(|| existing_item.map(|i| i.title.as_ref())) {
+        Ok(VideoStreamProperties {
+            name: title.into(),
+            stream_id: stream_id_opt.unwrap_or(0),
+            container_extension: "".into(),
+            details: Some(VideoStreamDetailProperties::default()),
+            ..Default::default()
+        })
+    } else {
+        Err(TuliproxError::Config(format!("No VOD properties available and no title found for {display_id}")))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_vod_missing_facts(
+    app_config: &AppConfig,
+    tmdb_client: &reqwest::Client,
+    properties: &mut VideoStreamProperties,
+    playlist_title: Option<&str>,
+    existing_item: Option<&XtreamPlaylistItem>,
+    display_title: &str,
+    display_id: &str,
+    has_resolve_tmdb: bool,
+    resolve_missing_facts: bool,
+    resolve_tmdb_rating: bool,
+) -> bool {
+    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
+        .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
+
+    let missing_tmdb = properties.tmdb.is_none();
+    let missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
+    let missing_tmdb_rating = properties.tmdb_rating.is_none();
+    let missing_genre = properties.filled_genre().is_none();
+
+    if !missing_fact_policy
+        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
+    {
+        return false;
     }
 
-    Ok(None)
+    let mut updated = false;
+    if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
+        let local_patch = {
+            let original_name_candidate = properties.details.as_ref().and_then(|d| d.o_name.as_deref());
+            let candidates = distinct_non_empty_title_candidates([
+                playlist_title,
+                existing_item.map(|i| i.title.as_ref()),
+                (!properties.name.is_empty()).then_some(properties.name.as_ref()),
+                original_name_candidate,
+            ]);
+            video_fact_patch_from_title_candidates(properties, candidates)
+        };
+        if let Some((title, year, patch)) = local_patch {
+            debug_if_enabled!("Parsed local year for '{}': {}", title, year);
+            if apply_fact_patch_to_video(properties, &patch) {
+                updated = true;
+            }
+        }
+    }
+
+    let still_missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
+    if missing_fact_policy
+        .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
+    {
+        let config = app_config.config.load();
+        let meta_resolver = build_metadata_resolver(&config, tmdb_client);
+        let mut meta: Option<MediaMetadata> = None;
+        let original_name_candidate = properties.details.as_ref().and_then(|d| d.o_name.as_deref());
+        let candidates = distinct_non_empty_title_candidates([
+            playlist_title,
+            existing_item.map(|i| i.title.as_ref()),
+            (!properties.name.is_empty()).then_some(properties.name.as_ref()),
+            original_name_candidate,
+        ]);
+
+        for title in candidates {
+            if meta.as_ref().is_some_and(|m| m.tmdb_id().is_some()) {
+                break;
+            }
+            if Some(title) == playlist_title || existing_item.is_some_and(|item| item.title.as_ref() == title) {
+                debug!("Resolving TMDB for VOD using Playlist Title '{title}' (ID: {display_id})...");
+            } else if title == properties.name.as_ref() {
+                trace!("Fallback to API Name '{}'...", properties.name);
+            } else {
+                trace!("Fallback to API Original Name '{title}'...");
+            }
+            meta = meta_resolver.resolve_from_title(title, properties.tmdb, true, true).await;
+        }
+
+        if let Some(m) = meta {
+            let patch = video_fact_patch_from_metadata(properties, &m);
+            if apply_fact_patch_to_video(properties, &patch) {
+                updated = true;
+                let id_display = properties.tmdb.map_or("None".to_string(), |id| id.to_string());
+                trace_if_enabled!("Resolved TMDB for '{}' (ID: {}): {}", display_title, display_id, id_display);
+            }
+        }
+    }
+
+    updated
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_vod_stream(
+    app_config: &AppConfig,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    active_handle: Option<&ProviderHandle>,
+    active_provider: &Arc<ActiveProviderManager>,
+    display_title: &str,
+    display_id: &str,
+    properties: &mut VideoStreamProperties,
+) -> Result<(bool, Option<ProbeFailureKind>, bool), TuliproxError> {
+    if properties.details.is_none() {
+        properties.details = Some(VideoStreamDetailProperties::default());
+    }
+
+    let (missing_video, missing_audio) = match properties.details.as_ref() {
+        Some(details) => (
+            !MediaQuality::is_valid_media_info(details.video.as_deref()),
+            !MediaQuality::is_valid_media_info(details.audio.as_deref()),
+        ),
+        None => (true, true),
+    };
+    if !missing_video && !missing_audio {
+        return Ok((false, None, false));
+    }
+
+    let input_url = input.url.as_str();
+    let username = input.username.as_deref().unwrap_or("");
+    let password = input.password.as_deref().unwrap_or("");
+    let stream_url = tuliprox_parser::xtream::create_xtream_url(
+        XtreamCluster::Video,
+        input_url,
+        username,
+        password,
+        &StreamProperties::Video(Box::new(properties.clone())),
+        true,
+        true,
+    );
+    let probe_url = input.resolve_url(&stream_url).map_err(|err| {
+        if err.kind() == shared::error::ErrorKind::ConfigInput {
+            TuliproxError::ConfigInput(format!(
+                "Provider config resolution failed for VOD probe URL '{stream_url}': {err}"
+            ))
+        } else {
+            TuliproxError::Config(format!("Failed to resolve probe URL for VOD {display_id}: {err}"))
+        }
+    })?;
+
+    if !is_supported_probe_url(probe_url.as_ref()) {
+        debug_if_enabled!(
+            "Skipping unsupported VOD probe for '{}' (ID: {}): {}",
+            display_title,
+            display_id,
+            probe_url.as_ref()
+        );
+        return Ok((false, None, false));
+    }
+
+    run_vod_ffprobe(
+        app_config,
+        client,
+        route,
+        input,
+        active_handle,
+        active_provider,
+        display_title,
+        display_id,
+        probe_url.as_ref(),
+        properties,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_vod_ffprobe(
+    app_config: &AppConfig,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    active_handle: Option<&ProviderHandle>,
+    active_provider: &Arc<ActiveProviderManager>,
+    display_title: &str,
+    display_id: &str,
+    probe_url: &str,
+    properties: &mut VideoStreamProperties,
+) -> Result<(bool, Option<ProbeFailureKind>, bool), TuliproxError> {
+    let config = app_config.config.load();
+    let metadata_update = config.metadata_update.clone().unwrap_or_default();
+    let ffprobe_timeout = metadata_update.ffprobe.timeout.unwrap_or(60);
+    let user_agent = config.default_user_agent.clone();
+    let analyze_duration = metadata_update.ffprobe.analyze_duration_micros;
+    let probe_size = metadata_update.ffprobe.probe_size_bytes.get();
+    let probe_priority =
+        config.metadata_update.as_ref().map_or(default_probe_user_priority(), |cfg| cfg.probe.user_priority);
+
+    let mut properties_updated = false;
+    let mut probe_failure: Option<ProbeFailureKind> = None;
+    let mut probe_pending = false;
+
+    let temp_handle = acquire_probe_handle(active_handle, active_provider, &input.name, probe_priority);
+    if active_handle.is_some() || temp_handle.is_some() {
+        debug_if_enabled!("Probing VOD '{}' (ID: {})", display_title, display_id);
+        let cancel_token =
+            select_cancel_token(temp_handle.as_ref().and_then(super::ProbeHandleGuard::handle), active_handle);
+        let probe_params = ProbeParams {
+            url: probe_url,
+            user_agent: user_agent.as_deref(),
+            analyze_duration,
+            probe_size,
+            timeout_secs: ffprobe_timeout,
+        };
+        let probe_result = execute_xtream_probe(client, &config, route, &probe_params, cancel_token).await?;
+        match probe_result {
+            ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, stats) => {
+                if let Some(details) = properties.details.as_mut() {
+                    if let Some(v) = raw_video {
+                        details.video = Some(v.to_string().into());
+                        properties_updated = true;
+                    }
+                    if let Some(a) = raw_audio {
+                        details.audio = Some(a.to_string().into());
+                        properties_updated = true;
+                    }
+                    if let Some(duration_secs) = stats.duration_secs {
+                        details.duration_secs = Some(duration_secs.to_string().into());
+                        properties_updated = true;
+                    }
+                    if let Some(bitrate) = stats.bitrate {
+                        details.bitrate = bitrate;
+                        properties_updated = true;
+                    }
+                }
+            }
+            ProbeUrlOutcome::Failed(kind) => {
+                record_probe_failure(kind, &mut probe_failure, &mut probe_pending);
+            }
+        }
+    } else {
+        probe_pending = true;
+        warn!("Skipping probe for VOD {display_id} due to connection limits");
+    }
+
+    if let Some(guard) = temp_handle {
+        guard.release();
+    }
+
+    Ok((properties_updated, probe_failure, probe_pending))
 }
 
 /// Resolved metadata a plugin may amend through `enrich-metadata`.
@@ -1791,5 +1885,366 @@ mod resolve_gate_tests {
         assert!(!vod_resolve_candidate(&item(PlaylistItemType::LocalVideo, XtreamCluster::Video)));
         assert!(!vod_resolve_candidate(&item(PlaylistItemType::Series, XtreamCluster::Video)));
         assert!(!vod_resolve_candidate(&item(PlaylistItemType::Video, XtreamCluster::Live)));
+    }
+}
+
+#[cfg(test)]
+mod update_vod_metadata_tests {
+    use super::*;
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::{
+        ConfigInputOptionsDto, ConfigPaths, HookCtx, InputFetchMethod, InputType, NoPlugins, PlaylistGroup,
+        PlaylistItemHeader, PluginHook,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tuliprox_core::{
+        model::{Config, ConfigInputOptions, MediaToolCapabilities, SourcesConfig},
+        utils::FileLockManager,
+    };
+    use tuliprox_repository::persist_input_xtream_playlist;
+    use tuliprox_session::EventManager;
+
+    fn test_app_config(storage_dir: &std::path::Path, input: Arc<ConfigInput>) -> Arc<AppConfig> {
+        let config = Config { storage_dir: storage_dir.to_string_lossy().into_owned(), ..Config::default() };
+        let sources = SourcesConfig { inputs: vec![input], ..SourcesConfig::default() };
+        Arc::new(AppConfig {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            sources: Arc::new(ArcSwap::from_pointee(sources)),
+            hdhomerun: Arc::new(ArcSwapOption::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: String::new(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::default()),
+            access_token_secret: [0; 32],
+            encrypt_secret: [0; 16],
+            media_tools: Arc::new(MediaToolCapabilities::new()),
+            failover: Arc::default(),
+        })
+    }
+
+    fn test_input(url: &str, flags: &[ConfigInputFlags]) -> ConfigInput {
+        let mut options = ConfigInputOptions::from(&ConfigInputOptionsDto::default());
+        for flag in flags {
+            options.flags.set(*flag);
+        }
+        ConfigInput {
+            id: 1,
+            name: "vod_input".into(),
+            input_type: InputType::Xtream,
+            url: url.to_string(),
+            username: Some("user".to_string()),
+            password: Some("pass".to_string()),
+            enabled: true,
+            max_connections: 1,
+            method: InputFetchMethod::default(),
+            options: Some(options),
+            ..ConfigInput::default()
+        }
+    }
+
+    async fn spawn_single_response_server(status_line: &str, body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let status_line = status_line.to_string();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.expect("read request");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.expect("write response");
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[derive(Clone)]
+    struct VodEnrichSpy {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl PluginHost for VodEnrichSpy {
+        fn wants(&self, hook: PluginHook, _target: &str) -> bool { hook == PluginHook::EnrichMetadata }
+
+        async fn enrich_metadata(
+            &self,
+            _ctx: &HookCtx<'_>,
+            _item: &PlaylistItem,
+            metadata_json: &str,
+            _report: &mut PluginRunReport,
+        ) -> Option<String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut props: VideoStreamProperties = serde_json::from_str(metadata_json).ok()?;
+            props.details.get_or_insert_with(VideoStreamDetailProperties::default).plot = Some("Plugin plot".into());
+            serde_json::to_string(&props).ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn update_vod_metadata_skip_vod_flag_returns_none() {
+        let dir = tempdir().expect("tempdir");
+        let input = Arc::new(test_input("http://127.0.0.1:1", &[ConfigInputFlags::SkipVod]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+
+        let result = update_vod_metadata(
+            &NoPlugins,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(42),
+            None,
+            &active_provider,
+            Some("Movie"),
+            false,
+            true,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("skip flag should succeed");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_vod_metadata_errors_when_no_props_and_no_title() {
+        let dir = tempdir().expect("tempdir");
+        let input = Arc::new(test_input("http://127.0.0.1:1", &[]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+
+        let err = update_vod_metadata(
+            &NoPlugins,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(42),
+            None,
+            &active_provider,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("missing props and title should error");
+        assert!(err.to_string().contains("No VOD properties available and no title found for 42"));
+    }
+
+    #[tokio::test]
+    async fn update_vod_metadata_swallows_fetch_error_falls_back_to_title_year_and_persists() {
+        let dir = tempdir().expect("tempdir");
+        let (base_url, server) =
+            spawn_single_response_server("HTTP/1.1 500 Internal Server Error", String::new()).await;
+        let input = Arc::new(test_input(&base_url, &[ConfigInputFlags::ResolveTmdb]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let storage_path = resolve_input_storage_path(&app_config.config.load().storage_dir, &input.name).await;
+
+        // Seed existing VOD row with no details so fetch_info runs and falls back to title.
+        let seeded_group = PlaylistGroup {
+            id: 1,
+            title: "Movies".into(),
+            xtream_cluster: XtreamCluster::Video,
+            channels: vec![PlaylistItem {
+                header: PlaylistItemHeader {
+                    id: "42".into(),
+                    input_stream_id: "42".into(),
+                    name: "Fallback Movie".into(),
+                    title: "Fallback Movie (2019)".into(),
+                    group: "Movies".into(),
+                    input_name: Arc::clone(&input.name),
+                    xtream_cluster: XtreamCluster::Video,
+                    item_type: PlaylistItemType::Video,
+                    ..Default::default()
+                },
+            }],
+        };
+        let (_pl, persist_err) = persist_input_xtream_playlist(&app_config, &storage_path, vec![seeded_group]).await;
+        assert!(persist_err.is_none(), "seed persist failed: {persist_err:?}");
+
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+        let tmdb_resolved = AtomicBool::new(true);
+
+        let updated = update_vod_metadata(
+            &NoPlugins,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(42),
+            None,
+            &active_provider,
+            Some("Fallback Movie (2019)"),
+            true,
+            true,
+            true,
+            false,
+            false,
+            None,
+            Some(&tmdb_resolved),
+            None,
+        )
+        .await
+        .expect("VOD update swallows fetch failure")
+        .expect("local year updated properties");
+
+        server.await.expect("server completes");
+        assert_eq!(updated.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("2019-01-01"));
+        assert!(!tmdb_resolved.load(Ordering::Relaxed), "tmdb id is still absent");
+    }
+
+    #[tokio::test]
+    async fn update_vod_metadata_fetches_info_runs_plugin_and_skips_plugin_on_probe_only() {
+        let dir = tempdir().expect("tempdir");
+        let body = serde_json::json!({
+            "info": {
+                "name": "The Movie",
+                "video": { "codec_name": "h264" },
+                "audio": { "codec_name": "aac" }
+            },
+            "movie_data": {
+                "stream_id": 55,
+                "name": "The Movie",
+                "container_extension": "mp4"
+            }
+        })
+        .to_string();
+        let (base_url, server) = spawn_single_response_server("HTTP/1.1 200 OK", body).await;
+        let input = Arc::new(test_input(&base_url, &[]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let storage_path = resolve_input_storage_path(&app_config.config.load().storage_dir, &input.name).await;
+
+        let seeded_props = VideoStreamProperties {
+            name: "The Movie".into(),
+            stream_id: 55,
+            imdb: Some(999_222),
+            ..Default::default()
+        };
+        let seeded_group = PlaylistGroup {
+            id: 1,
+            title: "Movies".into(),
+            xtream_cluster: XtreamCluster::Video,
+            channels: vec![PlaylistItem {
+                header: PlaylistItemHeader {
+                    id: "55".into(),
+                    input_stream_id: "55".into(),
+                    name: "The Movie".into(),
+                    title: "The Movie".into(),
+                    group: "Movies".into(),
+                    input_name: Arc::clone(&input.name),
+                    xtream_cluster: XtreamCluster::Video,
+                    item_type: PlaylistItemType::Video,
+                    additional_properties: Some(StreamProperties::Video(Box::new(seeded_props))),
+                    ..Default::default()
+                },
+            }],
+        };
+        let (_pl, persist_err) = persist_input_xtream_playlist(&app_config, &storage_path, vec![seeded_group]).await;
+        assert!(persist_err.is_none());
+
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+        let spy = VodEnrichSpy { calls: Arc::new(AtomicUsize::new(0)) };
+
+        let updated = update_vod_metadata(
+            &spy,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(55),
+            None,
+            &active_provider,
+            Some("The Movie"),
+            true,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("VOD update succeeds")
+        .expect("properties updated");
+
+        server.await.expect("server completes");
+        assert_eq!(updated.imdb, Some(999_222));
+        assert_eq!(updated.details.as_ref().and_then(|d| d.plot.as_deref()), Some("Plugin plot"));
+        assert_eq!(spy.calls.load(Ordering::Relaxed), 1);
+
+        // Probe-only pass reloads persisted details from disk, skips plugin, and sees valid A/V.
+        let probe_only = update_vod_metadata(
+            &spy,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(55),
+            None,
+            &active_provider,
+            Some("The Movie"),
+            false,
+            false,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe-only pass succeeds");
+
+        assert!(probe_only.is_none());
+        assert_eq!(spy.calls.load(Ordering::Relaxed), 1, "probe-only pass must skip enrich-metadata");
     }
 }

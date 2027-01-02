@@ -266,6 +266,7 @@ mod session_identity;
 mod stalker;
 mod strategy;
 mod streaming;
+mod streaming_details;
 mod tv_stream;
 
 #[cfg(test)]

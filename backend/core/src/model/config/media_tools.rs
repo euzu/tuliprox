@@ -13,6 +13,19 @@ impl MediaToolCapabilities {
     #[must_use]
     pub fn new() -> Self { Self { available: OnceCell::new() } }
 
+    /// Fixed capabilities without detection, for tests that must not depend on installed tools.
+    #[must_use]
+    pub fn with_available(ffmpeg: bool, ffprobe: bool) -> Self {
+        let mut available = MediaToolCapabilitySet::new();
+        if ffmpeg {
+            available.set(MediaToolCapability::Ffmpeg);
+        }
+        if ffprobe {
+            available.set(MediaToolCapability::Ffprobe);
+        }
+        Self { available: OnceCell::new_with(Some(available)) }
+    }
+
     pub async fn is_ffmpeg_available(&self) -> bool { self.available().await.contains(MediaToolCapability::Ffmpeg) }
 
     pub async fn is_ffprobe_available(&self) -> bool { self.available().await.contains(MediaToolCapability::Ffprobe) }
