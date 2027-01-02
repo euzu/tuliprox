@@ -322,7 +322,7 @@ pub(super) async fn playlist_epg(
             }
         }
         PlaylistEpgRequest::Custom(url) => {
-            if let Err(err_resp) = validate_custom_playlist_url(&url).await {
+            if let Err(err_resp) = validate_custom_playlist_url(&app_state, &url).await {
                 return err_resp.into_response();
             }
             let client = match custom_url_client(&app_state) {

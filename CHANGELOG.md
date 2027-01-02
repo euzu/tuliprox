@@ -4,19 +4,22 @@
 
 - Security: log sanitization masks credentials and access tokens on all registered credential and token routes
   (`/resource/...`, `/m3u-stream/...`, `/{username}/{password}/{stream_id}`, `/hls/...`, `/cvs/...`, `/token/...`,
-  `/m3u-catchup/...`, `/provider/resolve/...`, `/stremio/...` and the `/api/v1` token and session routes), also with
-  a trailing slash and on requests that match no route. On Unix, atomically written files (`user.txt`, EPG XML, CSV
-  and metadata files among them) are now created owner-only (`0600`); existing files keep their mode. Messaging
-  templates load local files only from `<config_path>/messaging_templates/`; other paths stay literal text. With Web
-  UI authentication off, `/api/v1` and `/auth` no longer send `Access-Control-Allow-Origin`, except the
-  token-authenticated player routes (`/api/v1/playlist/webplayer`, `/api/v1/playlist/recording`,
-  `/api/v1/player/stream`); player, M3U, HLS, Subsonic and Stremio endpoints keep `*`. `/ws` and `/ws/logs` reject
-  cross-origin WebSocket upgrades (`Origin` authority differing from `Host`) with `403`, while same-origin browsers and
-  non-browser clients without `Origin` stay allowed. Playlist and EPG URLs typed into the Web UI refuse loopback,
+  `/m3u-catchup/...`, `/provider/resolve/...`, `/stremio/...` and the `/api/v1` token and session routes), also with a
+  trailing slash and on requests that match no route. On Unix, atomically written private files (`user.txt`, config
+  files and internal state such as EPG XML, CSV and metadata files) are now created owner-only (`0600`), while NFO
+  sidecars written next to the media follow the umask, so media servers under another account can read them; existing
+  files keep their mode. Messaging templates load local files only from `<config_path>/messaging_templates/`; other
+  paths stay literal text. With Web UI authentication off, `/api/v1` and `/auth` no longer send
+  `Access-Control-Allow-Origin`, except the token-authenticated player routes (`/api/v1/playlist/webplayer`,
+  `/api/v1/playlist/recording`, `/api/v1/player/stream`); player, M3U, HLS, Subsonic and Stremio endpoints keep `*`.
+  With Web UI authentication off, `/ws` and `/ws/logs` also answer cross-origin WebSocket upgrades with `403`: `Origin`
+  has to match `Host`, an `mcp.allowed_origins` entry, or the `X-Forwarded-Host` of a trusted proxy, so a reverse proxy
+  that rewrites `Host` has to preserve it or send that header. With authentication on the login token guards the
+  sockets, and clients without `Origin` stay allowed. Playlist and EPG URLs typed into the Web UI refuse loopback,
   link-local (including `169.254.169.254`), unspecified and multicast targets, also through redirects; private LAN
-  addresses stay allowed. With an outgoing proxy the proxy resolves host names, so the check cannot pin them. `HEAD` on
-  `/hls/shared/live/.../manifest.m3u8` answers from the published manifest without starting sessions or taking slots
-  (`405` when there is none).
+  addresses stay allowed. With an outgoing proxy the proxy resolves host names, so only address literals and `localhost`
+  names are refused. `HEAD` on `/hls/shared/live/.../manifest.m3u8` answers from the published manifest without starting
+  sessions or taking slots (`405` when there is none).
 - Security: signed redirects with `bind_client_ip` now bind to the trusted client address, not to a client-chosen
   `X-Real-IP` or `X-Forwarded-For`; an unreadable forwarding header from a trusted proxy leaves the client unknown
   instead of counting as the proxy, so `network_access` denies it; failed player password and token lookups

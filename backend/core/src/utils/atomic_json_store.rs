@@ -133,6 +133,22 @@ impl AtomicWriteOps for RealAtomicWriteOps {
     fn preserve_existing_mode(&self) -> bool { true }
 }
 
+/// Like [`RealAtomicWriteOps`], but a new file gets the mode the process umask gives it. For files that
+/// other programs read under their own account, such as NFO sidecars next to the media.
+pub struct SharedAtomicWriteOps;
+
+impl AtomicWriteOps for SharedAtomicWriteOps {
+    async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+        fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
+    }
+
+    async fn rename(&self, tmp: &Path, final_path: &Path) -> Result<(), AtomicWriteError> {
+        RealAtomicWriteOps.rename(tmp, final_path).await
+    }
+
+    fn preserve_existing_mode(&self) -> bool { true }
+}
+
 /// Generates a unique temporary file path in the same parent directory as `final_path`.
 pub fn create_unique_temp_path(final_path: &Path) -> PathBuf {
     let file_name = final_path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -251,6 +267,11 @@ pub async fn write_file_atomic(final_path: &Path, content: &[u8]) -> std::io::Re
 /// For files that hold secrets such as tokens or session keys.
 pub async fn write_file_atomic_owner_only(final_path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_file_atomic_with_ops(final_path, content, &OwnerOnlyAtomicWriteOps).await.map_err(std::io::Error::from)
+}
+
+/// Atomic write for bytes that other programs read. See [`SharedAtomicWriteOps`].
+pub async fn write_file_atomic_shared(final_path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_file_atomic_with_ops(final_path, content, &SharedAtomicWriteOps).await.map_err(std::io::Error::from)
 }
 
 /// Atomic write for UTF-8 text using production filesystem ops.
@@ -446,6 +467,25 @@ mod tests {
         write_text_file_atomic(&group_readable, "v2").await.expect("edit existing 0640");
         let shared_mode = std::fs::metadata(&group_readable).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(shared_mode, 0o640, "existing 0640 must stay 0640, got {shared_mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_atomic_shared_follows_the_umask_and_keeps_an_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("tempdir");
+        let mode = |path: &Path| std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"x").expect("plain file");
+
+        let sidecar = dir.path().join("movie.nfo");
+        write_file_atomic_shared(&sidecar, b"<movie/>").await.expect("create");
+        assert_eq!(mode(&sidecar), mode(&plain));
+
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        write_file_atomic_shared(&sidecar, b"<movie></movie>").await.expect("rewrite");
+        assert_eq!(mode(&sidecar), 0o600);
+        assert_eq!(std::fs::read(&sidecar).expect("read"), b"<movie></movie>");
     }
 
     #[tokio::test]

@@ -109,6 +109,11 @@ pub(super) fn proxy_hosts_for_selection_in(config: &Config, selection: &ProxySel
     hosts
 }
 
+/// Whether the default route goes through a configured or environment proxy, which then resolves the names.
+pub fn default_route_uses_proxy(config: &Config) -> bool {
+    !proxy_hosts_for_selection_in(config, &ProxySelection::Default).is_empty()
+}
+
 impl ResourceDestinationResolver {
     /// Resolver for the default route: it resolves the proxy hosts of the global and environment
     /// proxies and guards every other name.
@@ -172,7 +177,7 @@ pub fn guarded_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > GUARDED_MAX_REDIRECTS {
             attempt.error("too many redirects")
-        } else if is_allowed_redirect_target(attempt.url()) {
+        } else if is_allowed_guarded_url(attempt.url()) {
             attempt.follow()
         } else {
             attempt.error("redirect target is not allowed")
@@ -180,7 +185,9 @@ pub fn guarded_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-fn is_allowed_redirect_target(url: &Url) -> bool {
+/// Judges a URL by its scheme and by what it names: `http`/`https` only, no address literal that is local to
+/// this host and no `localhost` name. Nothing is resolved.
+pub fn is_allowed_guarded_url(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return false;
     }
@@ -378,7 +385,7 @@ pub(super) fn verdict_for_addresses(addresses: &[IpAddr]) -> (ResourceDestinatio
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_redirect_target;
+    use super::is_allowed_guarded_url;
     use url::Url;
 
     #[test]
@@ -401,7 +408,7 @@ mod tests {
             ("file:///etc/passwd", false),
         ];
         for (url, allowed) in cases {
-            assert_eq!(is_allowed_redirect_target(&Url::parse(url).expect("url")), allowed, "{url}");
+            assert_eq!(is_allowed_guarded_url(&Url::parse(url).expect("url")), allowed, "{url}");
         }
     }
 }

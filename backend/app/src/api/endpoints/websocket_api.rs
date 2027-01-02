@@ -2,7 +2,7 @@ use crate::{
     api::{
         auth_middleware::{authenticate_with_account, effective_permissions, sign_in_still_valid},
         endpoints::v1_api::create_status_check,
-        http_layers::origin_allowed,
+        http_layers::websocket_origin_allowed,
         model::{AppState, EventMessage},
     },
     auth::{validate_token_claims, Fingerprint},
@@ -68,14 +68,10 @@ impl From<io::Error> for WebSocketApiError {
 
 fn upgrade_websocket(
     app_state: Arc<AppState>,
-    headers: &HeaderMap,
     fingerprint: Fingerprint,
     ws: WebSocketUpgrade,
     auth_required: bool,
 ) -> axum::response::Response {
-    if !origin_allowed(headers, &[]) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     trace!("Websocket connected");
     ws.on_upgrade(move |socket| handle_socket(socket, app_state, auth_required, fingerprint)).into_response()
 }
@@ -87,17 +83,19 @@ async fn websocket_handler(
     fingerprint: Fingerprint,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade_websocket(app_state, &headers, fingerprint, ws, false)
+    if !websocket_origin_allowed(&app_state.app_config.config.load(), &headers, fingerprint.addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    upgrade_websocket(app_state, fingerprint, ws, false)
 }
 
-// WebSocket upgrade handler
+// The login token guards this socket, so the Origin is not checked.
 async fn websocket_handler_auth(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
-    headers: HeaderMap,
     fingerprint: Fingerprint,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade_websocket(app_state, &headers, fingerprint, ws, true)
+    upgrade_websocket(app_state, fingerprint, ws, true)
 }
 
 pub fn ws_api_register(web_auth_enabled: bool, web_ui_path: &str) -> axum::Router<Arc<AppState>> {

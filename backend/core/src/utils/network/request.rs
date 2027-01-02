@@ -205,7 +205,8 @@ pub use self::{
         get_client_request,
     },
     destination::{
-        classify_ip, guarded_redirect_policy, is_public_ip, resolve_public_socket_addrs, resolve_resource_socket_addrs,
+        classify_ip, default_route_uses_proxy, guarded_redirect_policy, is_allowed_guarded_url, is_public_ip,
+        resolve_public_socket_addrs, resolve_resource_socket_addrs,
     },
     download::{
         classify_resource_destination, download_text_content, download_text_content_as_stream,

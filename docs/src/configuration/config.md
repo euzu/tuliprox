@@ -1850,6 +1850,7 @@ mcp:
 * **Stdio clients:** `tuliprox --mcp-stdio --mcp-url http://localhost:8901` bridges stdin/stdout to the endpoint of
   a running instance. Credentials come from `TULIPROX_MCP_USER` and `TULIPROX_MCP_PASSWORD`.
 * **Applied at startup:** the endpoint is mounted when the server starts. Restart Tuliprox after changing the block.
+* **WebSockets:** with Web UI authentication off, `allowed_origins` also applies to `/ws` and `/ws/logs`.
 * **Web UI:** the block can be edited on the **MCP** page of the Web UI config.
 
 See the [MCP Server Operator Reference](../operator/mcp.md) for the tool catalog, client setup and troubleshooting.

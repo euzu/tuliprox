@@ -57,7 +57,7 @@ use shared::{
     defaults::default_cleanup_queue_capacity,
     error::TuliproxError,
     model::{JobSourceDto, JobSourceKind, ServerLifecycleEvent},
-    utils::{concat_path_leading_slash, sanitize_sensitive_info},
+    utils::{concat_path_leading_slash, is_sanitize_sensitive_info_enabled, sanitize_sensitive_info},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -1095,6 +1095,9 @@ fn apply_request_layers(
 }
 
 fn sanitize_request_uri(uri: &axum::http::Uri, matched_path: Option<&str>) -> String {
+    if !is_sanitize_sensitive_info_enabled() {
+        return uri.to_string();
+    }
     let raw = match matched_path {
         Some(pattern) => {
             let masked_path = shared::utils::mask_path_with_route_pattern(uri.path(), pattern);
@@ -2088,6 +2091,18 @@ mod tests {
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::2")).await, StatusCode::OK);
     }
 
+    #[test]
+    fn request_uri_is_only_masked_while_sanitizing_is_on() {
+        let uri: axum::http::Uri = "/live/alice/SECRETPASS/123.ts?token=abc".parse().expect("uri");
+        let route = Some("/live/{username}/{password}/{stream_id}");
+        {
+            let _sanitize = crate::api::model::lock_sanitize_flag(false);
+            assert_eq!(super::sanitize_request_uri(&uri, route), "/live/alice/SECRETPASS/123.ts?token=abc");
+        }
+        let _sanitize = crate::api::model::lock_sanitize_flag(true);
+        assert_eq!(super::sanitize_request_uri(&uri, route), "/live/***/***/123.ts?token=***");
+    }
+
     #[tokio::test]
     async fn log_req_masks_credentials_on_every_registered_credential_route() {
         use axum::{
@@ -2101,6 +2116,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tower::ServiceExt;
 
+        let _sanitize = crate::api::model::lock_sanitize_flag(true);
         let state = crate::api::model::create_test_app_state(crate::model::Config::default());
         let logged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let logged_clone = Arc::clone(&logged);

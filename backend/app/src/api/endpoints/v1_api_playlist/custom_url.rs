@@ -11,10 +11,11 @@ use shared::{
     utils::sanitize_sensitive_info,
 };
 use std::sync::Arc;
-use tuliprox_core::utils::request::resolve_resource_socket_addrs;
+use tuliprox_core::utils::request::{default_route_uses_proxy, is_allowed_guarded_url, resolve_resource_socket_addrs};
 use url::Url;
 
 pub(super) async fn validate_custom_playlist_url(
+    app_state: &AppState,
     raw_url: &str,
 ) -> Result<Url, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     let Ok(parsed) = Url::parse(raw_url) else {
@@ -33,7 +34,12 @@ pub(super) async fn validate_custom_playlist_url(
         return Err((axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid url host"}))));
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if resolve_resource_socket_addrs(host, port).await.is_err() {
+    // A proxy may know names this host cannot resolve. A connection that still goes direct is guarded by the
+    // resolver of the client.
+    let proxied = default_route_uses_proxy(&app_state.app_config.config.load());
+    let allowed =
+        if proxied { is_allowed_guarded_url(&parsed) } else { resolve_resource_socket_addrs(host, port).await.is_ok() };
+    if !allowed {
         return Err((
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(json!({"error": "Destination host is not allowed"})),
@@ -190,9 +196,10 @@ mod tests {
 
     #[tokio::test]
     async fn custom_playlist_accepts_lan_addresses() {
+        let state = create_test_app_state(Config::default());
         for host in ["10.0.0.1", "172.16.0.1", "192.168.1.50", "[fc00::1]"] {
             let url = format!("http://{host}/list.m3u");
-            assert!(super::validate_custom_playlist_url(&url).await.is_ok(), "{host}");
+            assert!(super::validate_custom_playlist_url(&state, &url).await.is_ok(), "{host}");
         }
     }
 
@@ -339,6 +346,62 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!((proxy.hits(), target.hits()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn custom_epg_leaves_name_resolution_to_the_proxy() {
+        let proxy = serve(ok("<tv></tv>")).await;
+        let config = Config {
+            proxy: Some(crate::model::ProxyConfig {
+                url: format!("http://127.0.0.1:{}", proxy.addr.port()),
+                username: None,
+                password: None,
+            }),
+            ..Default::default()
+        };
+        let state = create_test_app_state(config);
+        let request = |url: &str| {
+            playlist_epg(
+                ExtractAcceptHeader(None),
+                axum::extract::State(Arc::clone(&state)),
+                HeaderMap::new(),
+                axum::extract::Json(PlaylistEpgRequest::Custom(url.to_string())),
+            )
+        };
+
+        let blocked = [
+            "http://127.0.0.1/epg.xml",
+            "http://[::1]/epg.xml",
+            "http://169.254.169.254/epg.xml",
+            "http://localhost/epg.xml",
+            "http://api.localhost./epg.xml",
+            "ftp://only-the-proxy.invalid/epg.xml",
+        ];
+        for url in blocked {
+            assert_eq!(request(url).await.into_response().status(), StatusCode::BAD_REQUEST, "{url}");
+        }
+        assert_eq!(proxy.hits(), 0);
+
+        let response = request("http://only-the-proxy.invalid/epg.xml").await.into_response();
+
+        assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(proxy.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn custom_url_without_proxy_rejects_an_unresolvable_name() {
+        let state = create_test_app_state(Config::default());
+
+        let response = playlist_epg(
+            ExtractAcceptHeader(None),
+            axum::extract::State(Arc::clone(&state)),
+            HeaderMap::new(),
+            axum::extract::Json(PlaylistEpgRequest::Custom("http://only-the-proxy.invalid/epg.xml".to_string())),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

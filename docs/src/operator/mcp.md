@@ -40,6 +40,7 @@ mcp:
 | `max_response_bytes` |       Int       | `262144` | Tool results larger than this many bytes are truncated and end with an explicit marker. Must be at least `1024`, otherwise the configuration is rejected while loading.                                                                                                                                                                                                                                                                                                                             |
 
 * Unknown keys inside `mcp:` are rejected while loading the configuration.
+* With Web UI authentication off, `allowed_origins` also applies to the `/ws` and `/ws/logs` WebSockets of the Web UI.
 * The same settings can be edited in the Web UI under **Config → MCP**. Saving a block that equals the defaults
   (disabled, read-only, no origins, `262144` bytes) removes the `mcp:` block from `config.yml`. The page shows a
   restart hint and, while Web UI authentication is disabled, a note that the endpoint is forced to read-only.

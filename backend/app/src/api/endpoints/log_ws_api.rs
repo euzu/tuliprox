@@ -2,7 +2,7 @@ use super::websocket_api::{close_unauthorized, RECHECK_INTERVAL};
 use crate::{
     api::{
         auth_middleware::{authenticate_with_account, effective_permissions, sign_in_still_valid},
-        http_layers::origin_allowed,
+        http_layers::websocket_origin_allowed,
         model::AppState,
     },
     utils::{get_log_history, subscribe_logs, LogTargetFilter},
@@ -10,7 +10,7 @@ use crate::{
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        ConnectInfo, Query, State,
     },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -21,7 +21,7 @@ use shared::{
     model::{Claims, LogLevel, LogWsMessage, Permission, WsCloseCode},
     utils::concat_path_leading_slash,
 };
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct LogWsQuery {
@@ -232,13 +232,9 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
 fn upgrade_log_websocket(
     query: LogWsQuery,
     app_state: Arc<AppState>,
-    headers: &HeaderMap,
     ws: WebSocketUpgrade,
     auth_required: bool,
 ) -> axum::response::Response {
-    if !origin_allowed(headers, &[]) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     trace!("Log Websocket connected ({})", if auth_required { "auth required" } else { "no auth" });
     ws.on_upgrade(move |socket| handle_socket(socket, app_state, auth_required, query)).into_response()
 }
@@ -246,19 +242,23 @@ fn upgrade_log_websocket(
 async fn log_websocket_handler(
     Query(query): Query<LogWsQuery>,
     State(app_state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade_log_websocket(query, app_state, &headers, ws, false)
+    if !websocket_origin_allowed(&app_state.app_config.config.load(), &headers, peer.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    upgrade_log_websocket(query, app_state, ws, false)
 }
 
+// The login token guards this socket, so the Origin is not checked.
 async fn log_websocket_handler_auth(
     Query(query): Query<LogWsQuery>,
     State(app_state): State<Arc<AppState>>,
-    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade_log_websocket(query, app_state, &headers, ws, true)
+    upgrade_log_websocket(query, app_state, ws, true)
 }
 
 pub fn log_ws_api_register(web_auth_enabled: bool, web_ui_path: &str) -> axum::Router<Arc<AppState>> {
@@ -571,7 +571,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
+            axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
         });
 
         let url = format!("ws://{addr}/ws/logs");
