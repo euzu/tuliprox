@@ -1,3 +1,4 @@
+mod generated_epg;
 mod list_delta;
 mod list_etag;
 mod stream_entry;

@@ -3,7 +3,7 @@ use crate::{
     error_macros::{cant_open_result, cant_query_result},
     m3u_get_epg_file_path_for_target, xtream_get_epg_file_path_for_target, xtream_get_storage_path,
     xtream_repository::target_publish::{write_target_staging, TargetFileReplacement},
-    BPlusTree, BPlusTreeQuery,
+    BPlusTreeBulkWriter, BPlusTreeMetadata, BPlusTreeQuery,
 };
 use shared::{
     error::TuliproxError,
@@ -11,15 +11,17 @@ use shared::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tuliprox_core::{
-    model::{guide_identity::GuideKeySelection, Config, ConfigTarget, Epg, TargetOutput},
+    model::{guide_identity::GuideKeySelection, Config, ConfigTarget, Epg, GeneratedChannel, GuidePlan, TargetOutput},
     utils::{canonicalize_output_epg_id, debug_if_enabled, EpgIdOutputCase, FileLockManager, FileReadGuard},
 };
+use tuliprox_parser::guide_gen::expand;
 
 mod guide_publication;
 use guide_publication::{project_guide_for_output, retained_video_db_for_refresh};
@@ -51,20 +53,44 @@ fn epg_order_rank(source_ordinal: u32, traversal_ordinal: u32) -> u64 {
 /// A channel is written to the target EPG db only when it has programmes.
 fn is_written_epg_channel(channel: &EpgChannel) -> bool { !channel.programmes.is_empty() }
 
+/// Blocks and events make a channel of their own, gap filling only completes a real one.
+fn makes_own_channel(plan: &GeneratedChannel) -> bool { !matches!(plan.plan, GuidePlan::Gaps(_)) }
+
+/// Whether `epg` replaces the stored guide. One with nothing to write keeps the old db.
+pub(crate) fn has_guide_rows(epg: &Epg) -> bool {
+    !epg.children.is_empty() || epg.generated.channels().any(makes_own_channel)
+}
+
+/// The plans written as channels of their own, because no real channel with programmes carries their id.
+fn standalone_plans(epg: &Epg) -> impl Iterator<Item = &GeneratedChannel> {
+    let real: HashSet<&str> = epg
+        .children
+        .iter()
+        .filter(|channel| is_written_epg_channel(channel))
+        .filter_map(|channel| epg.generated.get(&channel.id))
+        .map(|plan| plan.id.as_ref())
+        .collect();
+    epg.generated.channels().filter(move |plan| makes_own_channel(plan) && !real.contains(plan.id.as_ref()))
+}
+
 /// Canonical keys `epg_write_file` writes for `epg`, or `None` when it writes nothing.
 fn epg_written_keys(epg: &Epg, output_case: EpgIdOutputCase) -> Option<HashSet<Arc<str>>> {
-    if epg.children.is_empty() {
+    if !has_guide_rows(epg) {
         return None;
     }
     Some(
         epg.children
             .iter()
             .filter(|channel| is_written_epg_channel(channel))
-            .map(|channel| canonicalize_output_epg_id(&channel.id, output_case))
+            .map(|channel| &channel.id)
+            .chain(standalone_plans(epg).map(|plan| &plan.id))
+            .map(|id| canonicalize_output_epg_id(id, output_case))
             .collect(),
     )
 }
 
+/// Writes the EPG db and, with `order_map`, its sorted index. Only the programmes of one channel are held in
+/// memory at a time, generated ones are created here.
 pub fn epg_write_file<S: std::hash::BuildHasher>(
     target_name: &str,
     epg: &Epg,
@@ -73,41 +99,53 @@ pub fn epg_write_file<S: std::hash::BuildHasher>(
     order_map: Option<&HashMap<Arc<str>, u64, S>>,
     epg_output: &EpgOutputOptions,
 ) -> Result<(), TuliproxError> {
-    if epg.children.is_empty() {
+    if !has_guide_rows(epg) {
         return Ok(());
     }
 
-    let mut tree = BPlusTree::<Arc<str>, EpgChannel>::new();
-    let output_case = EpgIdOutputCase::from_lowercase(epg_output.lowercase_ids);
-    for channel in &epg.children {
-        if !is_written_epg_channel(channel) {
-            continue;
-        }
-
-        let mut chan = (**channel).clone();
-        let output_id = canonicalize_output_epg_id(&chan.id, output_case);
-        if let Some(title) = rename_map.get(&output_id) {
-            chan.title = Some(Arc::clone(title));
-        }
-
-        chan.id = Arc::clone(&output_id);
-        chan.programmes.sort_by_key(|programme| programme.start);
-        tree.insert(output_id, chan);
-    }
-
-    let result = if let Some(order) = order_map {
-        tree.store_with_index(path, |chan| order.get(&chan.id).copied().unwrap_or(u64::MAX))
-    } else {
-        tree.store(path)
-    };
-
-    result.map_err(|err| {
+    let write_error = |err: io::Error| {
         TuliproxError::RepositoryEpg(format!(
             "Failed to write epg for target {}: {} - {err}",
             target_name,
             path.display()
         ))
-    })?;
+    };
+    let mut writer = BPlusTreeBulkWriter::<Arc<str>, EpgChannel>::try_new(path).map_err(write_error)?;
+    let mut push = |mut channel: EpgChannel| {
+        if let Some(title) = rename_map.get(&channel.id) {
+            channel.title = Some(Arc::clone(title));
+        }
+        channel.programmes.sort_by_key(|programme| programme.start);
+        writer.push(Arc::clone(&channel.id), &channel).map_err(write_error)
+    };
+
+    let output_case = EpgIdOutputCase::from_lowercase(epg_output.lowercase_ids);
+    for channel in epg.children.iter().filter(|channel| is_written_epg_channel(channel)) {
+        let mut chan = (**channel).clone();
+        chan.id = canonicalize_output_epg_id(&chan.id, output_case);
+        if let Some(generated) = epg.generated.get(&chan.id) {
+            let programmes = expand(&chan.id, &generated.plan, &generated.window, &chan.programmes)?;
+            chan.programmes.extend(programmes);
+        }
+        push(chan)?;
+    }
+    for generated in standalone_plans(epg) {
+        let id = canonicalize_output_epg_id(&generated.id, output_case);
+        let programmes = expand(&id, &generated.plan, &generated.window, &[])?;
+        let channel = EpgChannel { id, title: generated.title.clone(), icon: generated.icon.clone(), programmes };
+        if is_written_epg_channel(&channel) {
+            push(channel)?;
+        }
+    }
+
+    match order_map {
+        Some(order) => writer
+            .finish_with_index(BPlusTreeMetadata::Empty, |chan| order.get(&chan.id).copied().unwrap_or(u64::MAX))
+            .1
+            .map(drop),
+        None => writer.finish(BPlusTreeMetadata::Empty).map(drop),
+    }
+    .map_err(write_error)?;
 
     debug_if_enabled!("Epg for target {} written to {}", target_name, path.display());
     Ok(())
@@ -253,7 +291,7 @@ pub(crate) async fn epg_write_for_target_tracked(
             // The old index goes before the EPG db is replaced and the new one is published after
             // it, so a failure at any step leaves no index rather than one of another EPG db.
             // Readers treat a missing index as "not built yet". An empty EPG keeps the old db.
-            if !epg_data.children.is_empty() {
+            if has_guide_rows(&epg_data) {
                 epg_group_index_remove(&epg_path)?;
             }
             epg_write_file(&target_name, &epg_data, &epg_path, &rename_map, Some(&order_map), &epg_output)?;
@@ -426,6 +464,8 @@ pub(crate) async fn with_locked_epg_storage_reader<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    mod generated;
+
     use super::*;
     use crate::{xtream_get_file_path, BPlusTree};
     use arc_swap::ArcSwapOption;

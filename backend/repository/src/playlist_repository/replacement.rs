@@ -4,7 +4,7 @@ use crate::xtream_repository::target_publish::check_target_replacement_filesyste
 use crate::{
     ensure_xtream_storage_path,
     epg_group_index::{epg_group_channels_path, epg_groups_path},
-    epg_repository::stage_replacement_epg,
+    epg_repository::{has_guide_rows, stage_replacement_epg},
     get_file_path_for_db_index, get_target_id_mapping_file,
     lineup_guide_index::stage_lineup_guide_index,
     lineup_guide_index_view, m3u_get_epg_file_path_for_target, m3u_get_file_path_for_db, m3u_lineup_guide_index_path,
@@ -610,7 +610,7 @@ impl TargetReplacement {
         epg: Option<&Epg>,
     ) -> Result<(), TuliproxError> {
         let error = |error: &dyn std::fmt::Display| Self::error(&target.name, error);
-        if let Some(epg) = epg.filter(|epg| !epg.children.is_empty() && playlist_has_items(playlist)) {
+        if let Some(epg) = epg.filter(|epg| has_guide_rows(epg) && playlist_has_items(playlist)) {
             let database = epg_path.with_file_name(format!(".epg-replace-{}.db", self.token));
             let group_index = epg_path.with_file_name(format!(".epg-groups-replace-{}.db", self.token));
             let group_channels = epg_path.with_file_name(format!(".epg-channels-replace-{}.db", self.token));

@@ -1346,6 +1346,88 @@ mod tests {
         assert!(!xml.contains("<new"));
     }
 
+    #[tokio::test]
+    async fn xmltv_output_contains_generated_programmes_of_the_stored_guide() {
+        use tuliprox_core::model::{GeneratedChannel, GeneratedGuide, GuidePlan, GuideWindow, IcsDummyConfig};
+
+        // 2030-03-10 12:00 UTC
+        let window = Arc::new(GuideWindow {
+            timezone: "UTC".parse().expect("timezone"),
+            days_past: 0,
+            days_future: 0,
+            now: 1_899_374_400,
+        });
+        let gaps = IcsDummyConfig {
+            enabled: true,
+            title: "No entry".to_string(),
+            description: String::new(),
+            days_past: 0,
+            days_future: 0,
+            block_hours: 24,
+            min_gap_minutes: 0,
+        };
+        let mut generated = GeneratedGuide::default();
+        for (id, plan) in [
+            ("tp-gen.1", GuidePlan::Blocks { title: "Movies".intern(), desc: None, block_hours: 12 }),
+            ("news", GuidePlan::Gaps(Arc::new(gaps))),
+        ] {
+            assert!(generated.insert(GeneratedChannel {
+                id: id.intern(),
+                title: None,
+                icon: None,
+                plan,
+                window: Arc::clone(&window),
+            }));
+        }
+        let mut news = EpgChannel::new("news".intern());
+        news.programmes.push(EpgProgramme::new_all(
+            1_899_381_600,
+            1_899_385_200,
+            "news".intern(),
+            Some("Bulletin".intern()),
+            None,
+            None,
+        ));
+        let dir = tempdir().expect("temp dir");
+        let epg_path = dir.path().join("epg.db");
+        epg_write_file(
+            "generated-target",
+            &Epg { children: vec![Arc::new(news)], generated: Arc::new(generated), ..Default::default() },
+            &epg_path,
+            &HashMap::<Arc<str>, Arc<str>>::new(),
+            None,
+            &EpgOutputOptions::default(),
+        )
+        .expect("write EPG database");
+        let app_state = create_test_app_state(test_config_with_storage(dir.path().to_string_lossy().as_ref()));
+        let target = Arc::new(test_target_with_xtream_and_m3u());
+
+        let xml = response_body_text(serve_xtream_test_guide(&app_state, &epg_path, &target).await).await;
+
+        let programmes: Vec<_> = xml
+            .split("<programme ")
+            .skip(1)
+            .map(|element| {
+                let element = element.split("</programme>").next().expect("programme");
+                let attribute = |name: &str| {
+                    element.split(&format!("{name}=\"")).nth(1).and_then(|rest| rest.split('"').next()).expect(name)
+                };
+                let title = element.split("<title>").nth(1).and_then(|rest| rest.split('<').next()).expect("title");
+                (attribute("channel"), attribute("start"), attribute("stop"), title)
+            })
+            .collect();
+        assert_eq!(
+            programmes,
+            [
+                ("news", "20300310000000 +0000", "20300310140000 +0000", "No entry"),
+                ("news", "20300310140000 +0000", "20300310150000 +0000", "Bulletin"),
+                ("news", "20300310150000 +0000", "20300311000000 +0000", "No entry"),
+                ("tp-gen.1", "20300310000000 +0000", "20300310120000 +0000", "Movies"),
+                ("tp-gen.1", "20300310120000 +0000", "20300311000000 +0000", "Movies"),
+            ]
+        );
+    }
+
     #[test]
     fn get_epg_path_for_target_by_type_prefers_requested_output() {
         let dir = tempdir().expect("temp dir");
