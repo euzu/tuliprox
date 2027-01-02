@@ -206,6 +206,12 @@ struct EpgGuideChannelRef<'a> {
     max_stop: Option<i64>,
 }
 
+struct GeneratedGuideChannelRef<'a> {
+    guide: EpgGuideChannelRef<'a>,
+    is_gaps: bool,
+    window_now: i64,
+}
+
 fn build_epg_lookup(new_epg: &[Epg]) -> HashMap<String, EpgGuideChannelRef<'_>> {
     let total: usize = new_epg.iter().map(|epg| epg.children.len()).sum();
     let mut epg_map = HashMap::with_capacity(total);
@@ -258,7 +264,7 @@ fn first_generated_source_idx(analytics_input: &TargetAnalyticsInput, input_name
 }
 
 fn insert_generated_lookup<'a>(
-    gen_map: &mut HashMap<String, EpgGuideChannelRef<'a>>,
+    gen_map: &mut HashMap<String, GeneratedGuideChannelRef<'a>>,
     guide: &'a GeneratedGuide,
     origins: Option<&'a GeneratedEpgOrigins>,
     fallback_input: &'a str,
@@ -271,7 +277,11 @@ fn insert_generated_lookup<'a>(
             None => (fallback_input, first_generated_source_idx(analytics_input, fallback_input)),
         };
         let max_stop = generated_channel_max_stop(channel);
-        gen_map.entry(folded_id).or_insert(EpgGuideChannelRef { input_name, source_idx, max_stop });
+        gen_map.entry(folded_id).or_insert(GeneratedGuideChannelRef {
+            guide: EpgGuideChannelRef { input_name, source_idx, max_stop },
+            is_gaps: matches!(channel.plan, GuidePlan::Gaps(_)),
+            window_now: channel.window.now,
+        });
     }
 }
 
@@ -279,7 +289,7 @@ fn build_generated_lookup<'a>(
     new_epg: &'a [Epg],
     generated: Option<(&'a GeneratedGuide, &'a GeneratedEpgOrigins)>,
     analytics_input: &'a TargetAnalyticsInput,
-) -> HashMap<String, EpgGuideChannelRef<'a>> {
+) -> HashMap<String, GeneratedGuideChannelRef<'a>> {
     let mut gen_map = HashMap::new();
     if let Some((guide, origins)) = generated {
         if !guide.is_empty() {
@@ -421,22 +431,29 @@ impl<'a> PlaylistItemsStats<'a> {
         item: &'a PlaylistItem,
         group_title: &'a str,
         epg_map: &HashMap<String, EpgGuideChannelRef<'a>>,
-        gen_map: &HashMap<String, EpgGuideChannelRef<'a>>,
+        gen_map: &HashMap<String, GeneratedGuideChannelRef<'a>>,
     ) {
         let mut is_mapped = false;
         if let Some(epg_id) = item.header.epg_channel_id.as_deref() {
             if !epg_id.is_empty() {
+                let mut real_max_stop = None;
                 if let Some(guide_ref) = with_folded_epg_id(epg_id, |folded| epg_map.get(folded)) {
                     is_mapped = true;
                     self.epg_mapped += 1;
                     self.record_source_coverage(guide_ref);
+                    real_max_stop = guide_ref.max_stop;
                 }
                 if let Some(gen_ref) = with_folded_epg_id(epg_id, |folded| gen_map.get(folded)) {
-                    if !is_mapped {
-                        is_mapped = true;
-                        self.epg_mapped += 1;
+                    // Blocks and Event plans emit nothing over a real guide with an active programme.
+                    let blocked_by_real =
+                        !gen_ref.is_gaps && real_max_stop.is_some_and(|stop| stop > gen_ref.window_now);
+                    if !blocked_by_real {
+                        if !is_mapped {
+                            is_mapped = true;
+                            self.epg_mapped += 1;
+                        }
+                        self.record_source_coverage(&gen_ref.guide);
                     }
-                    self.record_source_coverage(gen_ref);
                 }
             }
         }

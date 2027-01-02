@@ -75,11 +75,14 @@ impl From<&EpgSourceDto> for EpgSource {
             match_names: dto.match_names.iter().map(|name| name.as_str().intern()).collect(),
             ics: dto.ics.as_ref().map(IcsEpgSourceConfig::from),
             cache_duration_seconds: dto.cache_duration_seconds,
-            generated: dto
-                .t_generated
-                .as_ref()
-                .and_then(|generated| GeneratedEpgConfig::try_from(generated).ok())
-                .map(Arc::new),
+            generated: dto.t_generated.as_ref().and_then(|generated| match GeneratedEpgConfig::try_from(generated) {
+                Ok(config) => Some(Arc::new(config)),
+                Err(err) => {
+                    let name = dto.t_name.as_deref().unwrap_or("generated");
+                    log::warn!("Skipping generated EPG source '{name}': {err}");
+                    None
+                }
+            }),
         }
     }
 }
@@ -605,5 +608,34 @@ generated:
         assert_eq!(source.channel_title.as_deref(), Some("Formula 1"));
         assert_eq!(source.match_names.iter().map(AsRef::as_ref).collect::<Vec<&str>>(), vec!["F1", "Formel 1"]);
         assert_eq!(source.ics.as_ref().map(|config| config.max_events), Some(50_000));
+    }
+
+    #[test]
+    fn invalid_generated_epg_logs_warning_with_source_name_and_error() {
+        let mut rx = crate::utils::subscribe_logs();
+        crate::utils::init_logger(None, "");
+        while rx.try_recv().is_ok() {}
+
+        let dto = EpgSourceDto {
+            source_type: EpgSourceTypeDto::Generated,
+            t_name: Some("broken_gen".to_string()),
+            t_generated: Some(GeneratedEpgSourceDto {
+                filter: r#"Group ~ "x""#.to_string(),
+                ..GeneratedEpgSourceDto::default()
+            }),
+            ..EpgSourceDto::default()
+        };
+
+        let source = EpgSource::from(&dto);
+        assert!(source.generated.is_none());
+
+        let mut warnings = Vec::new();
+        while let Ok(entry) = rx.try_recv() {
+            if entry.level == shared::model::LogLevel::Warn && entry.message.contains("broken_gen") {
+                warnings.push(entry.message);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "expected one warning for broken_gen, got {warnings:?}");
+        assert!(warnings[0].contains("generated EPG source is not prepared"), "got: {}", warnings[0]);
     }
 }

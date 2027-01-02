@@ -208,7 +208,10 @@ fn capture_event(name: &str, strategy: &NamePatternStrategy, window: &GuideWindo
 /// The gap filling settings with `{name}` filled in. Fixed texts share the settings of the source.
 fn gap_config(name: &str, config: &Arc<IcsDummyConfig>) -> Arc<IcsDummyConfig> {
     let is_fixed = |text: &str| !text.contains('{');
-    if is_fixed(&config.title) && is_fixed(&config.description) && config.title.len() <= MAX_GENERATED_EPG_TITLE_LENGTH
+    if !config.title.trim().is_empty()
+        && is_fixed(&config.title)
+        && is_fixed(&config.description)
+        && config.title.len() <= MAX_GENERATED_EPG_TITLE_LENGTH
     {
         return Arc::clone(config);
     }

@@ -1485,8 +1485,10 @@ short EPG of the provider.
 
 ##### Debugging
 
-Each update logs one line per source and target with the number of channels matched by each strategy, skipped because
-of a real guide, missed by a pattern and rejected for an unreadable time:
+Each update logs one line per source and target with the number of channels matched by each strategy (`channel_name`,
+`name_pattern`, `gap_fill`) or skipped because of a real guide (`skipped_real_epg`), and the number of strategy
+attempts that missed a pattern (`pattern_missed`) or had an unreadable time (`bad_time`). `pattern_missed` and
+`bad_time` count strategy attempts rather than channels, so a miss caught by a later strategy counts in both:
 
 ```text
 Target 'main', generated EPG 'sport_events': channel_name=3, name_pattern=12, gap_fill=0, skipped_real_epg=1, ...

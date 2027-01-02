@@ -128,6 +128,13 @@ impl TargetGeneratedEpg {
     #[cfg(test)]
     pub(crate) fn skipped_by_programme_limit(&self) -> usize { self.skipped_programme_limit }
 
+    #[cfg(test)]
+    pub(crate) fn named_source_match_counts(&self, name: &str) -> Option<(usize, usize, usize)> {
+        self.sources
+            .get(&SourceLimitKey::Named(name.intern()))
+            .map(|stats| (stats.matched_channel_name, stats.matched_name_pattern, stats.matched_gap_fill))
+    }
+
     fn stats_mut(&mut self, key: &SourceLimitKey, label: &Arc<str>, max_channels: usize) -> &mut SourceCaptureStats {
         match self.sources.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -216,15 +223,16 @@ fn channel_field_value(header: &PlaylistItemHeader, field: EpgNameFieldDto) -> &
     }
 }
 
-fn estimate_plan_programmes(plan: &GuidePlan, window: &GuideWindow) -> usize {
+pub(crate) fn estimate_plan_programmes(plan: &GuidePlan, window: &GuideWindow) -> usize {
     let days = usize::from(window.days_past) + 1 + usize::from(window.days_future);
     match plan {
         GuidePlan::Blocks { block_hours, .. } => (days * 24) / usize::from((*block_hours).max(1)),
         GuidePlan::Event { upcoming, ended, block_hours, .. } => {
-            if upcoming.is_some() || ended.is_some() {
-                (days * 24) / usize::from((*block_hours).max(1)) + 1
-            } else {
-                1
+            let blocks = (days * 24) / usize::from((*block_hours).max(1));
+            match (upcoming.is_some(), ended.is_some()) {
+                (true, true) => blocks + 2,
+                (true, false) | (false, true) => blocks + 1,
+                (false, false) => 1,
             }
         }
         GuidePlan::Gaps(config) => (days * 24) / usize::from(config.block_hours.max(1)),
@@ -366,6 +374,7 @@ fn try_source_for_item(
         return StrategyAttempt::NoMatch { blocked_by_real };
     };
 
+    let source_idx_u16 = u16::try_from(source.source_idx).unwrap_or(u16::MAX);
     if state.guide.get(&id).is_none() {
         {
             let source_stats = state.stats_mut(&source.limit_key, &source.label, source.config.max_channels);
@@ -396,9 +405,13 @@ fn try_source_for_item(
             plan,
             window: Arc::clone(&source.window),
         });
-        let source_idx_u16 = u16::try_from(source.source_idx).unwrap_or(u16::MAX);
         state.origins.insert(fold_epg_id_arc(&id), (Arc::clone(input_name), source_idx_u16));
-    } else {
+    } else if with_folded_epg_id(&id, |folded| {
+        state
+            .origins
+            .get(folded)
+            .is_some_and(|(origin_input, origin_idx)| origin_input == input_name && *origin_idx == source_idx_u16)
+    }) {
         let source_stats = state.stats_mut(&source.limit_key, &source.label, source.config.max_channels);
         source_stats.record_match(strategy);
     }

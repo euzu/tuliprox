@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     parser::xmltv::TVGuide,
     processor::generated_epg::{
-        attach_generated_epg, capture_generated_epg_for_slice, retain_generated_epg_referenced_by_groups,
-        TargetGeneratedEpg,
+        attach_generated_epg, capture_generated_epg_for_slice, estimate_plan_programmes,
+        retain_generated_epg_referenced_by_groups, TargetGeneratedEpg,
     },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -1003,4 +1003,255 @@ fn analytics_counts_generated_ids_as_covered_and_labels_source_generated() {
     assert_eq!(catchup_without_epg_csv, "group,name,epg_channel_id,input,type,days\n");
     assert!(!unmapped_csv.contains("PPV 1"));
     assert!(unmapped_csv.contains("Unmatched"));
+}
+
+#[test]
+fn event_programme_estimate_matches_expand_for_filler_surrounds_the_event() {
+    let now = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap().and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp();
+    let window = tuliprox_core::model::GuideWindow { timezone: chrono_tz::Tz::UTC, days_past: 0, days_future: 0, now };
+    let mut strategy_dto = NamePatternStrategyDto {
+        pattern: r"(?<title>.+?) (?<date>\d\d\.\d\d) (?<start>\d{1,2}:\d{2})".to_string(),
+        date_format: Some("%d.%m".to_string()),
+        duration_minutes: 180,
+        title: Some("{title}".to_string()),
+        upcoming_title: Some("Soon".to_string()),
+        ended_title: Some("Over".to_string()),
+        filler_block_hours: 12,
+        ..Default::default()
+    };
+    let src = compile_generated_source(
+        "filler_event",
+        0,
+        GeneratedEpgSourceDto {
+            filter: r#"Group = "Events""#.to_string(),
+            days_past: 0,
+            days_future: 0,
+            strategies: vec![EpgStrategyDto::NamePattern(Box::new(strategy_dto.clone()))],
+            ..Default::default()
+        },
+    );
+    let strategy = &src.generated.as_ref().unwrap().strategies[0];
+    let plan = tuliprox_parser::guide_gen::capture("Game 02.01 14:00", strategy, &window).expect("event");
+    let expanded = tuliprox_parser::guide_gen::expand(&"tp-gen.test".intern(), &plan, &window, &[]).expect("expand");
+
+    assert_eq!(expanded.len(), 4);
+    assert_eq!(estimate_plan_programmes(&plan, &window), expanded.len());
+
+    // Without ended filler it is blocks + 1 = 3.
+    strategy_dto.ended_title = None;
+    let src_upcoming = compile_generated_source(
+        "filler_upcoming",
+        0,
+        GeneratedEpgSourceDto {
+            filter: r#"Group = "Events""#.to_string(),
+            days_past: 0,
+            days_future: 0,
+            strategies: vec![EpgStrategyDto::NamePattern(Box::new(strategy_dto))],
+            ..Default::default()
+        },
+    );
+    let plan_upcoming = tuliprox_parser::guide_gen::capture(
+        "Game 02.01 14:00",
+        &src_upcoming.generated.as_ref().unwrap().strategies[0],
+        &window,
+    )
+    .expect("event");
+    let expanded_upcoming =
+        tuliprox_parser::guide_gen::expand(&"tp-gen.test".intern(), &plan_upcoming, &window, &[]).expect("expand");
+    assert_eq!(expanded_upcoming.len(), 3);
+    assert_eq!(estimate_plan_programmes(&plan_upcoming, &window), expanded_upcoming.len());
+}
+
+#[test]
+fn record_match_ignores_later_source_reusing_override_fixed_id() {
+    let now = fixed_now();
+    let src_a = compile_generated_source(
+        "src_a",
+        0,
+        GeneratedEpgSourceDto {
+            filter: r#"Group = "A""#.to_string(),
+            strategies: vec![channel_name_strategy(None, "{name}", 2)],
+            ..Default::default()
+        },
+    );
+    let src_b = compile_generated_source(
+        "src_b",
+        1,
+        GeneratedEpgSourceDto {
+            filter: r#"Group = "B""#.to_string(),
+            strategies: vec![channel_name_strategy(None, "{name}", 2)],
+            ..Default::default()
+        },
+    );
+    let input =
+        ConfigInput { name: "prov".intern(), epg: Some(epg_config(vec![src_a, src_b])), ..ConfigInput::default() };
+    let first_a = live_item("prov", "1", "Ch A1", "A", Some("fixed.shared"), "http://ex/1.ts");
+    let second_a = live_item("prov", "2", "Ch A2", "A", Some("fixed.shared"), "http://ex/2.ts");
+    let first_b = live_item("prov", "3", "Ch B1", "B", Some("fixed.shared"), "http://ex/3.ts");
+    let mut locked = HashMap::new();
+    for ch in [&first_a, &second_a, &first_b] {
+        locked.insert(
+            ch.header.uuid,
+            Arc::new(ItemOverride {
+                epg_channel_id: FieldDelta::Set("fixed.shared".to_string()),
+                ..Default::default()
+            }),
+        );
+    }
+
+    let mut fp = fetched_playlist(
+        &input,
+        vec![
+            PlaylistGroup {
+                id: 1,
+                title: "A".intern(),
+                channels: vec![first_a, second_a],
+                xtream_cluster: XtreamCluster::Live,
+            },
+            PlaylistGroup { id: 2, title: "B".intern(), channels: vec![first_b], xtream_cluster: XtreamCluster::Live },
+        ],
+    );
+    let mut state = TargetGeneratedEpg::new(MAX_GENERATED_PROGRAMMES);
+    capture_generated_epg_for_slice(&m3u_target("t"), &mut fp, &[], &locked, &mut state, now);
+
+    assert_eq!(state.named_source_match_counts("src_a"), Some((2, 0, 0)));
+    assert_eq!(state.named_source_match_counts("src_b"), None);
+}
+
+fn xmltv_test_source(url: &str) -> EpgSource {
+    EpgSource {
+        name: None,
+        account_input: None,
+        source_type: tuliprox_core::model::EpgSourceType::Xmltv,
+        url: url.to_string(),
+        priority: 0,
+        logo_override: false,
+        channel_id: None,
+        channel_title: None,
+        match_names: Vec::new(),
+        ics: None,
+        cache_duration_seconds: None,
+        generated: None,
+    }
+}
+
+fn active_real_epg(now: i64, channel_ids: &[&str], source_idx: u16) -> Epg {
+    let children = channel_ids
+        .iter()
+        .map(|id| {
+            let mut ch = EpgChannel::new((*id).intern());
+            ch.programmes.push(EpgProgramme::new(now - 60, now + 3600, (*id).intern()));
+            Arc::new(ch)
+        })
+        .collect();
+    Epg {
+        priority: 0,
+        logo_override: false,
+        attributes: None,
+        children,
+        channel_sources: Some(vec![source_idx; channel_ids.len()]),
+        input_name: Some("prov".intern()),
+        generated: Arc::default(),
+    }
+}
+
+#[test]
+fn analytics_skips_generated_coverage_for_blocks_or_event_over_active_real_guide_but_keeps_gaps() {
+    let now = i64::try_from(shared::utils::current_time_secs()).unwrap_or(fixed_now());
+    let src_blocks = compile_generated_source(
+        "gen_blocks",
+        0,
+        GeneratedEpgSourceDto {
+            filter: r#"Group = "BlocksGroup""#.to_string(),
+            override_epg: true,
+            days_past: 1,
+            days_future: 3,
+            strategies: vec![channel_name_strategy(None, "{name}", 2)],
+            ..Default::default()
+        },
+    );
+    let src_gaps = compile_generated_source(
+        "gen_gaps",
+        1,
+        GeneratedEpgSourceDto {
+            filter: r#"Group = "GapsGroup""#.to_string(),
+            days_past: 1,
+            days_future: 3,
+            strategies: vec![gap_fill_strategy("Filler")],
+            ..Default::default()
+        },
+    );
+    let input = ConfigInput {
+        name: "prov".intern(),
+        epg: Some(epg_config(vec![src_blocks, src_gaps, xmltv_test_source("http://example.invalid/epg.xml")])),
+        ..ConfigInput::default()
+    };
+
+    let ch_blocks = live_item("prov", "1", "Ch Blocks", "BlocksGroup", Some("real.blocks"), "http://ex/1.ts");
+    let ch_gaps = live_item("prov", "2", "Ch Gaps", "GapsGroup", Some("real.gaps"), "http://ex/2.ts");
+    let mut locked = HashMap::new();
+    locked.insert(
+        ch_blocks.header.uuid,
+        Arc::new(ItemOverride { epg_channel_id: FieldDelta::Set("real.blocks".to_string()), ..Default::default() }),
+    );
+
+    let real_epg = active_real_epg(now, &["real.blocks", "real.gaps"], 2);
+    let mut fp = FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![
+            PlaylistGroup {
+                id: 1,
+                title: "BlocksGroup".intern(),
+                channels: vec![ch_blocks],
+                xtream_cluster: XtreamCluster::Live,
+            },
+            PlaylistGroup {
+                id: 2,
+                title: "GapsGroup".intern(),
+                channels: vec![ch_gaps],
+                xtream_cluster: XtreamCluster::Live,
+            },
+        ])
+        .into_source(),
+        epg: Some(TVGuide::new(vec![])),
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    };
+
+    let mut gen_state = TargetGeneratedEpg::new(MAX_GENERATED_PROGRAMMES);
+    capture_generated_epg_for_slice(
+        &m3u_target("t"),
+        &mut fp,
+        std::slice::from_ref(&real_epg),
+        &locked,
+        &mut gen_state,
+        now,
+    );
+
+    let groups = fp.source.take_groups();
+    let analytics_input = TargetAnalyticsInput::new(Arc::new(SourceAnalyticsInfo {
+        inputs: vec![TargetInputInfo { name: "prov".to_string(), epg: input.epg.clone() }],
+        raw_counts: TargetAnalyticsRawCounts { live: 2, vod: 0, series: 0 },
+        ..Default::default()
+    }));
+
+    let (dto, ..) = crate::processor::compute_target_analytics_with_generated(
+        "/tmp",
+        &analytics_input,
+        &groups,
+        &groups,
+        &[real_epg],
+        Some((&gen_state.guide, &gen_state.origins)),
+        None,
+    );
+
+    let epg_analytics = dto.epg.expect("epg analytics");
+    assert_eq!(epg_analytics.mapped, 2);
+    assert_eq!(epg_analytics.sources.len(), 3);
+    assert_eq!(epg_analytics.sources[0].name.as_deref(), Some("gen_blocks"));
+    assert_eq!(epg_analytics.sources[0].mapped_channels, 0);
+    assert_eq!(epg_analytics.sources[0].guide_days, None);
+    assert_eq!(epg_analytics.sources[1].name.as_deref(), Some("gen_gaps"));
+    assert_eq!(epg_analytics.sources[1].mapped_channels, 1);
+    assert!(epg_analytics.sources[1].guide_days.is_some_and(|days| days >= 3));
+    assert_eq!(epg_analytics.sources[2].mapped_channels, 2);
 }

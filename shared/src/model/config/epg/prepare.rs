@@ -15,10 +15,9 @@ impl NamedEpgSourceDto {
             return Err(TuliproxError::ConfigEpg("An entry in epg_sources has no name".to_string()));
         }
         let refused = |reason: &str| TuliproxError::ConfigEpg(format!("EPG source '{}': {reason}", self.name));
-        self.input = self.input.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
         match (self.source_type, self.generated.as_mut()) {
             (EpgSourceTypeDto::Generated, Some(generated)) => {
-                if self.input.is_some() || !self.url.trim().is_empty() {
+                if self.input.is_some() || !self.url.is_empty() {
                     return Err(refused("'url' and 'input' are not possible with type: generated"));
                 }
                 generated.prepare(templates).map_err(|err| refused(err.message()))?;
@@ -29,6 +28,7 @@ impl NamedEpgSourceDto {
             (_, Some(_)) => return Err(refused("'generated' is only possible with type: generated")),
             (_, None) => {}
         }
+        self.input = self.input.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
         match (self.is_auto(), self.input.is_some()) {
             (true, false) => return Err(refused("url: auto needs the name of an input in 'input'")),
             (false, true) => return Err(refused("'input' is only possible with url: auto")),
@@ -98,6 +98,9 @@ impl EpgSourceDto {
     }
 
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
+        if self.source_type == EpgSourceTypeDto::Generated {
+            return self.prepare_generated();
+        }
         self.url = self.url.trim().to_string();
         self.channel_id =
             self.channel_id.take().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());

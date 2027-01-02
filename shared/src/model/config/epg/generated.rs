@@ -20,7 +20,7 @@ use crate::{
 };
 use chrono::format::{Item, StrftimeItems};
 use regex::{Regex, RegexBuilder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// A value compiled from the settings. It is not a setting itself, so it never makes two settings differ.
 #[derive(Debug, Clone)]
@@ -274,7 +274,7 @@ fn check_timezone(field: &str, timezone: &str) -> Result<(), TuliproxError> {
         .map_err(|_| refused(format!("{field} '{timezone}' is not a valid IANA timezone")))
 }
 
-fn check_block_hours(field: &str, block_hours: u8) -> Result<(), TuliproxError> {
+pub(super) fn check_block_hours(field: &str, block_hours: u8) -> Result<(), TuliproxError> {
     if block_hours == 0 || block_hours > 24 || 24 % block_hours != 0 {
         return Err(refused(format!("{field} must divide 24 evenly, got {block_hours}")));
     }
@@ -362,10 +362,19 @@ impl NamePatternStrategyDto {
             *timezone = timezone.trim().to_string();
             check_timezone("timezone", timezone)?;
         }
-        for (alias, timezone) in &self.tz_aliases {
-            if alias.trim().is_empty() {
+        let mut seen_aliases = HashSet::with_capacity(self.tz_aliases.len());
+        for (alias, timezone) in &mut self.tz_aliases {
+            let normalized = alias.trim().to_uppercase();
+            if normalized.is_empty() {
                 return Err(refused("tz_aliases has an empty abbreviation"));
             }
+            if !seen_aliases.insert(normalized) {
+                return Err(refused(format!(
+                    "tz_aliases has duplicate abbreviation '{}' (keys are matched case-insensitively)",
+                    alias.trim()
+                )));
+            }
+            *timezone = timezone.trim().to_string();
             check_timezone("tz_aliases", timezone)?;
         }
         if self.duration_minutes == 0 || self.duration_minutes > MAX_GENERATED_EPG_DURATION_MINUTES {

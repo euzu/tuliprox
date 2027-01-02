@@ -189,7 +189,8 @@ fn an_end_not_after_the_start_is_on_the_next_day() {
 
     assert_eq!(stops("Game 20:00-22:15"), Ok(utc(2027, 1, 2, 22, 15)));
     assert_eq!(stops("Game 20:00-01:00"), Ok(utc(2027, 1, 3, 1, 0)));
-    assert_eq!(stops("Game 20:00-20:00"), Ok(utc(2027, 1, 3, 20, 0)));
+    // A 24 hour event that started yesterday at 20:00 is still running at noon.
+    assert_eq!(stops("Game 20:00-20:00"), Ok(utc(2027, 1, 2, 20, 0)));
     assert_eq!(stops("Game 20:00-31:00"), Err(CaptureMiss::Time));
 }
 
@@ -374,4 +375,30 @@ fn gap_filling_names_the_channel_and_shares_fixed_settings() {
 
     let plan = capture("News", &GuideStrategy::GapFill(named), &window).expect("gaps");
     assert!(matches!(plan, GuidePlan::Gaps(config) if config.title == "News: nothing"));
+}
+
+#[test]
+fn gap_filling_empty_or_whitespace_title_falls_back_to_default_title() {
+    let window = window(Tz::UTC, utc(2027, 1, 2, 12, 0), 0, 0);
+    for raw_title in ["", "   "] {
+        let plan = capture("News", &GuideStrategy::GapFill(gap_settings(raw_title)), &window).expect("gaps");
+        let programmes = expanded(&plan, &window, &[]);
+        assert_eq!(programmes.len(), 6);
+        assert!(
+            programmes.iter().all(|p| p.title.as_deref() == Some(DEFAULT_ICS_DUMMY_TITLE)),
+            "raw_title={raw_title:?}, got={:?}",
+            programmes.first().and_then(|p| p.title.as_deref())
+        );
+    }
+}
+
+#[test]
+fn undated_event_with_end_uses_wall_clock_length_for_lookback() {
+    let strategy = event_strategy(r"^(?<title>.+?) (?<start>\d{1,2}:\d{2})-(?<end>\d{1,2}:\d{2})$");
+    let now = utc(2027, 1, 3, 0, 30);
+
+    assert_eq!(
+        event(strategy, "UFC 18:00-02:00", now),
+        Ok((utc(2027, 1, 2, 18, 0), utc(2027, 1, 3, 2, 0), "UFC".to_string()))
+    );
 }

@@ -122,12 +122,7 @@ impl IcsDummyConfigDto {
 
 pub(super) fn validate_ics_config(config: &IcsEpgSourceConfigDto) -> Result<(), TuliproxError> {
     validate_ics_timezone(&config.timezone)?;
-    let block_hours = config.dummy.block_hours;
-    if block_hours == 0 || block_hours > 24 || 24 % block_hours != 0 {
-        return Err(TuliproxError::ConfigEpg(format!(
-            "ics.dummy.block_hours must divide 24 evenly, got {block_hours}"
-        )));
-    }
+    super::generated::check_block_hours("ics.dummy.block_hours", config.dummy.block_hours)?;
     if config.max_events == 0 {
         return Err(TuliproxError::ConfigEpg("ics.max_events must be greater than 0".to_string()));
     }

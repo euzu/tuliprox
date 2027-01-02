@@ -175,6 +175,9 @@ fn name_pattern_zones_and_duration_are_checked() {
     assert_refused(pattern("timezone: Paris"), "timezone 'Paris' is not a valid IANA timezone");
     assert_refused(pattern("tz_aliases: {CT: Nowhere}"), "tz_aliases 'Nowhere' is not a valid IANA timezone");
     assert_refused(pattern("tz_aliases: {'': UTC}"), "tz_aliases has an empty abbreviation");
+    assert_refused(pattern("tz_aliases: {ET: America/New_York, et: Europe/Berlin}"), "tz_aliases");
+    assert_refused(pattern("tz_aliases: {' ET ': America/New_York, et: Europe/Berlin}"), "tz_aliases");
+    assert_eq!(pattern("tz_aliases: {CT: ' Europe/Berlin '}"), Ok(()));
     assert_refused(pattern("duration_minutes: 0"), "duration_minutes must be between 1 and 1440");
     assert_refused(pattern("duration_minutes: 1441"), "duration_minutes must be between 1 and 1440");
 }
@@ -185,9 +188,22 @@ fn a_generated_source_has_no_download_settings() {
     let named = |extra: &str| prepare_named(&format!("{{name: gen, type: generated, {block}, {extra}}}"));
 
     assert_refused(named("url: http://example.invalid/x.xml"), "'url' and 'input' are not possible");
+    assert_refused(named("url: '   '"), "'url' and 'input' are not possible");
     assert_refused(named("url: auto"), "'url' and 'input' are not possible");
     assert_refused(named("input: tv"), "'url' and 'input' are not possible");
-    for extra in ["cache_duration: 1h", "channel_id: a", "channel_title: a", "match_names: [a]", "ics: {}"] {
+    assert_refused(named("input: ''"), "'url' and 'input' are not possible");
+    for extra in [
+        "cache_duration: 1h",
+        "cache_duration: bad",
+        "cache_duration: ''",
+        "channel_id: a",
+        "channel_id: ''",
+        "channel_title: a",
+        "channel_title: ' '",
+        "match_names: [a]",
+        "match_names: ['']",
+        "ics: {}",
+    ] {
         assert_refused(named(extra), "are not possible for a generated EPG source");
     }
     assert_refused(prepare_named("{name: gen, type: generated}"), "type: generated needs a 'generated' block");
