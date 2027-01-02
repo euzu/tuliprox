@@ -409,3 +409,113 @@ async fn intentional_deferred_open_retains_provider_grace_handle() {
     app_state.connection_manager.release_managed_provider_handle(details.provider_handle.take());
     app_state.connection_manager.release_provider_handle(Some(holder_handle));
 }
+
+#[tokio::test]
+async fn create_stream_response_details_returns_error_and_releases_handle_when_current_session_missing() {
+    let app_state = create_test_provider_app_state();
+    let provider_name = "provider_1".intern();
+    let input = app_state.app_config.get_input_by_name(&provider_name).expect("provider input");
+    let stream_url = "http://provider-1.example/live/user1/pass1/100.ts";
+    let channel = create_test_live_channel(stream_url);
+    let addr: SocketAddr = "127.0.0.1:55232".parse().expect("socket addr");
+    let fingerprint = create_test_fingerprint(addr);
+
+    let res = create_stream_response_details(
+        &app_state,
+        &get_stream_options(&app_state.app_config, StreamResponseMode::Stream),
+        stream_url,
+        "missing-session-user",
+        &fingerprint,
+        &HeaderMap::new(),
+        &input,
+        &channel,
+        PlaylistItemType::Live,
+        crate::api::model::ProviderContentRepresentationMode::PreserveOrigin,
+        false,
+        UserConnectionPermission::Allowed,
+        None,
+        None,
+        true,
+        false,
+        VirtualId::new(channel.virtual_id),
+        0,
+        crate::api::model::ConnectionKind::Normal,
+        false,
+        Some("nonexistent-token"),
+        None,
+        false,
+        None,
+        None,
+        Some(crate::api::api_utils::CurrentSessionGuard {
+            username: "missing-session-user",
+            token: "nonexistent-token",
+            identity: tuliprox_session::SessionIdentity { incarnation: 1, binding_generation: 1 },
+        }),
+        None,
+    )
+    .await;
+    let Err(err) = res else {
+        panic!("missing current session must fail");
+    };
+
+    assert!(err.to_string().contains("playback session ended or switched provider account"));
+    assert_eq!(app_state.active_provider.get_provider_connections_count(), 0);
+}
+
+#[tokio::test]
+async fn create_stream_response_details_returns_custom_reason_and_input_name_when_provider_exhausted() {
+    let app_state = create_test_provider_app_state();
+    let provider_name = "provider_1".intern();
+    let holder_addr: SocketAddr = "127.0.0.1:55233".parse().expect("socket addr");
+    let req_addr: SocketAddr = "127.0.0.1:55234".parse().expect("socket addr");
+    let holder_handle = app_state
+        .active_provider
+        .acquire_exact_connection_with_grace(
+            &provider_name,
+            &holder_addr,
+            false,
+            0,
+            crate::api::model::ConnectionKind::Normal,
+        )
+        .expect("holder occupies the provider slot");
+    let input = app_state.app_config.get_input_by_name(&provider_name).expect("provider input");
+    let stream_url = "http://provider-1.example/live/user1/pass1/100.ts";
+    let channel = create_test_live_channel(stream_url);
+
+    let details = create_stream_response_details(
+        &app_state,
+        &get_stream_options(&app_state.app_config, StreamResponseMode::Stream),
+        stream_url,
+        "exhausted-user",
+        &create_test_fingerprint(req_addr),
+        &HeaderMap::new(),
+        &input,
+        &channel,
+        PlaylistItemType::Live,
+        crate::api::model::ProviderContentRepresentationMode::PreserveOrigin,
+        false,
+        UserConnectionPermission::Allowed,
+        None,
+        None,
+        false,
+        false,
+        VirtualId::new(channel.virtual_id),
+        0,
+        crate::api::model::ConnectionKind::Normal,
+        false,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("exhausted provider returns custom stream details");
+
+    assert_eq!(details.custom_reason, Some(crate::api::model::ProviderStreamCustomReason::ProviderExhausted));
+    assert_eq!(details.provider_name.as_deref(), Some("provider_1"));
+    assert!(details.provider_handle.is_none());
+    app_state.connection_manager.release_provider_handle(Some(holder_handle));
+}

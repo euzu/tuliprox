@@ -95,6 +95,7 @@ mod plugin_epg;
 mod plugin_output;
 mod resources;
 mod target;
+mod target_finalize;
 mod transform;
 
 pub use self::{analytics::*, ingest::*, overrides::*, resources::*, target::*, transform::*};

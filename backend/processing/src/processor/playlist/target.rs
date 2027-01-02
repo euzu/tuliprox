@@ -658,7 +658,7 @@ async fn load_target_bouquet_filter<E: EventSink + Clone + 'static, M: MetadataU
 }
 
 /// An empty result keeps the previous playlist. With single channels that is easy to miss, so it is a warning then.
-async fn log_empty_playlist(config: &AppConfig, target_name: &str) {
+pub(super) async fn log_empty_playlist(config: &AppConfig, target_name: &str) {
     let stored = tuliprox_repository::load_target_bouquet(config, target_name).await.ok().flatten();
     match stored.map_or(0, |file| file.bouquet.channel_count()) {
         0 => info!("Playlist is empty: {target_name}"),
@@ -1001,7 +1001,11 @@ pub(crate) fn spill_epg_to_disk(
 /// Merges the guides of all sources into the guide of `target`. With `on_disk` every source is
 /// drained to a temp tree first. A failed spill is an error and never falls back to memory,
 /// because large feeds would run out of it.
-fn merge_target_epg(target: &ConfigTarget, sources: Vec<Epg>, on_disk: bool) -> Result<Option<Epg>, TuliproxError> {
+pub(super) fn merge_target_epg(
+    target: &ConfigTarget,
+    sources: Vec<Epg>,
+    on_disk: bool,
+) -> Result<Option<Epg>, TuliproxError> {
     let movie_channels = target.movie_guide_channels();
     let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
     let output_rows: PreserveProgrammeRows<'_> = movie_channels.as_ref().map(|_| &keep_output_rows as _);
@@ -1213,7 +1217,7 @@ type ChnoKey = (UUIDType, u32);
 
 /// Plugin channel numbers of one target, computed once for the first view and
 /// reused for the second so a channel has one number in both.
-type PluginChnos = Option<HashMap<ChnoKey, u32>>;
+pub(super) type PluginChnos = Option<HashMap<ChnoKey, u32>>;
 
 fn chno_keys(items: &[&PlaylistItem]) -> Vec<ChnoKey> {
     let mut seen: HashMap<UUIDType, u32> = HashMap::new();
@@ -1806,7 +1810,7 @@ pub(crate) fn collect_music_track_ids(playlist: &[PlaylistGroup]) -> Vec<String>
 }
 
 /// Nothing is published: keep the previous metrics and CSV, only record the run.
-async fn record_unchanged_target_analytics(
+pub(super) async fn record_unchanged_target_analytics(
     config: &tuliprox_core::model::Config,
     target_name: &str,
     analytics_input: &TargetAnalyticsInput,
@@ -1867,7 +1871,6 @@ pub(super) fn publishes(target: &ConfigTarget, lineup_written: bool) -> bool {
         || (has(&[TargetType::Subsonic]) && !has(&[TargetType::M3u, TargetType::Xtream]))
 }
 
-#[allow(clippy::too_many_lines)]
 async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: Arc<PlaylistProcessingContext<E, M, P>>,
     mut prepared: PreparedTarget,
@@ -1875,43 +1878,22 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     report: &mut PluginRunReport,
 ) -> (Result<(), Vec<TuliproxError>>, Vec<TuliproxError>) {
     let config = ctx.config.config.load_full();
-    let target = &prepared.target;
-    let channel_order = prepared.channel_order;
-    let mut new_playlist = prepared.playlist;
-    let mut new_epg = prepared.epg;
-    let hidden_eligible_items = prepared.hidden_eligible_items;
+    let target = prepared.target.clone();
     let mut errors = Vec::new();
     let broadcast_step = create_broadcast_callback(&ctx.events, &ctx.run_id, ctx.execution_order);
     let mut step = StepMeasure::new(&target.name, broadcast_step);
 
-    let pending_failover_groups =
-        process_target_failover_groups(&ctx.config, target, &mut new_playlist, &mut step, &mut errors);
-    // Members folded into their group channel are a merge, not a loss.
-    if prepared.catchup_loss.is_active() {
-        let merged_catchup_members = merged_catchup_members(&pending_failover_groups.groups);
-        prepared.catchup_loss.record_failover_merge(merged_catchup_members);
-    }
-    let adopt_guide_ids = target.options.as_ref().is_none_or(ConfigTargetOptions::adopt_guide_epg_id_case);
-    let mut fixed_epg_ids = {
-        let mut locked = prepared.overrides.target_locked();
-        lock_group_representatives(&pending_failover_groups.groups, &mut locked);
-        locked.iter().filter_map(|(id, ov)| (!ov.epg_channel_id.is_keep()).then_some(*id)).collect::<HashSet<_>>()
-    };
+    let (pending_failover_groups, fixed_epg_ids) = super::target_finalize::prepare_target_failover_and_favourites(
+        &ctx,
+        &target,
+        &mut prepared,
+        &mut step,
+        &mut errors,
+    );
 
-    if let Some(favourites) = target.favourites.as_deref() {
-        step.broadcast("Processing favourites for '{}' playlist", &target.name);
-        copy_favourites(&mut new_playlist, favourites, |source, alias| {
-            if has_fixed_epg_id(source, &fixed_epg_ids) {
-                fixed_epg_ids.insert(alias);
-            }
-            prepared.catchup_loss.note_copy(alias);
-        });
-        log_memory_snapshot(format!("target '{}' after_favourites", target.name).as_str());
-    }
-
-    let library_empty = prepared.library_empty.for_filtered_playlist(&new_playlist);
+    let library_empty = prepared.library_empty.for_filtered_playlist(&prepared.playlist);
     if !ctx.replace_target_contents
-        && new_playlist.is_empty()
+        && prepared.playlist.is_empty()
         && prepared.accepted_empty_clusters.is_empty()
         && !prepared.intentional_empty
         && !library_empty.replaces_empty_target()
@@ -1922,393 +1904,74 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         return (Ok(()), errors);
     }
 
-    let group_uuids: HashSet<UUIDType> = pending_failover_groups.groups.iter().map(|p| p.group_uuid).collect();
-    let eligible_catalog = match prepare_eligible_catalog(
-        &ctx.plugins,
-        target,
-        new_playlist,
-        &group_uuids,
+    let (mut finalized_views, mut errors) = match super::target_finalize::build_and_finalize_target_views(
+        &ctx,
+        &config,
+        &target,
+        prepared.playlist,
+        &prepared.hidden_eligible_items,
+        prepared.channel_order.as_deref(),
+        &prepared.overrides,
+        pending_failover_groups,
+        &library_empty,
+        prepared.accepted_empty_clusters,
+        prepared.intentional_empty,
+        &prepared.analytics_input,
+        &mut prepared.catchup_loss,
+        tmdb_client,
         &mut step,
         report,
-        Some(&mut prepared.catchup_loss),
+        errors,
     )
     .await
     {
-        Ok(catalog) => catalog,
-        Err(abort) => {
-            step.stop("");
-            return (Err(vec![TuliproxError::Plugin(abort.to_string())]), errors);
-        }
+        super::target_finalize::FinalizeStageOutcome::Continue(views) => views,
+        super::target_finalize::FinalizeStageOutcome::Return(early) => return early,
     };
-    let mut views = prepare_target_playlist_views(&ctx.client, tmdb_client, target, eligible_catalog).await;
-    views.failover_groups = pending_failover_groups;
-    if ctx.replace_target_contents {
-        if !errors.is_empty() {
-            return (Err(errors), Vec::new());
-        }
-        if let Some(reason) = views.curation_failure {
-            return (Err(vec![TuliproxError::RepositoryPlaylist(reason.to_string())]), errors);
-        }
-    }
 
-    if !ctx.replace_target_contents
-        && views.base.is_empty()
-        && views.xtream.is_none()
-        && views.publication_plan == PlaylistPublicationPlan::Ordinary
-        && prepared.accepted_empty_clusters.is_empty()
-        && !prepared.intentional_empty
-        && !library_empty.replaces_empty_target()
-    {
-        step.stop("");
-        log_empty_playlist(&ctx.config, &target.name).await;
-        record_unchanged_target_analytics(&config, &target.name, &prepared.analytics_input).await;
-        return (Ok(()), errors);
-    }
-
-    let locked_map = prepared.overrides.target_locked.lock().clone();
-    let locked = if locked_map.is_empty() { None } else { Some(&locked_map) };
-    if let Some(locked) = locked {
-        reapply_to_groups(&mut views.base, locked);
-        if let Some(ref mut xtream) = views.xtream {
-            reapply_to_groups(xtream, locked);
-        }
-    }
-    if views.publication_plan != PlaylistPublicationPlan::Ordinary {
-        step.tick("target curation");
-        log_memory_snapshot(format!("target '{}' after_curation", target.name).as_str());
-    }
-
-    // Plugin channel numbers are computed on the first view and reused on the second.
-    let mut chnos = PluginChnos::default();
-    let finalized = finalize_playlist_view(
-        &ctx.plugins,
-        target,
-        views.base,
-        &mut step,
-        PlaylistViewKind::Base,
-        &mut chnos,
-        report,
-        locked,
-        channel_order.as_deref(),
-        &views.failover_groups.groups,
-    )
-    .await;
-    let mut finalized_base = match finalized {
-        Ok(playlist) => playlist,
-        Err(abort) => {
-            step.stop("");
-            return (Err(vec![TuliproxError::Plugin(abort.to_string())]), errors);
-        }
-    };
-    let mut finalized_xtream = match views.xtream {
-        Some(playlist) => {
-            match finalize_playlist_view(
-                &ctx.plugins,
-                target,
-                playlist,
-                &mut step,
-                PlaylistViewKind::Xtream,
-                &mut chnos,
-                report,
-                locked,
-                channel_order.as_deref(),
-                &views.failover_groups.groups,
-            )
-            .await
-            {
-                Ok(playlist) => Some(playlist),
-                Err(abort) => {
-                    step.stop("");
-                    return (Err(vec![TuliproxError::Plugin(abort.to_string())]), errors);
-                }
-            }
-        }
-        None => None,
-    };
-    if ctx.replace_target_contents && report.hooks.iter().any(|hook| hook.errors > 0) {
-        return (Err(vec![TuliproxError::Plugin("A target finalization plugin failed".to_string())]), errors);
-    }
-    // Judge hidden candidates at their finalized channel numbers,
-    // not the raw numbers they kept when the partition took them
-    // out of the pipeline.
-    let (persist_admitted_hidden_owned, persist_admitted_xtream_owned) = admitted_hidden_per_view(
-        &hidden_eligible_items,
-        &finalized_base,
-        finalized_xtream.as_deref(),
-        target.filter.persist.as_ref(),
-        chnos.as_ref(),
-        locked,
-    );
-    let watch_is_xtream = finalized_xtream.is_some();
-    apply_persist_filter_with_loss_tracker(
-        target,
-        &mut finalized_base,
-        (!watch_is_xtream).then_some(&mut prepared.catchup_loss),
-    );
-    if let Some(xtream) = &mut finalized_xtream {
-        apply_persist_filter_with_loss_tracker(target, xtream, watch_is_xtream.then_some(&mut prepared.catchup_loss));
-    }
-    drop(locked_map);
-    let persist_admitted_hidden: Vec<&PlaylistItem> = persist_admitted_hidden_owned.iter().collect();
+    let persist_admitted_hidden: Vec<&PlaylistItem> = finalized_views.persist_admitted_hidden_owned.iter().collect();
     let persist_admitted_xtream: Option<Vec<&PlaylistItem>> =
-        persist_admitted_xtream_owned.as_ref().map(|items| items.iter().collect());
-    retain_epg_referenced_by_groups(&finalized_base, &mut new_epg);
-
-    let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
-    let output_specs: Vec<CatchupOutputSpec> = target
-        .output
-        .iter()
-        .map(|output| CatchupOutputSpec { output: TargetType::from(output), filter: output.filter().cloned() })
-        .collect();
-    let loss_data = CatchupLossData { summary: prepared.catchup_loss.summary(), outputs: output_specs };
-    let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) = compute_target_analytics(
-        &config.storage_dir,
-        &prepared.analytics_input,
-        &finalized_base,
-        watch_playlist,
-        &new_epg,
-        Some(&loss_data),
-    );
-
-    // Merging a guide takes seconds and may write temp files, so it stays off the async threads.
-    let guide_target = target.clone();
-    let on_disk = config.disk_based_processing;
-    let merged = tokio::task::spawn_blocking(move || merge_target_epg(&guide_target, new_epg, on_disk))
+        finalized_views.persist_admitted_xtream_owned.as_ref().map(|items| items.iter().collect());
+    let (merged_epg, analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) =
+        match super::target_finalize::merge_and_adopt_target_epg(
+            &config,
+            &target,
+            prepared.epg,
+            &mut finalized_views.base,
+            finalized_views.xtream.as_deref_mut(),
+            &prepared.analytics_input,
+            &prepared.catchup_loss,
+            &fixed_epg_ids,
+            &mut step,
+            &mut errors,
+        )
         .await
-        .unwrap_or_else(|err| Err(TuliproxError::RepositoryXtream(format!("EPG merge task failed: {err}"))));
-    // Errors are pushed to `errors` rather than `?` because the function returns
-    // `(Result, Vec<TuliproxError>)`, not `Result` directly. A failed merge skips the
-    // persist step entirely: continuing with `merged_epg = None` would overwrite the
-    // existing on-disk EPG with nothing and discard the previously persisted artifact
-    // on a transient error.
-    let merged_epg = match merged {
-        Ok(epg) => epg,
-        Err(err) => {
-            let result_error = TuliproxError::new(err.kind(), err.message());
-            errors.push(err);
-            persist_target_analytics(
-                &config,
-                &target.name,
-                analytics_dto,
-                &unmapped_csv,
-                &catchup_without_epg_csv,
-                &catchup_loss_csv,
-                TargetAnalyticsOutcome::Failed,
-            )
-            .await;
-            step.stop("EPG merge failed; skipping persist to preserve existing EPG");
-            log_memory_snapshot(format!("target '{}' after_persist", target.name).as_str());
-            return (Err(vec![result_error]), errors);
-        }
-    };
-    if let Some(guide) = merged_epg.as_ref().filter(|_| adopt_guide_ids) {
-        adopt_published_guide_ids(guide, &mut finalized_base, finalized_xtream.as_deref_mut(), &fixed_epg_ids);
-    }
-    let library_empty = library_empty.for_filtered_playlist(&finalized_base);
-    let stage_plugins =
-        |playlist: &[PlaylistGroup], target_dir: &std::path::Path| -> futures::future::BoxFuture<'_, _> {
-            Box::pin(super::plugin_output::stage_replacement_outputs(
-                ctx.plugins.clone(),
-                target.clone(),
-                playlist.to_vec(),
-                target_dir.to_path_buf(),
-            ))
+        {
+            Ok(merged) => merged,
+            Err(result_error) => return (Err(vec![result_error]), errors),
         };
-    // Only hidden candidates the persist filter would admit can
-    // authorize an empty write: a candidate the persist filter
-    // rejects could never have been published, so its hide proves
-    // nothing about emptiness at the publication boundary. The
-    // prepare-time flag below stays a reason to reach this point,
-    // not permission to publish empty.
-    // A filtered output whose only admitted items were hidden away
-    // publishes empty even though the target itself is not empty:
-    // the hide, not a broken refresh, emptied exactly this output.
-    // Test membership by reference: filtering only to ask
-    // whether a survivor exists cloned every surviving item of
-    // every output on every publish.
-    let hidden_emptied_outputs: Vec<bool> = if persist_admitted_hidden.is_empty()
-        && persist_admitted_xtream.as_ref().is_none_or(Vec::is_empty)
-    {
-        vec![false; target.output.len()]
-    } else {
-        target
-            .output
-            .iter()
-            .map(|output| {
-                let Some(filter) = output.filter() else { return false };
-                let source: &[PlaylistGroup] = if matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
-                    finalized_xtream.as_deref().unwrap_or(&finalized_base)
-                } else {
-                    &finalized_base
-                };
-                let filtered_has_items = source
-                    .iter()
-                    .flat_map(|group| &group.channels)
-                    .any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
-                if filtered_has_items {
-                    return false;
-                }
-                let admitted_hidden: &[&PlaylistItem] =
-                    if matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
-                        persist_admitted_xtream.as_deref().unwrap_or(&persist_admitted_hidden)
-                    } else {
-                        &persist_admitted_hidden
-                    };
-                admitted_hidden.iter().any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
-            })
-            .collect()
-    };
-    // Per-output cluster authority for Xtream: a cluster the output
-    // filter admits no surviving item of, whose last admitted item a
-    // hide removed, may publish empty for this output alone.
-    let hidden_emptied_output_clusters: Vec<ClusterFlags> =
-        if persist_admitted_hidden.is_empty() && persist_admitted_xtream.as_ref().is_none_or(Vec::is_empty) {
-            vec![ClusterFlags::empty(); target.output.len()]
-        } else {
-            target
-                .output
-                .iter()
-                .map(|output| {
-                    if !matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
-                        return ClusterFlags::empty();
-                    }
-                    let source: &[PlaylistGroup] = finalized_xtream.as_deref().unwrap_or(&finalized_base);
-                    // Surviving clusters by reference, for the same
-                    // reason as the membership test above.
-                    let mut surviving_clusters = ClusterFlags::empty();
-                    for group in source {
-                        let cluster = match group.xtream_cluster {
-                            XtreamCluster::Live => ClusterFlags::Live,
-                            XtreamCluster::Video => ClusterFlags::Vod,
-                            XtreamCluster::Series => ClusterFlags::Series,
-                        };
-                        let survives = group.channels.iter().any(|item| {
-                            output
-                                .filter()
-                                .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
-                        });
-                        if survives {
-                            surviving_clusters.insert(cluster);
-                        }
-                    }
-                    let mut emptied = ClusterFlags::empty();
-                    let admitted_hidden: &[&PlaylistItem] =
-                        persist_admitted_xtream.as_deref().unwrap_or(&persist_admitted_hidden);
-                    for item in admitted_hidden.iter().copied() {
-                        let passes = output
-                            .filter()
-                            .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
-                        if passes {
-                            emptied.insert(match item.header.xtream_cluster {
-                                XtreamCluster::Live => ClusterFlags::Live,
-                                XtreamCluster::Video => ClusterFlags::Vod,
-                                XtreamCluster::Series => ClusterFlags::Series,
-                            });
-                        }
-                    }
-                    emptied.remove(surviving_clusters);
-                    emptied
-                })
-                .collect()
-        };
-    // The persist filter runs during finalization, after the
-    // prepare-time empty decision. A hide whose last
-    // persist-admitted item is gone authorizes the empty result
-    // even when a persist-rejected sibling survived the pipeline.
-    let finalized_empty = !finalized_base.iter().any(|group| !group.channels.is_empty())
-        && finalized_xtream.as_deref().is_none_or(|xtream| !xtream.iter().any(|group| !group.channels.is_empty()));
-    let intentional_empty = (prepared.intentional_empty
-        && (target.filter.persist.is_none() || !persist_admitted_hidden.is_empty()))
-        || (finalized_empty && target.filter.persist.is_some() && !persist_admitted_hidden.is_empty());
-    let lineup_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let options = TargetPlaylistPersistOptions {
-        // Empty-publication authority for hidden items is
-        // per-output (hidden_emptied_outputs /
-        // hidden_emptied_output_clusters above): a hide in one
-        // output must not clear another output that never admitted
-        // the hidden item.
-        accepted_empty_clusters: prepared.accepted_empty_clusters,
-        replace_target_contents: ctx.replace_target_contents,
-        replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
-        library_empty,
-        intentional_empty,
-        hidden_emptied_outputs,
-        hidden_emptied_output_clusters,
-        publication_plan: views.publication_plan,
-        // The music catalog publishes inside the protected publication
-        // below, never after it: cancellation cannot publish the
-        // outputs without it, and a failed publication keeps the old one.
-        music_track_ids: Some(collect_music_track_ids(&finalized_base)),
-        lineup_written: Arc::clone(&lineup_written),
-    };
-    let result = if let Some(deadline) = ctx.publication_deadline.as_ref().filter(|_| !ctx.replace_target_contents) {
-        let (plugins, app_config, plugin_target) = (ctx.plugins.clone(), ctx.config.clone(), target.clone());
-        let (published_views, result) = persist_ordinary_playlist_views(
-            &ctx.config,
-            (finalized_base, finalized_xtream),
-            merged_epg,
-            target,
-            ctx.playlist_state.as_ref(),
-            options,
-            views.failover_groups,
-            deadline,
-            move |playlist, result| async move {
-                let result = super::plugin_output::persist_plugin_outputs(
-                    &plugins,
-                    &app_config,
-                    &plugin_target,
-                    &playlist,
-                    result,
-                )
-                .await;
-                (playlist, result)
-            },
-        )
-        .await;
-        (finalized_base, finalized_xtream) = published_views;
-        result
-    } else {
-        let result = persist_playlist_views_with_outputs(
-            &ctx.config,
-            &mut finalized_base,
-            finalized_xtream.as_deref_mut(),
-            merged_epg.as_ref(),
-            target,
-            ctx.playlist_state.as_ref(),
-            options,
-            &mut views.failover_groups,
-            Some(&stage_plugins),
-        )
-        .await;
-        if ctx.replace_target_contents {
-            result
-        } else {
-            super::plugin_output::persist_plugin_outputs(&ctx.plugins, &ctx.config, target, &finalized_base, result)
-                .await
-        }
-    };
-    let published =
-        ctx.replace_target_contents || publishes(target, lineup_written.load(std::sync::atomic::Ordering::Relaxed));
-    let outcome = match result {
-        Ok(()) if published => TargetAnalyticsOutcome::Published,
-        Ok(()) => TargetAnalyticsOutcome::Unchanged,
-        Err(_) => TargetAnalyticsOutcome::Failed,
-    };
-    persist_target_analytics(
+    let library_empty = library_empty.for_filtered_playlist(&finalized_views.base);
+    let result = super::target_finalize::persist_finalized_target_views(
+        &ctx,
         &config,
-        &target.name,
+        &target,
+        finalized_views.base,
+        finalized_views.xtream,
+        merged_epg,
+        finalized_views.failover_groups,
+        finalized_views.publication_plan,
+        prepared.accepted_empty_clusters,
+        prepared.intentional_empty,
+        library_empty,
+        &persist_admitted_hidden,
+        persist_admitted_xtream.as_deref(),
         analytics_dto,
         &unmapped_csv,
         &catchup_without_epg_csv,
         &catchup_loss_csv,
-        outcome,
+        &mut step,
     )
     .await;
-    let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
-    if result.is_ok() && process_watch(&ctx.config, &ctx.events, target, watch_playlist).await {
-        step.tick("group watches");
-        log_memory_snapshot(format!("target '{}' after_group_watches", target.name).as_str());
-    }
     step.stop("Persisting playlists");
     log_memory_snapshot(format!("target '{}' after_persist", target.name).as_str());
     (result, errors)
@@ -2584,7 +2247,7 @@ pub(crate) async fn playlist_probe<E: EventSink + Clone + 'static, M: MetadataUp
     }
 }
 
-fn has_fixed_epg_id(item: &PlaylistItem, fixed: &HashSet<UUIDType>) -> bool {
+pub(super) fn has_fixed_epg_id(item: &PlaylistItem, fixed: &HashSet<UUIDType>) -> bool {
     !fixed.is_empty()
         && (resolve_item_uuid(item).is_some_and(|id| fixed.contains(&id))
             || item.header.failover_group_uuid.is_some_and(|id| fixed.contains(&id)))
@@ -2592,7 +2255,7 @@ fn has_fixed_epg_id(item: &PlaylistItem, fixed: &HashSet<UUIDType>) -> bool {
 
 /// Reconcile the live references only after the cross-input merge has chosen the published ID.
 /// An explicit target EPG edit (including one inherited by a copy) is not a guide assignment.
-fn adopt_published_guide_ids(
+pub(super) fn adopt_published_guide_ids(
     guide: &Epg,
     base: &mut [PlaylistGroup],
     xtream: Option<&mut [PlaylistGroup]>,
@@ -2611,7 +2274,7 @@ pub fn process_favourites(playlist: &mut Vec<PlaylistGroup>, favourites_cfg: Opt
     }
 }
 
-fn copy_favourites(
+pub(super) fn copy_favourites(
     playlist: &mut Vec<PlaylistGroup>,
     favourites: &[ConfigFavourites],
     mut on_copy: impl FnMut(&PlaylistItem, UUIDType),
@@ -2647,7 +2310,7 @@ pub(crate) struct TargetPlaylistViews {
     pub(crate) base: Vec<PlaylistGroup>,
     pub(crate) xtream: Option<Vec<PlaylistGroup>>,
     pub(crate) publication_plan: PlaylistPublicationPlan,
-    curation_failure: Option<&'static str>,
+    pub(super) curation_failure: Option<&'static str>,
     pub(crate) failover_groups: FailoverGroupBatch,
 }
 

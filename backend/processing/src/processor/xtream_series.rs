@@ -5,9 +5,13 @@ use crate::{
         create_resolve_options_function_for_xtream_target,
         playlist::{execute_pipeline_on_groups_with_filter_calls, PlaylistProcessingContext, ProcessingPipe},
         process_foreground_retry_once, select_cancel_token,
+        xtream::{
+            acquire_probe_handle, build_metadata_resolver, execute_xtream_probe, load_existing_xtream_item,
+            probe_only_unresolved_error, record_probe_failure,
+        },
         xtream_vod::{enrich_resolved_metadata, metadata_hook_item, EnrichableMetadata},
-        ProbeHandleGuard, ResolveOptions, ResolveOptionsFlags, FOREGROUND_BATCH_SIZE as BATCH_SIZE,
-        FOREGROUND_MIN_RETRY_DELAY_SECS, FOREGROUND_RETRY_BATCH_MAX_SIZE as RETRY_BATCH_MAX_SIZE,
+        ResolveOptions, ResolveOptionsFlags, FOREGROUND_BATCH_SIZE as BATCH_SIZE, FOREGROUND_MIN_RETRY_DELAY_SECS,
+        FOREGROUND_RETRY_BATCH_MAX_SIZE as RETRY_BATCH_MAX_SIZE,
     },
 };
 use log::{debug, error, info, log_enabled, trace, warn, Level};
@@ -18,11 +22,13 @@ use shared::{
     foundation::ValueProvider,
     model::{
         EventSink, MediaQuality, PlaylistEntry, PlaylistGroup, PlaylistItem, PlaylistItemType, PluginHost,
-        PluginRunReport, SeriesStreamProperties, StreamProperties, XtreamCluster, XtreamPlaylistItem, XtreamSeriesInfo,
+        PluginRunReport, SeriesStreamDetailEpisodeProperties, SeriesStreamProperties, StreamProperties, XtreamCluster,
+        XtreamPlaylistItem, XtreamSeriesInfo,
     },
 };
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -36,18 +42,13 @@ use tuliprox_core::{
     },
     utils::{
         debug_if_enabled,
-        ffmpeg::{is_supported_probe_url, FfmpegExecutor, ProbeFailureKind, ProbeUrlOutcome},
+        ffmpeg::{is_supported_probe_url, ProbeFailureKind, ProbeParams, ProbeUrlOutcome},
     },
 };
 use tuliprox_iptv::xtream;
-use tuliprox_library::{
-    library::{MetadataResolver, MetadataStorage},
-    media_enrichment::{
-        policy::MissingFactEnrichmentPolicy,
-        xtream::{
-            apply_fact_patch_to_series, series_fact_patch_from_metadata, series_fact_patch_from_title_candidates,
-        },
-    },
+use tuliprox_library::media_enrichment::{
+    policy::MissingFactEnrichmentPolicy,
+    xtream::{apply_fact_patch_to_series, series_fact_patch_from_metadata, series_fact_patch_from_title_candidates},
 };
 use tuliprox_parser::xtream::{create_xtream_series_episode_url, parse_xtream_series_info};
 use tuliprox_repository::{
@@ -731,7 +732,7 @@ fn merge_existing_series_facts(target: &mut SeriesStreamProperties, prev: &Serie
 ///   persistence, non-fatally (see `enrich_resolved_metadata`). Both callers reach it through the
 ///   `MaintenanceGate`: `playlist_resolve` skips inputs in maintenance (`target.rs`) and the background
 ///   worker requeues them (`task_processing.rs`).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub async fn update_series_metadata<P: PluginHost>(
     plugins: &P,
     app_config: &Arc<AppConfig>,
@@ -762,397 +763,72 @@ pub async fn update_series_metadata<P: PluginHost>(
         return Ok(None);
     }
 
-    // Try to load existing info first
-    let mut props: Option<SeriesStreamProperties> = None;
-    let mut existing_item: Option<XtreamPlaylistItem> = None;
-
     let series_id_opt = if let ProviderIdType::Id(vid) = id { Some(vid) } else { None };
-
-    if let Some(series_id) = series_id_opt {
-        if let Some(query) = db_query {
-            let query = Arc::clone(&query);
-            let item = match tokio::task::spawn_blocking(move || {
-                let mut guard = query.lock();
-                guard.query_zero_copy(&series_id)
-            })
-            .await
-            {
-                Ok(Ok(item)) => item,
-                Ok(Err(err)) => {
-                    error!("Failed to query Series metadata from disk for {series_id}: {err}");
-                    None
-                }
-                Err(err) => {
-                    error!("Failed to query Series metadata from disk for {series_id}: {err}");
-                    None
-                }
-            };
-
-            if let Some(item) = item {
-                existing_item = Some(item.clone());
-                if let Some(StreamProperties::Series(p)) = item.additional_properties.as_ref() {
-                    props = Some(*p.clone());
-                }
-            }
-        } else {
-            let xtream_path = xtream_get_file_path(&storage_path, XtreamCluster::Series);
-            if xtream_path.exists() {
-                let _file_lock = app_config.file_locks.read_lock(&xtream_path).await;
-                let xtream_path = xtream_path.clone();
-                let item = match tokio::task::spawn_blocking(move || {
-                    let mut query = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&xtream_path)?;
-                    query.query_zero_copy(&series_id)
-                })
-                .await
-                {
-                    Ok(Ok(item)) => item,
-                    Ok(Err(err)) => {
-                        error!("Failed to query Series metadata from disk for {series_id}: {err}");
-                        None
-                    }
-                    Err(err) => {
-                        error!("Failed to query Series metadata from disk for {series_id}: {err}");
-                        None
-                    }
-                };
-
-                if let Some(item) = item {
-                    existing_item = Some(item.clone());
-                    if let Some(StreamProperties::Series(p)) = item.additional_properties.as_ref() {
-                        props = Some(*p.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut fetched_new = false;
-    let mut properties_updated = false;
-    let mut probe_failure: Option<ProbeFailureKind> = None;
-    let mut probe_pending = false;
-
     let display_id = series_id_opt.map_or_else(|| "StringID".to_string(), |v| v.to_string());
-
-    // Input DB is canonical, but if details are missing we still need one info fetch to complete the record.
-    let should_fetch_info = fetch_info && props.as_ref().is_none_or(|p| p.details.is_none());
-
-    // 1. Fetch Info from Provider (only when missing in input DB)
-    if should_fetch_info {
-        if let Some(series_id) = series_id_opt {
-            // Fetch Info from Provider
-            let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Series, series_id)
-                .ok_or_else(|| shared::error::TuliproxError::Config("Failed to build info URL".to_string()))?;
-
-            let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
-            let content = xtream::get_xtream_stream_info_content(app_config, client, &input_source, true)
-                .await
-                .map_err(|e| shared::error::TuliproxError::Config(format!("{e}")))?;
-
-            if content.is_empty() {
-                debug!("Series {display_id}: provider returned empty content for info fetch");
-            } else {
-                let canonical_series_id = existing_item.as_ref().map_or(series_id, |item| item.get_virtual_id().get());
-                match series_properties_from_provider_info(&content, canonical_series_id) {
-                    Ok(mut series_properties) => {
-                        if let Some(prev) = props.as_ref() {
-                            merge_existing_series_facts(&mut series_properties, prev);
-                        }
-                        debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
-                        props = Some(series_properties);
-                        fetched_new = true;
-                        properties_updated = true;
-                    }
-                    Err(message) => {
-                        return Err(shared::error::TuliproxError::Config(format!("Series {display_id}: {message}")));
-                    }
-                }
-            }
-        }
-    }
-
-    // If we don't have props, verify if we can proceed with minimal dummy props
-    if props.is_none() {
-        if let Some(title) = playlist_title.or_else(|| existing_item.as_ref().map(|i| i.title.as_ref())) {
-            let new_props = SeriesStreamProperties {
-                name: title.into(),
-                series_id: series_id_opt.unwrap_or(0),
-                ..Default::default()
-            };
-            props = Some(new_props);
-        } else {
-            return Err(shared::error::TuliproxError::Config(format!(
-                "No Series properties available and no title found for {display_id}"
-            )));
-        }
-    }
-
-    let mut properties = props.ok_or_else(|| {
-        shared::error::TuliproxError::Config(format!(
-            "No Series properties available after fallback creation for {display_id}"
-        ))
-    })?;
+    let (existing_item, mut properties, fetched_new, mut properties_updated) = load_or_fetch_series_properties(
+        app_config,
+        client,
+        route,
+        input,
+        &storage_path,
+        series_id_opt,
+        playlist_title,
+        &display_id,
+        fetch_info,
+        db_query,
+    )
+    .await?;
 
     // Xtream's legacy ResolveTmdb input flag currently gates missing identity/temporal fact enrichment.
     let has_resolve_tmdb = input.has_flag(ConfigInputFlags::ResolveTmdb);
-    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
-        .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
-
-    // 2. Resolve missing TMDB/date/rating/genre facts if allowed for this input
-    let title_candidate = playlist_title.or_else(|| existing_item.as_ref().map(|i| i.title.as_ref()));
-    let has_title_candidate = title_candidate.is_some_and(|title| !title.is_empty()) || !properties.name.is_empty();
-    let missing_tmdb = properties.tmdb.is_none();
-    let missing_date = properties.release_date.is_none();
-    let missing_tmdb_rating = properties.tmdb_rating.is_none();
-    let missing_genre = properties.filled_genre().is_none();
-
-    if missing_fact_policy
-        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
-        && has_title_candidate
+    if resolve_series_missing_facts(
+        app_config,
+        tmdb_client,
+        &mut properties,
+        playlist_title,
+        existing_item.as_ref(),
+        &display_id,
+        has_resolve_tmdb,
+        resolve_missing_facts,
+        resolve_tmdb_rating,
+    )
+    .await
     {
-        // Try extracting year locally first
-        if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
-            let local_patch = {
-                let candidates = [title_candidate, (!properties.name.is_empty()).then_some(properties.name.as_ref())];
-                series_fact_patch_from_title_candidates(&properties, candidates.into_iter().flatten())
-            };
-            if let Some((title, year, patch)) = local_patch {
-                debug_if_enabled!("Parsed local year for Series '{}': {}", title, year);
-                if apply_fact_patch_to_series(&mut properties, &patch) {
-                    properties_updated = true;
-                }
-            }
-        }
-
-        let still_missing_date = properties.release_date.is_none();
-        if missing_fact_policy
-            .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
-        {
-            let config = app_config.config.load();
-            let library_config = config.library.as_ref();
-            let metadata_update_config = config.metadata_update.as_ref();
-            let tmdb_storage = metadata_update_config
-                .filter(|cfg| cfg.tmdb.enabled)
-                .map(|cfg| MetadataStorage::new(std::path::PathBuf::from(&cfg.cache_path)));
-            let meta_resolver = MetadataResolver::from_config(
-                library_config,
-                metadata_update_config,
-                tmdb_client.clone(),
-                tmdb_storage,
-            );
-
-            let mut meta = None;
-            let mut tried_title = false;
-
-            // 1. & 2. Playlist Title
-            if let Some(title) = title_candidate {
-                if !title.is_empty() {
-                    trace!("Resolving TMDB for Series using Playlist Title '{title}' (ID: {display_id})...");
-                    meta = meta_resolver.resolve_from_title(title, properties.tmdb, false, true).await;
-                    tried_title = true;
-                }
-            }
-
-            // 3. API Name (fallback)
-            if (meta.is_none() || (meta.as_ref().is_some_and(|m| m.tmdb_id().is_none()))) && !properties.name.is_empty()
-            {
-                let title_already_tried =
-                    if let Some(t) = title_candidate { t == properties.name.as_ref() } else { false };
-                if !tried_title || !title_already_tried {
-                    debug!("Fallback to API Name '{}'...", properties.name);
-                    meta = meta_resolver.resolve_from_title(&properties.name, properties.tmdb, false, true).await;
-                }
-            }
-
-            if let Some(m) = meta {
-                let patch = series_fact_patch_from_metadata(&properties, &m);
-                if apply_fact_patch_to_series(&mut properties, &patch) {
-                    properties_updated = true;
-                    let id_display = properties.tmdb.map_or("None".to_string(), |id| id.to_string());
-                    debug_if_enabled!("Resolved TMDB for Series ID {}: {}", display_id, id_display);
-                }
-            }
-        }
+        properties_updated = true;
     }
 
-    // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
-    if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
-        let title = playlist_title.map_or_else(|| properties.name.to_string(), ToString::to_string);
-        let item = metadata_hook_item(input, XtreamCluster::Series, &id, &title, existing_item.as_ref());
-        if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
-            properties_updated = true;
-        }
-    }
+    properties_updated |= enrich_and_report_series_facts(
+        plugins,
+        input,
+        &id,
+        playlist_title,
+        existing_item.as_ref(),
+        &mut properties,
+        fetch_info || resolve_missing_facts || resolve_tmdb_rating,
+        resolve_tmdb_rating,
+        resolve_missing_facts && has_resolve_tmdb,
+        tmdb_and_date_present_out,
+    )
+    .await;
 
-    // Report whether TMDB and release date are present (regardless of whether we updated them this call).
-    if let Some(out) = tmdb_and_date_present_out {
-        let has_tmdb = properties.tmdb.is_some();
-        let has_date = properties.release_date.is_some();
-        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
-        let has_genre = !(resolve_missing_facts && has_resolve_tmdb) || properties.filled_genre().is_some();
-        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
-    }
-
-    // 4. Probe Episodes (if enabled)
+    let mut probe_failure: Option<ProbeFailureKind> = None;
+    let mut probe_pending = false;
     if do_probe && app_config.is_ffprobe_enabled().await {
-        if let Some(details) = properties.details.as_mut() {
-            if let Some(episodes) = details.episodes.as_mut() {
-                let config = app_config.config.load();
-                let probe_priority = config
-                    .metadata_update
-                    .as_ref()
-                    .map_or(default_probe_user_priority(), |cfg| cfg.probe.user_priority);
-                let user_agent = config.default_user_agent.clone();
-
-                let input_url = input.url.as_str();
-                let input_username = input.username.as_deref().unwrap_or("");
-                let input_password = input.password.as_deref().unwrap_or("");
-
-                let mut probed_count = 0;
-                let mut missing_any = false;
-
-                for ep in episodes {
-                    let missing_video = !MediaQuality::is_valid_media_info(ep.video.as_deref());
-                    let missing_audio = !MediaQuality::is_valid_media_info(ep.audio.as_deref());
-
-                    if missing_video || missing_audio {
-                        missing_any = true;
-
-                        // Acquire Connection logic
-                        let temp_handle = if active_handle.is_some() {
-                            None
-                        } else {
-                            active_provider
-                                .acquire_connection_for_probe(&input.name, probe_priority)
-                                .map(|handle| ProbeHandleGuard::new(active_provider, handle))
-                        };
-
-                        if active_handle.is_some() || temp_handle.is_some() {
-                            let episode_url =
-                                create_xtream_series_episode_url(input_url, input_username, input_password, ep);
-                            let probe_url = match input.resolve_url(&episode_url) {
-                                Ok(url) => url,
-                                Err(err) => {
-                                    if err.kind() == shared::error::ErrorKind::ConfigInput {
-                                        debug!(
-                                            "Provider config resolution failed for series episode '{}' (S{}E{}): {err}",
-                                            ep.title, ep.season, ep.episode_num
-                                        );
-                                        if probe_failure.is_none() {
-                                            probe_failure = Some(ProbeFailureKind::Other);
-                                        }
-                                    } else {
-                                        warn!(
-                                            "Failed to resolve probe URL for series episode '{}' (S{}E{}): {err}",
-                                            ep.title, ep.season, ep.episode_num
-                                        );
-                                        probe_pending = true;
-                                        if probe_failure.is_none() {
-                                            probe_failure = Some(ProbeFailureKind::Other);
-                                        }
-                                    }
-                                    if let Some(guard) = temp_handle {
-                                        guard.release();
-                                    }
-                                    continue;
-                                }
-                            };
-                            if !is_supported_probe_url(probe_url.as_ref()) {
-                                debug!(
-                                    "Skipping unsupported series probe for episode '{}' (S{}E{}): {}",
-                                    ep.title,
-                                    ep.season,
-                                    ep.episode_num,
-                                    probe_url.as_ref()
-                                );
-                                if let Some(guard) = temp_handle {
-                                    guard.release();
-                                }
-                                continue;
-                            }
-
-                            // Specific logging for the user to follow
-                            let missing_reason = if missing_video && missing_audio {
-                                "video/audio"
-                            } else if missing_video {
-                                "video"
-                            } else {
-                                "audio"
-                            };
-                            debug!(
-                                "Probing Series Episode '{}' (S{}E{}) - Missing {}",
-                                ep.title, ep.season, ep.episode_num, missing_reason
-                            );
-
-                            let cancel_token = select_cancel_token(
-                                temp_handle.as_ref().and_then(ProbeHandleGuard::handle),
-                                active_handle,
-                            );
-                            let is_remote_probe = reqwest::Url::parse(probe_url.as_ref())
-                                .is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
-                            let probe_params = tuliprox_core::utils::ffmpeg::ProbeParams {
-                                url: probe_url.as_ref(),
-                                user_agent: user_agent.as_deref(),
-                                analyze_duration: probe_settings.analyze_duration_micros,
-                                probe_size: probe_settings.probe_size_bytes,
-                                timeout_secs: probe_settings.timeout_secs,
-                            };
-                            let probe_result = if is_remote_probe {
-                                FfmpegExecutor::new()
-                                    .probe_remote_seekable_url_with_cancel(client, &probe_params, cancel_token)
-                                    .await
-                            } else {
-                                let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
-                                FfmpegExecutor::new().probe_url_with_cancel(&probe_params, proxy, cancel_token).await
-                            };
-                            match probe_result {
-                                ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, _stats) => {
-                                    if let Some(v) = raw_video {
-                                        ep.video = Some(v.to_string().into());
-                                        properties_updated = true;
-                                    }
-                                    if let Some(a) = raw_audio {
-                                        ep.audio = Some(a.to_string().into());
-                                        properties_updated = true;
-                                    }
-                                    probed_count += 1;
-                                }
-                                ProbeUrlOutcome::Failed(ProbeFailureKind::NotFound) => {
-                                    probe_failure = Some(ProbeFailureKind::NotFound);
-                                }
-                                ProbeUrlOutcome::Failed(ProbeFailureKind::Other) => {
-                                    probe_pending = true;
-                                    if probe_failure.is_none() {
-                                        probe_failure = Some(ProbeFailureKind::Other);
-                                    }
-                                }
-                                ProbeUrlOutcome::Failed(ProbeFailureKind::Cancelled) => {
-                                    probe_pending = true;
-                                    if probe_failure.is_none() {
-                                        probe_failure = Some(ProbeFailureKind::Cancelled);
-                                    }
-                                }
-                            }
-                        } else {
-                            probe_pending = true;
-                            warn!("Skipping probe for series episode {} due to connection limits", ep.title);
-                        }
-
-                        if let Some(guard) = temp_handle {
-                            guard.release();
-                        }
-                    }
-                }
-                if probed_count > 0 {
-                    info!("Probed {probed_count} episodes for Series ID {display_id}");
-                } else if !missing_any {
-                    debug!("Series probe skipped for ID {display_id} (all episodes already have A/V details)");
-                }
-            } else {
-                debug!("Series probe skipped for ID {display_id} (no episode details available)");
-            }
-        } else {
-            debug!("Series probe skipped for ID {display_id} (no series details available)");
-        }
+        let (updated, failure, pending) = probe_series_episodes(
+            app_config,
+            client,
+            route,
+            input,
+            active_provider,
+            active_handle,
+            probe_settings,
+            &display_id,
+            &mut properties,
+        )
+        .await?;
+        properties_updated |= updated;
+        probe_failure = failure;
+        probe_pending = pending;
     }
 
     if let Some(out) = probe_pending_out {
@@ -1161,45 +837,455 @@ pub async fn update_series_metadata<P: PluginHost>(
 
     let probe_only_unresolved =
         do_probe && !fetch_info && !resolve_missing_facts && !properties_updated && !fetched_new;
-    if probe_only_unresolved {
-        if let Some(kind) = probe_failure {
-            let err = match kind {
-                ProbeFailureKind::NotFound => shared::error::TuliproxError::Config(format!(
-                    "Probe failed with 404 Not Found for Series {display_id}"
-                )),
-                ProbeFailureKind::Other => {
-                    shared::error::TuliproxError::Config(format!("Probe failed for Series {display_id}"))
-                }
-                ProbeFailureKind::Cancelled => {
-                    shared::error::TuliproxError::Config(format!("Probe cancelled for Series {display_id}"))
-                }
-            };
-            return Err(err);
-        }
-    }
+    probe_only_unresolved_error(probe_only_unresolved, probe_failure, "Series", &display_id)?;
 
-    // 5. Persist
-    if properties_updated || fetched_new {
-        if save {
-            if let Some(series_id) = series_id_opt {
-                persists_input_series_info(
-                    app_config,
-                    &storage_path,
-                    XtreamCluster::Series,
-                    &input.name,
-                    series_id,
-                    &properties,
-                )
-                .await
-                .map_err(|e| shared::error::TuliproxError::Config(format!("Persist error: {e}")))?;
+    persist_series_metadata_if_needed(
+        app_config,
+        &storage_path,
+        &input.name,
+        series_id_opt,
+        properties,
+        properties_updated || fetched_new,
+        save,
+    )
+    .await
+}
 
-                debug_if_enabled!("Successfully updated Series metadata for ID {}", series_id);
+#[allow(clippy::too_many_arguments)]
+async fn load_or_fetch_series_properties(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    storage_path: &Path,
+    series_id_opt: Option<u32>,
+    playlist_title: Option<&str>,
+    display_id: &str,
+    fetch_info: bool,
+    db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
+) -> Result<(Option<XtreamPlaylistItem>, SeriesStreamProperties, bool, bool), TuliproxError> {
+    let (existing_item, mut props) =
+        load_series_metadata_state(app_config, storage_path, series_id_opt, db_query).await;
+    let mut fetched_new = false;
+    let mut properties_updated = false;
+    let should_fetch_info = fetch_info && props.as_ref().is_none_or(|p| p.details.is_none());
+    if should_fetch_info {
+        if let Some(series_id) = series_id_opt {
+            if let Some(fetched) = fetch_series_provider_info(
+                app_config,
+                client,
+                route,
+                input,
+                series_id,
+                display_id,
+                existing_item.as_ref(),
+                props.as_ref(),
+            )
+            .await?
+            {
+                props = Some(fetched);
+                fetched_new = true;
+                properties_updated = true;
             }
         }
-        return Ok(Some(properties));
+    }
+    let properties =
+        ensure_series_properties(props, playlist_title, existing_item.as_ref(), series_id_opt, display_id)?;
+    Ok((existing_item, properties, fetched_new, properties_updated))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enrich_and_report_series_facts<P: PluginHost>(
+    plugins: &P,
+    input: &ConfigInput,
+    id: &ProviderIdType,
+    playlist_title: Option<&str>,
+    existing_item: Option<&XtreamPlaylistItem>,
+    properties: &mut SeriesStreamProperties,
+    run_plugin: bool,
+    resolve_tmdb_rating: bool,
+    expect_genre: bool,
+    tmdb_and_date_present_out: Option<&AtomicBool>,
+) -> bool {
+    let mut updated = false;
+    if run_plugin {
+        let title = playlist_title.map_or_else(|| properties.name.to_string(), ToString::to_string);
+        let item = metadata_hook_item(input, XtreamCluster::Series, id, &title, existing_item);
+        if enrich_resolved_metadata(plugins, &input.name, &item, properties).await {
+            updated = true;
+        }
+    }
+    if let Some(out) = tmdb_and_date_present_out {
+        let has_tmdb = properties.tmdb.is_some();
+        let has_date = properties.release_date.is_some();
+        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
+        let has_genre = !expect_genre || properties.filled_genre().is_some();
+        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
+    }
+    updated
+}
+
+async fn persist_series_metadata_if_needed(
+    app_config: &Arc<AppConfig>,
+    storage_path: &Path,
+    input_name: &str,
+    series_id_opt: Option<u32>,
+    properties: SeriesStreamProperties,
+    changed: bool,
+    save: bool,
+) -> Result<Option<SeriesStreamProperties>, TuliproxError> {
+    if !changed {
+        return Ok(None);
+    }
+    if save {
+        if let Some(series_id) = series_id_opt {
+            persists_input_series_info(
+                app_config,
+                storage_path,
+                XtreamCluster::Series,
+                input_name,
+                series_id,
+                &properties,
+            )
+            .await
+            .map_err(|e| TuliproxError::Config(format!("Persist error: {e}")))?;
+
+            debug_if_enabled!("Successfully updated Series metadata for ID {}", series_id);
+        }
+    }
+    Ok(Some(properties))
+}
+
+async fn load_series_metadata_state(
+    app_config: &AppConfig,
+    storage_path: &Path,
+    series_id_opt: Option<u32>,
+    db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
+) -> (Option<XtreamPlaylistItem>, Option<SeriesStreamProperties>) {
+    let Some(series_id) = series_id_opt else {
+        return (None, None);
+    };
+    let Some(item) =
+        load_existing_xtream_item(app_config, storage_path, XtreamCluster::Series, series_id, db_query, "Series", true)
+            .await
+    else {
+        return (None, None);
+    };
+    let props = if let Some(StreamProperties::Series(p)) = item.additional_properties.as_ref() {
+        Some(*p.clone())
+    } else {
+        None
+    };
+    (Some(item), props)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_series_provider_info(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    series_id: u32,
+    display_id: &str,
+    existing_item: Option<&XtreamPlaylistItem>,
+    prev_props: Option<&SeriesStreamProperties>,
+) -> Result<Option<SeriesStreamProperties>, TuliproxError> {
+    let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Series, series_id)
+        .ok_or_else(|| TuliproxError::Config("Failed to build info URL".to_string()))?;
+
+    let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
+    let content = xtream::get_xtream_stream_info_content(app_config, client, &input_source, true)
+        .await
+        .map_err(|e| TuliproxError::Config(format!("{e}")))?;
+
+    if content.is_empty() {
+        debug!("Series {display_id}: provider returned empty content for info fetch");
+        return Ok(None);
     }
 
-    Ok(None)
+    let canonical_series_id = existing_item.map_or(series_id, |item| item.get_virtual_id().get());
+    match series_properties_from_provider_info(&content, canonical_series_id) {
+        Ok(mut series_properties) => {
+            if let Some(prev) = prev_props {
+                merge_existing_series_facts(&mut series_properties, prev);
+            }
+            debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
+            Ok(Some(series_properties))
+        }
+        Err(message) => Err(TuliproxError::Config(format!("Series {display_id}: {message}"))),
+    }
+}
+
+fn ensure_series_properties(
+    props: Option<SeriesStreamProperties>,
+    playlist_title: Option<&str>,
+    existing_item: Option<&XtreamPlaylistItem>,
+    series_id_opt: Option<u32>,
+    display_id: &str,
+) -> Result<SeriesStreamProperties, TuliproxError> {
+    if let Some(properties) = props {
+        return Ok(properties);
+    }
+    if let Some(title) = playlist_title.or_else(|| existing_item.map(|i| i.title.as_ref())) {
+        Ok(SeriesStreamProperties { name: title.into(), series_id: series_id_opt.unwrap_or(0), ..Default::default() })
+    } else {
+        Err(TuliproxError::Config(format!("No Series properties available and no title found for {display_id}")))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_series_missing_facts(
+    app_config: &AppConfig,
+    tmdb_client: &reqwest::Client,
+    properties: &mut SeriesStreamProperties,
+    playlist_title: Option<&str>,
+    existing_item: Option<&XtreamPlaylistItem>,
+    display_id: &str,
+    has_resolve_tmdb: bool,
+    resolve_missing_facts: bool,
+    resolve_tmdb_rating: bool,
+) -> bool {
+    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
+        .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
+
+    let title_candidate = playlist_title.or_else(|| existing_item.map(|i| i.title.as_ref()));
+    let has_title_candidate = title_candidate.is_some_and(|title| !title.is_empty()) || !properties.name.is_empty();
+    let missing_tmdb = properties.tmdb.is_none();
+    let missing_date = properties.release_date.is_none();
+    let missing_tmdb_rating = properties.tmdb_rating.is_none();
+    let missing_genre = properties.filled_genre().is_none();
+
+    if !missing_fact_policy
+        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
+        || !has_title_candidate
+    {
+        return false;
+    }
+
+    let mut updated = false;
+    if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
+        let local_patch = {
+            let candidates = [title_candidate, (!properties.name.is_empty()).then_some(properties.name.as_ref())];
+            series_fact_patch_from_title_candidates(properties, candidates.into_iter().flatten())
+        };
+        if let Some((title, year, patch)) = local_patch {
+            debug_if_enabled!("Parsed local year for Series '{}': {}", title, year);
+            if apply_fact_patch_to_series(properties, &patch) {
+                updated = true;
+            }
+        }
+    }
+
+    let still_missing_date = properties.release_date.is_none();
+    if missing_fact_policy
+        .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
+    {
+        let config = app_config.config.load();
+        let meta_resolver = build_metadata_resolver(&config, tmdb_client);
+        let mut meta = None;
+        let mut tried_title = false;
+
+        if let Some(title) = title_candidate {
+            if !title.is_empty() {
+                trace!("Resolving TMDB for Series using Playlist Title '{title}' (ID: {display_id})...");
+                meta = meta_resolver.resolve_from_title(title, properties.tmdb, false, true).await;
+                tried_title = true;
+            }
+        }
+
+        if (meta.is_none() || (meta.as_ref().is_some_and(|m| m.tmdb_id().is_none()))) && !properties.name.is_empty() {
+            let title_already_tried = if let Some(t) = title_candidate { t == properties.name.as_ref() } else { false };
+            if !tried_title || !title_already_tried {
+                debug!("Fallback to API Name '{}'...", properties.name);
+                meta = meta_resolver.resolve_from_title(&properties.name, properties.tmdb, false, true).await;
+            }
+        }
+
+        if let Some(m) = meta {
+            let patch = series_fact_patch_from_metadata(properties, &m);
+            if apply_fact_patch_to_series(properties, &patch) {
+                updated = true;
+                let id_display = properties.tmdb.map_or("None".to_string(), |id| id.to_string());
+                debug_if_enabled!("Resolved TMDB for Series ID {}: {}", display_id, id_display);
+            }
+        }
+    }
+
+    updated
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_series_episodes(
+    app_config: &AppConfig,
+    client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    active_provider: &Arc<ActiveProviderManager>,
+    active_handle: Option<&ProviderHandle>,
+    probe_settings: SeriesProbeSettings,
+    display_id: &str,
+    properties: &mut SeriesStreamProperties,
+) -> Result<(bool, Option<ProbeFailureKind>, bool), TuliproxError> {
+    let Some(details) = properties.details.as_mut() else {
+        debug!("Series probe skipped for ID {display_id} (no series details available)");
+        return Ok((false, None, false));
+    };
+    let Some(episodes) = details.episodes.as_mut() else {
+        debug!("Series probe skipped for ID {display_id} (no episode details available)");
+        return Ok((false, None, false));
+    };
+
+    let config = app_config.config.load();
+    let probe_priority =
+        config.metadata_update.as_ref().map_or(default_probe_user_priority(), |cfg| cfg.probe.user_priority);
+    let user_agent = config.default_user_agent.clone();
+
+    let mut probed_count = 0;
+    let mut missing_any = false;
+    let mut properties_updated = false;
+    let mut probe_failure: Option<ProbeFailureKind> = None;
+    let mut probe_pending = false;
+
+    for ep in episodes {
+        let missing_video = !MediaQuality::is_valid_media_info(ep.video.as_deref());
+        let missing_audio = !MediaQuality::is_valid_media_info(ep.audio.as_deref());
+        if !missing_video && !missing_audio {
+            continue;
+        }
+        missing_any = true;
+
+        let temp_handle = acquire_probe_handle(active_handle, active_provider, &input.name, probe_priority);
+        if active_handle.is_some() || temp_handle.is_some() {
+            let outcome = probe_single_series_episode(
+                client,
+                &config,
+                route,
+                input,
+                ep,
+                missing_video,
+                missing_audio,
+                user_agent.as_deref(),
+                probe_settings,
+                temp_handle.as_ref().and_then(super::ProbeHandleGuard::handle),
+                active_handle,
+            )
+            .await?;
+            match outcome {
+                EpisodeProbeOutcome::Skipped { failure, pending } => {
+                    if let Some(kind) = failure {
+                        if probe_failure.is_none() {
+                            probe_failure = Some(kind);
+                        }
+                    }
+                    probe_pending |= pending;
+                }
+                EpisodeProbeOutcome::Probed(ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, _stats)) => {
+                    if let Some(v) = raw_video {
+                        ep.video = Some(v.to_string().into());
+                        properties_updated = true;
+                    }
+                    if let Some(a) = raw_audio {
+                        ep.audio = Some(a.to_string().into());
+                        properties_updated = true;
+                    }
+                    probed_count += 1;
+                }
+                EpisodeProbeOutcome::Probed(ProbeUrlOutcome::Failed(kind)) => {
+                    record_probe_failure(kind, &mut probe_failure, &mut probe_pending);
+                }
+            }
+        } else {
+            probe_pending = true;
+            warn!("Skipping probe for series episode {} due to connection limits", ep.title);
+        }
+
+        if let Some(guard) = temp_handle {
+            guard.release();
+        }
+    }
+
+    if probed_count > 0 {
+        info!("Probed {probed_count} episodes for Series ID {display_id}");
+    } else if !missing_any {
+        debug!("Series probe skipped for ID {display_id} (all episodes already have A/V details)");
+    }
+
+    Ok((properties_updated, probe_failure, probe_pending))
+}
+
+enum EpisodeProbeOutcome {
+    Skipped { failure: Option<ProbeFailureKind>, pending: bool },
+    Probed(ProbeUrlOutcome),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_single_series_episode(
+    client: &reqwest::Client,
+    config: &tuliprox_core::model::Config,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    input: &ConfigInput,
+    ep: &SeriesStreamDetailEpisodeProperties,
+    missing_video: bool,
+    missing_audio: bool,
+    user_agent: Option<&str>,
+    probe_settings: SeriesProbeSettings,
+    acquired_handle: Option<&ProviderHandle>,
+    active_handle: Option<&ProviderHandle>,
+) -> Result<EpisodeProbeOutcome, TuliproxError> {
+    let input_url = input.url.as_str();
+    let input_username = input.username.as_deref().unwrap_or("");
+    let input_password = input.password.as_deref().unwrap_or("");
+    let episode_url = create_xtream_series_episode_url(input_url, input_username, input_password, ep);
+    let probe_url = match input.resolve_url(&episode_url) {
+        Ok(url) => url,
+        Err(err) => {
+            let pending = if err.kind() == shared::error::ErrorKind::ConfigInput {
+                debug!(
+                    "Provider config resolution failed for series episode '{}' (S{}E{}): {err}",
+                    ep.title, ep.season, ep.episode_num
+                );
+                false
+            } else {
+                warn!(
+                    "Failed to resolve probe URL for series episode '{}' (S{}E{}): {err}",
+                    ep.title, ep.season, ep.episode_num
+                );
+                true
+            };
+            return Ok(EpisodeProbeOutcome::Skipped { failure: Some(ProbeFailureKind::Other), pending });
+        }
+    };
+
+    if !is_supported_probe_url(probe_url.as_ref()) {
+        debug!(
+            "Skipping unsupported series probe for episode '{}' (S{}E{}): {}",
+            ep.title,
+            ep.season,
+            ep.episode_num,
+            probe_url.as_ref()
+        );
+        return Ok(EpisodeProbeOutcome::Skipped { failure: None, pending: false });
+    }
+
+    let missing_reason = if missing_video && missing_audio {
+        "video/audio"
+    } else if missing_video {
+        "video"
+    } else {
+        "audio"
+    };
+    debug!("Probing Series Episode '{}' (S{}E{}) - Missing {}", ep.title, ep.season, ep.episode_num, missing_reason);
+
+    let cancel_token = select_cancel_token(acquired_handle, active_handle);
+    let probe_params = ProbeParams {
+        url: probe_url.as_ref(),
+        user_agent,
+        analyze_duration: probe_settings.analyze_duration_micros,
+        probe_size: probe_settings.probe_size_bytes,
+        timeout_secs: probe_settings.timeout_secs,
+    };
+    let outcome = execute_xtream_probe(client, config, route, &probe_params, cancel_token).await?;
+    Ok(EpisodeProbeOutcome::Probed(outcome))
 }
 
 impl EnrichableMetadata for SeriesStreamProperties {
@@ -1533,5 +1619,425 @@ mod tests {
         };
         merge_existing_series_facts(&mut fetched_with_genre, &prev);
         assert_eq!(fetched_with_genre.genre.as_deref(), Some("Comedy"));
+    }
+}
+
+#[cfg(test)]
+mod update_series_metadata_tests {
+    use super::*;
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::{
+        ConfigInputOptionsDto, ConfigPaths, HookCtx, InputFetchMethod, InputType, NoPlugins, PlaylistItemHeader,
+        PluginHook,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tuliprox_core::{
+        model::{Config, ConfigInputOptions, MediaToolCapabilities, SourcesConfig},
+        utils::FileLockManager,
+    };
+    use tuliprox_repository::persist_input_xtream_playlist;
+    use tuliprox_session::{ConnectionKind, EventManager};
+
+    fn test_app_config(storage_dir: &std::path::Path, input: Arc<ConfigInput>) -> Arc<AppConfig> {
+        let mut metadata_update = MetadataUpdateConfig::default();
+        metadata_update.ffprobe.enabled = true;
+        let config = Config {
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            metadata_update: Some(metadata_update),
+            ..Config::default()
+        };
+        let sources = SourcesConfig { inputs: vec![input], ..SourcesConfig::default() };
+        Arc::new(AppConfig {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            sources: Arc::new(ArcSwap::from_pointee(sources)),
+            hdhomerun: Arc::new(ArcSwapOption::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: String::new(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::default()),
+            access_token_secret: [0; 32],
+            encrypt_secret: [0; 16],
+            media_tools: Arc::new(MediaToolCapabilities::new()),
+            failover: Arc::default(),
+        })
+    }
+
+    fn test_input(url: &str, flags: &[ConfigInputFlags]) -> ConfigInput {
+        let mut options = ConfigInputOptions::from(&ConfigInputOptionsDto::default());
+        for flag in flags {
+            options.flags.set(*flag);
+        }
+        ConfigInput {
+            id: 1,
+            name: "series_input".into(),
+            input_type: InputType::Xtream,
+            url: url.to_string(),
+            username: Some("user".to_string()),
+            password: Some("pass".to_string()),
+            enabled: true,
+            max_connections: 1,
+            method: InputFetchMethod::default(),
+            options: Some(options),
+            ..ConfigInput::default()
+        }
+    }
+
+    async fn spawn_single_response_server(body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.expect("read request");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.expect("write response");
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[derive(Clone)]
+    struct SeriesEnrichSpy {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl PluginHost for SeriesEnrichSpy {
+        fn wants(&self, hook: PluginHook, _target: &str) -> bool { hook == PluginHook::EnrichMetadata }
+
+        async fn enrich_metadata(
+            &self,
+            _ctx: &HookCtx<'_>,
+            _item: &PlaylistItem,
+            metadata_json: &str,
+            _report: &mut PluginRunReport,
+        ) -> Option<String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut props: SeriesStreamProperties = serde_json::from_str(metadata_json).ok()?;
+            props.plot = Some("Plugin plot".into());
+            serde_json::to_string(&props).ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn update_series_metadata_skip_series_flag_returns_none() {
+        let dir = tempdir().expect("tempdir");
+        let input = Arc::new(test_input("http://127.0.0.1:1", &[ConfigInputFlags::SkipSeries]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+
+        let result = update_series_metadata(
+            &NoPlugins,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(77),
+            &active_provider,
+            None,
+            Some("Show"),
+            false,
+            true,
+            true,
+            false,
+            false,
+            SeriesProbeSettings::from_metadata_update(None),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("skip flag should succeed");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_series_metadata_errors_when_no_props_and_no_title() {
+        let dir = tempdir().expect("tempdir");
+        let input = Arc::new(test_input("http://127.0.0.1:1", &[]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+
+        let err = update_series_metadata(
+            &NoPlugins,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(77),
+            &active_provider,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            SeriesProbeSettings::from_metadata_update(None),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("missing props and title should error");
+        assert!(err.to_string().contains("No Series properties available and no title found for 77"));
+    }
+
+    async fn seed_series_item(
+        app_config: &Arc<AppConfig>,
+        input: &ConfigInput,
+        series_id: u32,
+        title: &str,
+        props: SeriesStreamProperties,
+    ) {
+        let storage_path =
+            get_input_storage_path(&input.name, &app_config.config.load().storage_dir).await.expect("storage path");
+        let id_str: Arc<str> = series_id.to_string().into();
+        let seeded_group = PlaylistGroup {
+            id: 1,
+            title: "Series".into(),
+            xtream_cluster: XtreamCluster::Series,
+            channels: vec![PlaylistItem {
+                header: PlaylistItemHeader {
+                    id: Arc::clone(&id_str),
+                    input_stream_id: id_str,
+                    name: "The Show".into(),
+                    title: title.into(),
+                    group: "Series".into(),
+                    input_name: Arc::clone(&input.name),
+                    xtream_cluster: XtreamCluster::Series,
+                    item_type: PlaylistItemType::SeriesInfo,
+                    additional_properties: Some(StreamProperties::Series(Box::new(props))),
+                    ..Default::default()
+                },
+            }],
+        };
+        let (_pl, persist_err) = persist_input_xtream_playlist(app_config, &storage_path, vec![seeded_group]).await;
+        assert!(persist_err.is_none(), "seed persist failed: {persist_err:?}");
+    }
+
+    #[tokio::test]
+    async fn update_series_metadata_fetches_info_merges_existing_resolves_local_year_and_persists() {
+        let dir = tempdir().expect("tempdir");
+        let body = serde_json::json!({
+            "seasons": [],
+            "info": { "name": "The Show", "genre": "", "release_date": "2021-01-01" },
+            "episodes": {
+                "1": [{
+                    "id": 1001,
+                    "episode_num": 1,
+                    "season": 1,
+                    "title": "Pilot",
+                    "container_extension": "mkv",
+                    "info": { "video": { "codec_name": "h264" }, "audio": { "codec_name": "aac" } }
+                }]
+            }
+        })
+        .to_string();
+        let (base_url, server) = spawn_single_response_server(body).await;
+        let input = Arc::new(test_input(&base_url, &[ConfigInputFlags::ResolveTmdb]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+
+        // Seed existing series row with IMDb + genre facts that provider response lacks.
+        let seeded_props = SeriesStreamProperties {
+            name: "The Show".into(),
+            series_id: 77,
+            imdb: Some(555_111),
+            genre: Some("Drama".into()),
+            ..Default::default()
+        };
+        seed_series_item(&app_config, &input, 77, "The Show (2021)", seeded_props).await;
+
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        let client = reqwest::Client::new();
+        let spy = SeriesEnrichSpy { calls: Arc::new(AtomicUsize::new(0)) };
+        let tmdb_and_date_present = AtomicBool::new(false);
+
+        let updated = update_series_metadata(
+            &spy,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(77),
+            &active_provider,
+            None,
+            Some("The Show (2021)"),
+            true,
+            true,
+            true,
+            false,
+            false,
+            SeriesProbeSettings::from_metadata_update(None),
+            None,
+            Some(&tmdb_and_date_present),
+            None,
+        )
+        .await
+        .expect("series update succeeds")
+        .expect("properties updated");
+
+        server.await.expect("server completes");
+        assert_eq!(updated.imdb, Some(555_111));
+        assert_eq!(updated.genre.as_deref(), Some("Drama"));
+        assert_eq!(updated.release_date.as_deref(), Some("2021-01-01"));
+        assert_eq!(updated.plot.as_deref(), Some("Plugin plot"));
+        assert_eq!(spy.calls.load(Ordering::Relaxed), 1);
+        assert!(!tmdb_and_date_present.load(Ordering::Relaxed), "tmdb id is still missing");
+
+        // Probe-only pass reloads persisted details from disk, skips plugin, and returns Ok(None).
+        let probe_pending = AtomicBool::new(true);
+        let probe_only = update_series_metadata(
+            &spy,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(77),
+            &active_provider,
+            None,
+            Some("The Show (2021)"),
+            false,
+            false,
+            false,
+            false,
+            true,
+            SeriesProbeSettings::from_metadata_update(None),
+            None,
+            None,
+            Some(&probe_pending),
+        )
+        .await
+        .expect("probe-only pass succeeds");
+
+        assert!(probe_only.is_none());
+        assert_eq!(spy.calls.load(Ordering::Relaxed), 1, "probe-only pass must skip enrich-metadata");
+        assert!(!probe_pending.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn update_series_metadata_probe_only_sets_pending_when_connection_limit_reached() {
+        let dir = tempdir().expect("tempdir");
+        let input = Arc::new(test_input("http://127.0.0.1:1", &[]));
+        let app_config = test_app_config(dir.path(), Arc::clone(&input));
+        let seeded_props = SeriesStreamProperties {
+            name: "The Show".into(),
+            series_id: 88,
+            details: Some(shared::model::SeriesStreamDetailProperties {
+                year: None,
+                seasons: None,
+                episodes: Some(vec![shared::model::SeriesStreamDetailEpisodeProperties {
+                    id: 1002,
+                    episode_num: 1,
+                    season: 1,
+                    title: "Pilot".into(),
+                    container_extension: "mkv".into(),
+                    ..Default::default()
+                }]),
+            }),
+            ..Default::default()
+        };
+        seed_series_item(&app_config, &input, 88, "The Show", seeded_props).await;
+
+        let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &Arc::new(EventManager::new())));
+        // Exhaust max_connections=1 so probe cannot acquire a connection.
+        let addr: std::net::SocketAddr = "127.0.0.1:50001".parse().expect("socket addr");
+        let held = active_provider
+            .acquire_connection(&input.name, &addr, 0, ConnectionKind::Normal)
+            .expect("acquire connection");
+
+        let client = reqwest::Client::new();
+        let probe_pending = AtomicBool::new(false);
+        let result = update_series_metadata(
+            &NoPlugins,
+            &app_config,
+            &client,
+            None,
+            &client,
+            &input,
+            ProviderIdType::Id(88),
+            &active_provider,
+            None,
+            Some("The Show"),
+            false,
+            false,
+            false,
+            false,
+            true,
+            SeriesProbeSettings::from_metadata_update(None),
+            None,
+            None,
+            Some(&probe_pending),
+        )
+        .await
+        .expect("connection-limited probe skips without error");
+
+        assert!(result.is_none());
+        assert!(probe_pending.load(Ordering::Relaxed));
+        active_provider.release_handle(&held);
+
+        // Local year extraction fills release_date when dummy props lack a date.
+        let local_input = Arc::new(test_input("http://127.0.0.1:1", &[ConfigInputFlags::ResolveTmdb]));
+        let local_cfg = test_app_config(dir.path(), Arc::clone(&local_input));
+        let local_provider = Arc::new(ActiveProviderManager::new(&local_cfg, &Arc::new(EventManager::new())));
+        let local_updated = update_series_metadata(
+            &NoPlugins,
+            &local_cfg,
+            &client,
+            None,
+            &client,
+            &local_input,
+            ProviderIdType::Id(999),
+            &local_provider,
+            None,
+            Some("Local Show (2022)"),
+            false,
+            false,
+            true,
+            false,
+            false,
+            SeriesProbeSettings::from_metadata_update(None),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("local year update succeeds")
+        .expect("local year updated dummy props");
+        assert_eq!(local_updated.release_date.as_deref(), Some("2022-01-01"));
     }
 }

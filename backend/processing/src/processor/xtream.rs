@@ -1,5 +1,8 @@
-use crate::{fetched_playlist::FetchedPlaylist, processor::stream_probe::emit_probe_failure};
-use log::{debug, warn};
+use crate::{
+    fetched_playlist::FetchedPlaylist,
+    processor::{stream_probe::emit_probe_failure, ProbeHandleGuard},
+};
+use log::{debug, error, warn};
 use parking_lot::Mutex;
 use shared::{
     error::TuliproxError,
@@ -8,14 +11,22 @@ use shared::{
         XtreamCluster, XtreamPlaylistItem,
     },
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio_util::sync::CancellationToken;
 use tuliprox_core::{
-    model::{AppConfig, ConfigInput, ConfigInputFlags, ProviderHandle, ProviderIdType},
+    model::{AppConfig, Config, ConfigInput, ConfigInputFlags, ProviderHandle, ProviderIdType, ProxyRoute},
     utils::{
         debug_if_enabled,
-        ffmpeg::{is_supported_probe_url, FfmpegExecutor, ProbeFailureKind, ProbeStreamStats, ProbeUrlOutcome},
+        ffmpeg::{
+            is_supported_probe_url, FfmpegExecutor, ProbeFailureKind, ProbeParams, ProbeStreamStats, ProbeUrlOutcome,
+        },
     },
 };
+use tuliprox_library::library::{MetadataResolver, MetadataStorage};
 use tuliprox_parser::xtream::create_xtream_url;
 use tuliprox_repository::{get_input_storage_path, persist_input_live_info, xtream_get_file_path, BPlusTreeQuery};
 use tuliprox_session::ActiveProviderManager;
@@ -287,6 +298,142 @@ fn apply_live_probe_success(
         properties.bitrate = properties.bitrate.max(bitrate);
     }
     properties.last_success_timestamp = Some(now);
+}
+
+pub(super) async fn load_existing_xtream_item(
+    app_config: &AppConfig,
+    storage_path: &Path,
+    cluster: XtreamCluster,
+    item_id: u32,
+    db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
+    label: &str,
+    log_db_query_err: bool,
+) -> Option<XtreamPlaylistItem> {
+    if let Some(query) = db_query {
+        let query = Arc::clone(&query);
+        return match tokio::task::spawn_blocking(move || {
+            let mut guard = query.lock();
+            guard.query_zero_copy(&item_id)
+        })
+        .await
+        {
+            Ok(Ok(item)) => item,
+            Ok(Err(err)) => {
+                if log_db_query_err {
+                    error!("Failed to query {label} metadata from disk for {item_id}: {err}");
+                }
+                None
+            }
+            Err(err) => {
+                error!("Failed to query {label} metadata from disk for {item_id}: {err}");
+                None
+            }
+        };
+    }
+
+    let xtream_path = xtream_get_file_path(storage_path, cluster);
+    if !xtream_path.exists() {
+        return None;
+    }
+    let _file_lock = app_config.file_locks.read_lock(&xtream_path).await;
+    let xtream_path = xtream_path.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut query = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&xtream_path)?;
+        query.query_zero_copy(&item_id)
+    })
+    .await
+    {
+        Ok(Ok(item)) => item,
+        Ok(Err(err)) => {
+            error!("Failed to query {label} metadata from disk for {item_id}: {err}");
+            None
+        }
+        Err(err) => {
+            error!("Failed to query {label} metadata from disk for {item_id}: {err}");
+            None
+        }
+    }
+}
+
+pub(super) fn build_metadata_resolver(config: &Config, tmdb_client: &reqwest::Client) -> MetadataResolver {
+    let library_config = config.library.as_ref();
+    let metadata_update_config = config.metadata_update.as_ref();
+    let tmdb_storage = metadata_update_config
+        .filter(|cfg| cfg.tmdb.enabled)
+        .map(|cfg| MetadataStorage::new(PathBuf::from(&cfg.cache_path)));
+    MetadataResolver::from_config(library_config, metadata_update_config, tmdb_client.clone(), tmdb_storage)
+}
+
+pub(super) fn acquire_probe_handle(
+    active_handle: Option<&ProviderHandle>,
+    active_provider: &Arc<ActiveProviderManager>,
+    input_name: &Arc<str>,
+    probe_priority: i8,
+) -> Option<ProbeHandleGuard> {
+    if active_handle.is_some() {
+        None
+    } else {
+        active_provider
+            .acquire_connection_for_probe(input_name, probe_priority)
+            .map(|handle| ProbeHandleGuard::new(active_provider, handle))
+    }
+}
+
+pub(super) async fn execute_xtream_probe(
+    client: &reqwest::Client,
+    config: &Config,
+    route: Option<&ProxyRoute>,
+    probe_params: &ProbeParams<'_>,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<ProbeUrlOutcome, TuliproxError> {
+    let is_remote_probe = reqwest::Url::parse(probe_params.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    if is_remote_probe {
+        Ok(FfmpegExecutor::new().probe_remote_seekable_url_with_cancel(client, probe_params, cancel_token).await)
+    } else {
+        let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
+        Ok(FfmpegExecutor::new().probe_url_with_cancel(probe_params, proxy, cancel_token).await)
+    }
+}
+
+pub(super) fn record_probe_failure(
+    kind: ProbeFailureKind,
+    probe_failure: &mut Option<ProbeFailureKind>,
+    probe_pending: &mut bool,
+) {
+    match kind {
+        ProbeFailureKind::NotFound => {
+            *probe_failure = Some(ProbeFailureKind::NotFound);
+        }
+        ProbeFailureKind::Other | ProbeFailureKind::Cancelled => {
+            *probe_pending = true;
+            if probe_failure.is_none() {
+                *probe_failure = Some(kind);
+            }
+        }
+    }
+}
+
+pub(super) fn probe_only_unresolved_error(
+    probe_only_unresolved: bool,
+    probe_failure: Option<ProbeFailureKind>,
+    label: &str,
+    display_id: &str,
+) -> Result<(), TuliproxError> {
+    if probe_only_unresolved {
+        if let Some(kind) = probe_failure {
+            let err = match kind {
+                ProbeFailureKind::NotFound => {
+                    TuliproxError::Config(format!("Probe failed with 404 Not Found for {label} {display_id}"))
+                }
+                ProbeFailureKind::Other => TuliproxError::Config(format!("Probe failed for {label} {display_id}")),
+                ProbeFailureKind::Cancelled => {
+                    TuliproxError::Config(format!("Probe cancelled for {label} {display_id}"))
+                }
+            };
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -226,3 +226,78 @@ async fn hidden_candidates_are_numbered_against_the_view_before_the_persist_filt
         .collect();
     assert_eq!(xtream_summary, vec![("Keeper", 2)], "the persist filter removes the xtream Sports survivor");
 }
+
+#[tokio::test]
+async fn finalize_target_views_authorizes_empty_filtered_output_from_admitted_hidden() {
+    use crate::processor::{
+        finalize_prepared_target,
+        playlist::tests::curation_effect_gate::{app_config, file_snapshot, processing_context},
+        CatchupLossTracker, PreparedTarget, TargetAnalyticsInput, TargetOverrideSet,
+    };
+    use shared::model::{ClusterFlags, M3uTargetOutputDto, PipelineStats, TargetOutputDto};
+    use tempfile::tempdir;
+    use tuliprox_repository::TargetPlaylistPersistOptions;
+
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config(directory.path());
+    let mut target = ConfigTarget::from(&ConfigTargetDto {
+        name: "hidden-emptied-output".to_string(),
+        output: vec![
+            TargetOutputDto::M3u(M3uTargetOutputDto {
+                filename: Some("news.m3u".to_string()),
+                t_filter: Some(get_filter(r#"Group = "News""#, None).expect("news filter")),
+                ..Default::default()
+            }),
+            TargetOutputDto::M3u(M3uTargetOutputDto {
+                filename: Some("sports.m3u".to_string()),
+                t_filter: Some(get_filter(r#"Group = "Sports""#, None).expect("sports filter")),
+                ..Default::default()
+            }),
+        ],
+        ..ConfigTargetDto::default()
+    });
+    target.filter.persist = Some(get_filter(r#"Group = "News" OR Group = "Sports""#, None).expect("persist filter"));
+
+    // Seed both outputs so news.m3u has a channel first.
+    let mut seeded = vec![
+        group("News", vec![with_uuid(item("NewsItem", "News", 0), 1)]),
+        group("Sports", vec![with_uuid(item("SportsItem", "Sports", 0), 2)]),
+    ];
+    let seeded_res = tuliprox_repository::persist_playlist_views(
+        &app_config,
+        &mut seeded,
+        None,
+        None,
+        &target,
+        None,
+        TargetPlaylistPersistOptions::default(),
+    )
+    .await;
+    assert!(seeded_res.is_ok(), "seed failed: {seeded_res:?}");
+
+    // Now finalize with NewsItem hidden (so News output becomes empty while Sports survives).
+    let ctx = processing_context(Arc::clone(&app_config), None);
+    let prepared = PreparedTarget {
+        target,
+        playlist: vec![group("Sports", vec![with_uuid(item("SportsItem", "Sports", 0), 2)])],
+        epg: Vec::new(),
+        processing: PipelineStats::default(),
+        accepted_empty_clusters: ClusterFlags::empty(),
+        intentional_empty: false,
+        hidden_eligible_items: vec![with_uuid(item("NewsItem", "News", 0), 1)],
+        catchup_loss: CatchupLossTracker::new(),
+        library_empty: tuliprox_repository::LibraryEmptyPublication::None,
+        analytics_input: TargetAnalyticsInput::default(),
+        overrides: Arc::new(TargetOverrideSet::empty(None)),
+        channel_order: None,
+    };
+
+    let (result, errors, _) = finalize_prepared_target(Arc::new(ctx), prepared).await;
+    assert!(result.is_ok(), "hidden item should authorize empty filtered News output: {result:?}");
+    assert!(errors.is_empty());
+    let news_m3u = std::fs::read_to_string(directory.path().join("news.m3u")).expect("news.m3u");
+    assert_eq!(news_m3u, "#EXTM3U\n", "emptied filtered output must publish empty M3U");
+    let sports_m3u = std::fs::read_to_string(directory.path().join("sports.m3u")).expect("sports.m3u");
+    assert!(sports_m3u.contains("SportsItem"));
+    assert!(!file_snapshot(directory.path()).is_empty());
+}
