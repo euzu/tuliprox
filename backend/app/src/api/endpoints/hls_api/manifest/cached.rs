@@ -530,7 +530,102 @@ pub(in crate::api::endpoints::hls_api) fn observe_hls_lease_manifest_snapshot_de
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+struct HlsPreparedManifestCandidate {
+    materialized: HlsMaterializedSharedManifest,
+    snapshot: HlsLeaseManifestSnapshot,
+    published_resource_ids: HlsPublishedTransientResourceIds,
+    delivered_at_ms: u64,
+    retained_plan: Option<tuliprox_hls::api::HlsLiveWindowPlan>,
+    retained_origin_generation: bool,
+}
+
+struct HlsManifestCommitPayload {
+    snapshot: HlsLeaseManifestSnapshot,
+    published_resource_ids: HlsPublishedTransientResourceIds,
+    retained_plan: Option<tuliprox_hls::api::HlsLiveWindowPlan>,
+    retained_origin_generation: bool,
+}
+
+struct HlsCommittedPublicationMeta {
+    materialized: HlsMaterializedSharedManifest,
+    startup_snapshot: HlsLeaseManifestSnapshot,
+    retained_plan: Option<tuliprox_hls::api::HlsLiveWindowPlan>,
+    retained_origin_generation: bool,
+    strip: crate::model::StripConfig,
+    strip_state: HlsAccessLeaseState,
+    entry_generation: u64,
+    fast_start: bool,
+}
+
+enum HlsLeaseCheckStep {
+    Continue(Box<tuliprox_hls::api::HlsAccessLease>),
+    Return(Option<axum::response::Response>),
+}
+
+enum HlsCandidateOutcome {
+    Prepared(Box<HlsPreparedManifestCandidate>),
+    None,
+    Retry,
+    Return(Option<axum::response::Response>),
+}
+
+enum HlsAdmittedManifestStep {
+    Ready { payload: Box<HlsManifestCommitPayload>, meta: Box<HlsCommittedPublicationMeta> },
+    Retry,
+    Return(Option<axum::response::Response>),
+}
+
+enum HlsCommitPublicationStep {
+    Retry,
+    Return(Option<axum::response::Response>),
+}
+
+struct HlsCachedManifestLoopContext<'a> {
+    app_state: &'a Arc<AppState>,
+    fingerprint: Option<&'a crate::model::Fingerprint>,
+    session: &'a HlsSessionHandle,
+    proxy_session_id: &'a ProxySessionId,
+    access_lease_id: &'a HlsAccessLeaseId,
+    server_path: Option<&'a str>,
+    bandwidth_learning: HlsRuntimeBandwidthLearningContext<'a>,
+    started_at: tokio::time::Instant,
+    started_at_ms: u64,
+}
+
+impl<'a> HlsCachedManifestLoopContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        app_state: &'a Arc<AppState>,
+        fingerprint: Option<&'a crate::model::Fingerprint>,
+        session: &'a HlsSessionHandle,
+        proxy_session_id: &'a ProxySessionId,
+        access_lease_id: &'a HlsAccessLeaseId,
+        server_path: Option<&'a str>,
+        bandwidth_learning: HlsRuntimeBandwidthLearningContext<'a>,
+        started_at: tokio::time::Instant,
+        started_at_ms: u64,
+    ) -> Self {
+        Self {
+            app_state,
+            fingerprint,
+            session,
+            proxy_session_id,
+            access_lease_id,
+            server_path,
+            bandwidth_learning,
+            started_at,
+            started_at_ms,
+        }
+    }
+}
+
+struct HlsCachedManifestLoopState {
+    options: HlsCachedManifestOptions,
+    last_wait_reason: Option<(&'static str, bool, bool)>,
+    publication_retries: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(in crate::api::endpoints::hls_api) async fn try_hls_cached_manifest_response(
     app_state: &Arc<AppState>,
     fingerprint: Option<&crate::model::Fingerprint>,
@@ -539,523 +634,775 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cached_manifest_response
     _access_lease_state: HlsAccessLeaseState,
     _strip: &crate::model::StripConfig,
     server_path: Option<&str>,
-    mut options: HlsCachedManifestOptions,
+    options: HlsCachedManifestOptions,
     bandwidth_learning: HlsRuntimeBandwidthLearningContext<'_>,
 ) -> Option<axum::response::Response> {
     let started_at = tokio::time::Instant::now();
     let started_at_ms = app_state.hls.proxy.now_ms();
     let proxy_session_id = session.read().await.proxy_session_id.clone();
-    let Some(initial_publication_guard) = app_state
-        .hls
-        .proxy
-        .prepare_access_lease_manifest_publication(access_lease_id, &proxy_session_id, started_at_ms)
-        .await
+    let proxy = &app_state.hls.proxy;
+    let Some(initial_guard) =
+        proxy.prepare_access_lease_manifest_publication(access_lease_id, &proxy_session_id, started_at_ms).await
     else {
-        // A terminal commit or start failure can close live publication before
-        // preparation. Resolve the current lease as in the publication loop.
-        let lease = app_state
-            .hls
-            .proxy
-            .access_lease_response_snapshot(access_lease_id, &proxy_session_id, app_state.hls.proxy.now_ms())
-            .await;
-        if let Some(response) = lease.as_ref().and_then(|lease| {
-            super::hls_terminal_playback_response(app_state, lease, &proxy_session_id, access_lease_id)
-        }) {
-            return Some(response);
-        }
-        if lease.as_ref().is_some_and(|lease| {
-            lease.state == HlsAccessLeaseState::Pending
-                && lease.last_manifest_snapshot.is_none()
-                && lease.manifest_start_attempt.as_ref().is_some_and(|attempt| attempt.failed())
-        }) {
-            return None;
-        }
-        debug!(
-            "HLS live window unavailable: proxy_session={} lease={} status=503 reason=publication_guard_unavailable",
-            safe_proxy_session_id(&proxy_session_id),
-            safe_hls_access_lease_id(access_lease_id),
-        );
-        return Some(hls_cached_manifest_temporarily_unavailable());
+        return resolve_unavailable_initial_guard(app_state, &proxy_session_id, access_lease_id).await;
     };
-    let mut last_wait_reason = None;
-    let mut publication_retries = 0_u8;
+    let ctx = HlsCachedManifestLoopContext::new(
+        app_state,
+        fingerprint,
+        session,
+        &proxy_session_id,
+        access_lease_id,
+        server_path,
+        bandwidth_learning,
+        started_at,
+        started_at_ms,
+    );
+    let mut state = HlsCachedManifestLoopState { options, last_wait_reason: None, publication_retries: 0 };
     loop {
-        let lease = app_state
-            .hls
-            .proxy
-            .access_lease_response_snapshot(access_lease_id, &proxy_session_id, app_state.hls.proxy.now_ms())
-            .await?;
-        if lease.issued_at_ms != initial_publication_guard.lease_issued_at_ms() {
-            return Some(hls_cached_manifest_temporarily_unavailable());
-        }
-        if let Some(response) =
-            super::hls_terminal_playback_response(app_state, &lease, &proxy_session_id, access_lease_id)
-        {
-            return Some(response);
-        }
-        if let Some(response) = hls_exhausted_startup_response(app_state, session, &lease).await {
-            return Some(response);
-        }
-        if lease.manifest_start_attempt.as_ref().is_some_and(|attempt| attempt.failed())
-            || !matches!(
-                lease.state,
-                HlsAccessLeaseState::Pending | HlsAccessLeaseState::Activated | HlsAccessLeaseState::Idle
-            )
-            || !matches!(lease.playback_mode, tuliprox_hls::api::HlsLeasePlaybackMode::Live)
-        {
-            return None;
-        }
+        let lease = match validate_cached_manifest_lease(&ctx, initial_guard.lease_issued_at_ms()).await {
+            HlsLeaseCheckStep::Continue(lease) => lease,
+            HlsLeaseCheckStep::Return(response) => return response,
+        };
         #[cfg(test)]
         hls_manifest_publication_checkpoint(HlsManifestPublicationStage::Guard).await;
-        let Some(publication_guard) = app_state
-            .hls
-            .proxy
-            .prepare_access_lease_manifest_publication(access_lease_id, &proxy_session_id, app_state.hls.proxy.now_ms())
-            .await
+        let Some(guard) =
+            proxy.prepare_access_lease_manifest_publication(access_lease_id, &proxy_session_id, proxy.now_ms()).await
         else {
-            if retry_hls_manifest_publication(&mut publication_retries, started_at, options.wait_timeout).await {
+            if retry_hls_manifest_publication(&mut state.publication_retries, started_at, state.options.wait_timeout)
+                .await
+            {
                 continue;
             }
             return Some(hls_cached_manifest_temporarily_unavailable());
         };
-        if !publication_guard.same_lease_authorization(initial_publication_guard) {
+        let (guard_gen, guard_strip) = (guard.entry_generation(), guard.entry_strip_policy());
+        if !guard.same_lease_authorization(initial_guard) || !guard.is_for_session(session) {
             return Some(hls_cached_manifest_temporarily_unavailable());
         }
-        if !publication_guard.is_for_session(session) {
-            return Some(hls_cached_manifest_temporarily_unavailable());
-        }
-        if publication_guard.lease_state() != lease.state
-            || Some(publication_guard.entry_generation()) != lease.entry_generation()
-            || publication_guard.entry_strip_policy().is_some() != lease.uses_entry_view()
+        let state_ok = guard.lease_state() == lease.state
+            && Some(guard_gen) == lease.entry_generation()
+            && guard_strip.is_some() == lease.uses_entry_view();
+        if let Some(retry) =
+            validate_guard_state_and_entry_wait(&ctx, state_ok, guard_gen, guard_strip.is_some(), &mut state).await
         {
-            if retry_hls_manifest_publication(&mut publication_retries, started_at, options.wait_timeout).await {
+            if retry {
                 continue;
             }
             return Some(hls_cached_manifest_temporarily_unavailable());
         }
-        if publication_guard.entry_strip_policy().is_some() && !options.wait_timeout.is_zero() {
-            let requested = u64::try_from(options.wait_timeout.as_millis())
-                .unwrap_or(u64::MAX)
-                .min(app_state.hls.proxy.initial_manifest_wait_timeout_secs().saturating_mul(1_000));
-            #[cfg(test)]
-            hls_manifest_publication_checkpoint(HlsManifestPublicationStage::EntryWait).await;
-            let Some(deadline) = app_state
-                .hls
-                .proxy
-                .bound_access_lease_entry_wait(
+        let (payload, mut meta) = match prepare_and_admit_cached_manifest(&ctx, &lease, guard_strip, &mut state).await {
+            HlsAdmittedManifestStep::Ready { payload, meta } => (payload, meta),
+            HlsAdmittedManifestStep::Retry => continue,
+            HlsAdmittedManifestStep::Return(response) => return response,
+        };
+        meta.entry_generation = guard_gen;
+        #[cfg(test)]
+        hls_manifest_publication_checkpoint(HlsManifestPublicationStage::Commit).await;
+        let admission_at_ms = proxy.now_ms();
+        let outcome = if payload.retained_plan.is_some() || payload.retained_origin_generation {
+            proxy
+                .republish_access_lease_live_window(
+                    session,
                     access_lease_id,
                     &proxy_session_id,
-                    publication_guard.entry_generation(),
-                    started_at_ms.saturating_add(requested),
+                    guard,
+                    payload.snapshot,
+                    state.options,
+                    started_at_ms,
+                    admission_at_ms,
                 )
                 .await
-            else {
-                if retry_hls_manifest_publication(&mut publication_retries, started_at, options.wait_timeout).await {
-                    continue;
-                }
-                return Some(hls_cached_manifest_temporarily_unavailable());
-            };
-            options.wait_timeout =
-                options.wait_timeout.min(Duration::from_millis(deadline.saturating_sub(started_at_ms)));
-        }
-        let strip = publication_guard.entry_strip_policy().unwrap_or_else(|| app_state.hls.proxy.strip());
-        let access_lease_state = lease.state;
-        let strip_state = if lease.uses_entry_view() && lease.state == HlsAccessLeaseState::Activated {
-            HlsAccessLeaseState::Pending
         } else {
-            lease.state
-        };
-        let view = HlsCachedManifestViewContext::new(
-            &proxy_session_id,
-            access_lease_id,
-            strip_state,
-            &strip,
-            server_path,
-            bandwidth_learning,
-        );
-        let (entry_allowed, refresh_in_flight) = {
-            let state = session.read().await;
-            (state.live_entry_allowed_for_lease(&lease), state.origin_refresh.in_flight)
-        };
-        if !entry_allowed {
-            if refresh_in_flight && wait_for_hls_startup_evidence(started_at, options.wait_timeout).await {
-                continue;
-            }
-            return None;
-        }
-        let cached = read_hls_cached_manifest(session, options, started_at_ms, app_state.hls.proxy.now_ms()).await;
-        let fast_start = session.read().await.uses_fast_start_live_window();
-        if fast_start || !cached.wait_for_initial_commit {
-            let mut retained_plan = None;
-            let mut retained_origin_generation = false;
-            let prepared = if fast_start {
-                let preparation = prepare_live_window_response(
-                    app_state,
-                    session,
-                    &view,
-                    fingerprint,
-                    options,
-                    started_at_ms,
-                    lease.clone(),
-                )
-                .await;
-                let selection = match preparation {
-                    HlsLiveWindowPreparation::Prepared(prepared) => Ok(prepared),
-                    HlsLiveWindowPreparation::RetainedOriginGeneration { lease } => {
-                        retained_origin_generation = true;
-                        retained_live_window_response(&lease, options, app_state.hls.proxy.now_ms())
-                    }
-                    HlsLiveWindowPreparation::NoRenderableWindow { lease, plan } => {
-                        retained_plan = Some(plan);
-                        retained_live_window_response(&lease, options, app_state.hls.proxy.now_ms())
-                    }
-                    HlsLiveWindowPreparation::Unavailable(reason) => Err(reason),
-                };
-                match selection {
-                    Ok(prepared) => Some(prepared),
-                    Err(reason) => {
-                        log_hls_manifest_wait_transition(
-                            &mut last_wait_reason,
-                            reason,
-                            session,
-                            access_lease_id,
-                            started_at,
-                            options.wait_timeout,
-                        )
-                        .await;
-                        if wait_for_hls_startup_evidence(started_at, options.wait_timeout).await {
-                            continue;
-                        }
-                        if access_lease_state == HlsAccessLeaseState::Pending && lease.last_manifest_snapshot.is_none()
-                        {
-                            return None;
-                        }
-                        debug!(
-                            "HLS live window unavailable: proxy_session={} lease={} status=503 reason={reason}",
-                            safe_proxy_session_id(&proxy_session_id),
-                            safe_hls_access_lease_id(access_lease_id),
-                        );
-                        return Some(hls_cached_manifest_temporarily_unavailable());
-                    }
-                }
-            } else if let Some(transient) = cached.transient_body {
-                let materialized = view.materialize(&transient.body, "transient", transient.window_policy);
-                let published_resource_ids = if transient.window_policy.preserves_full_manifest() {
-                    transient.published_resource_ids.clone()
-                } else {
-                    HlsPublishedTransientResourceIds::from_manifest_body(&materialized.body)
-                };
-                let delivered_at_ms = app_state.hls.proxy.now_ms();
-                let snapshot_input = if transient.window_policy.preserves_full_manifest() {
-                    HlsLeaseManifestSnapshotInput::TransientPassthroughTemplate {
-                        template: &transient.template,
-                        source_commit_identity: transient.source_commit_identity,
-                        uri_materialization: HlsLeaseManifestUriMaterialization::new(
-                            access_lease_id,
-                            normalize_hls_proxy_public_path_prefix(server_path).map(Arc::from),
-                        ),
-                        finalized_manifest_generation: transient.finalized_manifest_generation,
-                    }
-                } else {
-                    HlsLeaseManifestSnapshotInput::TransientPassthrough {
-                        materialized_body: &materialized.body,
-                        source_commit_identity: transient.source_commit_identity,
-                        finalized_manifest_generation: transient.finalized_manifest_generation,
-                    }
-                };
-                let snapshot = observe_hls_lease_manifest_snapshot_derivation(
-                    app_state,
-                    &proxy_session_id,
+            proxy
+                .commit_access_lease_manifest_publication_with_resources(
                     access_lease_id,
-                    derive_hls_lease_manifest_snapshot(&snapshot_input, delivered_at_ms),
-                );
-                let Ok(snapshot) = snapshot else {
-                    return Some(hls_cached_manifest_temporarily_unavailable());
-                };
-                let Some(snapshot) = snapshot else {
-                    return Some(hls_cached_manifest_temporarily_unavailable());
-                };
-                Some((materialized, snapshot, published_resource_ids, delivered_at_ms))
-            } else if let Some(body) = cached.rendered_body {
-                let (preserve, provisioning) = {
-                    let state = session.read().await;
-                    let provisioning = state.last_rendered_manifest.as_ref().is_some_and(|rendered| {
-                        !rendered.segment_proxy_seqs.is_empty()
-                            && rendered.segment_proxy_seqs.iter().all(|seq| {
-                                state.segments.get(seq).is_some_and(tuliprox_hls::api::is_hls_provisioning_segment)
-                            })
-                    });
-                    (
-                        provisioning
-                            || state.key.archive_reference.is_some()
-                            || body
-                                .lines()
-                                .any(|line| line.starts_with("#EXT-X-PLAYLIST-TYPE:") || line == "#EXT-X-ENDLIST"),
-                        provisioning,
-                    )
-                };
-                let mut materialized = view.materialize(
-                    &body,
-                    "normal",
-                    if preserve {
-                        HlsManifestWindowPolicy::PreserveFullManifest
-                    } else {
-                        HlsManifestWindowPolicy::ApplyLiveWindow
-                    },
-                );
-                materialized.initial_strip_exception = provisioning.then_some("provisioning");
-                let published_resource_ids = HlsPublishedTransientResourceIds::from_manifest_body(&materialized.body);
-                let delivered_at_ms = app_state.hls.proxy.now_ms();
-                let snapshot = {
-                    let session = session.read().await;
-                    observe_hls_lease_manifest_snapshot_derivation(
-                        app_state,
-                        &proxy_session_id,
-                        access_lease_id,
-                        derive_hls_lease_manifest_snapshot(
-                            &HlsLeaseManifestSnapshotInput::NormalCacheTimeline {
-                                session: &session,
-                                committed_body: &body,
-                                materialized_body: &materialized.body,
-                                stripped_tail_segments: stripped_tail_segments(&materialized),
-                            },
-                            delivered_at_ms,
-                        ),
-                    )
-                };
-                let Ok(snapshot) = snapshot else {
-                    return Some(hls_cached_manifest_temporarily_unavailable());
-                };
-                let Some(snapshot) = snapshot else {
-                    if !lease.uses_entry_view() {
-                        return None;
-                    }
-                    log_hls_manifest_wait_transition(
-                        &mut last_wait_reason,
-                        "missing_revision_or_head_readiness",
-                        session,
-                        access_lease_id,
-                        started_at,
-                        options.wait_timeout,
-                    )
-                    .await;
-                    if wait_for_hls_startup_evidence(started_at, options.wait_timeout).await {
-                        continue;
-                    }
-                    return Some(hls_cached_manifest_temporarily_unavailable());
-                };
-                Some((materialized, snapshot, published_resource_ids, delivered_at_ms))
-            } else {
-                None
+                    &proxy_session_id,
+                    guard,
+                    payload.snapshot,
+                    payload.published_resource_ids,
+                    admission_at_ms,
+                )
+                .await
+        };
+        if let HlsCommitPublicationStep::Return(response) =
+            finish_committed_hls_manifest_publication(&ctx, &lease, *meta, admission_at_ms, outcome, &mut state).await
+        {
+            return response;
+        }
+    }
+}
+
+async fn validate_guard_state_and_entry_wait(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    state_ok: bool,
+    entry_generation: u64,
+    has_strip_policy: bool,
+    state: &mut HlsCachedManifestLoopState,
+) -> Option<bool> {
+    if !state_ok {
+        return Some(
+            retry_hls_manifest_publication(&mut state.publication_retries, ctx.started_at, state.options.wait_timeout)
+                .await,
+        );
+    }
+    if has_strip_policy && !state.options.wait_timeout.is_zero() {
+        return resolve_entry_wait_timeout(
+            ctx,
+            entry_generation,
+            &mut state.options.wait_timeout,
+            &mut state.publication_retries,
+        )
+        .await;
+    }
+    None
+}
+
+async fn prepare_and_admit_cached_manifest(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    lease: &tuliprox_hls::api::HlsAccessLease,
+    entry_strip_policy: Option<crate::model::StripConfig>,
+    state: &mut HlsCachedManifestLoopState,
+) -> HlsAdmittedManifestStep {
+    let options = state.options;
+    let last_wait_reason = &mut state.last_wait_reason;
+    let strip = entry_strip_policy.unwrap_or_else(|| ctx.app_state.hls.proxy.strip());
+    let strip_state = if lease.uses_entry_view() && lease.state == HlsAccessLeaseState::Activated {
+        HlsAccessLeaseState::Pending
+    } else {
+        lease.state
+    };
+    let view = HlsCachedManifestViewContext::new(
+        ctx.proxy_session_id,
+        ctx.access_lease_id,
+        strip_state,
+        &strip,
+        ctx.server_path,
+        ctx.bandwidth_learning,
+    );
+    let (entry_allowed, refresh_in_flight) = {
+        let state = ctx.session.read().await;
+        (state.live_entry_allowed_for_lease(lease), state.origin_refresh.in_flight)
+    };
+    if !entry_allowed {
+        if refresh_in_flight && wait_for_hls_startup_evidence(ctx.started_at, options.wait_timeout).await {
+            return HlsAdmittedManifestStep::Retry;
+        }
+        return HlsAdmittedManifestStep::Return(None);
+    }
+    let cached =
+        read_hls_cached_manifest(ctx.session, options, ctx.started_at_ms, ctx.app_state.hls.proxy.now_ms()).await;
+    let should_wait = cached.should_wait;
+    let fast_start = ctx.session.read().await.uses_fast_start_live_window();
+    if fast_start || !cached.wait_for_initial_commit {
+        let candidate =
+            match prepare_cached_manifest_candidate(ctx, &view, lease, cached, fast_start, options, last_wait_reason)
+                .await
+            {
+                HlsCandidateOutcome::Prepared(candidate) => Some(candidate),
+                HlsCandidateOutcome::None => None,
+                HlsCandidateOutcome::Retry => return HlsAdmittedManifestStep::Retry,
+                HlsCandidateOutcome::Return(response) => return HlsAdmittedManifestStep::Return(response),
             };
-            if let Some((materialized, snapshot, published_resource_ids, delivered_at_ms)) = prepared {
-                if lease.uses_entry_view()
-                    && !hls_startup_admission_allows_snapshot(
-                        &app_state.hls_ctx(),
-                        session,
-                        &snapshot,
-                        &lease.playback_cursor,
-                        delivered_at_ms,
-                    )
-                    .await
-                {
-                    log_hls_manifest_wait_transition(
-                        &mut last_wait_reason,
-                        "admission_rejected",
-                        session,
-                        access_lease_id,
-                        started_at,
-                        options.wait_timeout,
-                    )
-                    .await;
-                    if wait_for_hls_startup_evidence(started_at, options.wait_timeout).await {
-                        continue;
-                    }
-                    return Some(hls_cached_manifest_temporarily_unavailable());
+        if let Some(candidate) = candidate {
+            if !check_hls_startup_admission(
+                ctx,
+                lease,
+                &candidate.snapshot,
+                candidate.delivered_at_ms,
+                options.wait_timeout,
+                last_wait_reason,
+            )
+            .await
+            {
+                if wait_for_hls_startup_evidence(ctx.started_at, options.wait_timeout).await {
+                    return HlsAdmittedManifestStep::Retry;
                 }
-                let startup_snapshot = snapshot.clone();
-                #[cfg(test)]
-                hls_manifest_publication_checkpoint(HlsManifestPublicationStage::Commit).await;
-                let admission_at_ms = app_state.hls.proxy.now_ms();
-                let outcome = if retained_plan.is_some() || retained_origin_generation {
-                    app_state
-                        .hls
-                        .proxy
-                        .republish_access_lease_live_window(
-                            session,
-                            access_lease_id,
-                            &proxy_session_id,
-                            publication_guard,
-                            snapshot,
-                            options,
-                            started_at_ms,
-                            admission_at_ms,
-                        )
-                        .await
-                } else {
-                    app_state
-                        .hls
-                        .proxy
-                        .commit_access_lease_manifest_publication_with_resources(
-                            access_lease_id,
-                            &proxy_session_id,
-                            publication_guard,
-                            snapshot,
-                            published_resource_ids,
-                            admission_at_ms,
-                        )
-                        .await
-                };
-                if !outcome.is_committed() {
-                    let current = app_state
-                        .hls
-                        .proxy
-                        .access_lease_response_snapshot(
-                            access_lease_id,
-                            &proxy_session_id,
-                            app_state.hls.proxy.now_ms(),
-                        )
-                        .await;
-                    if let Some(current) = current.as_ref() {
-                        if let Some(response) = super::hls_terminal_playback_response(
-                            app_state,
-                            current,
-                            &proxy_session_id,
-                            access_lease_id,
-                        ) {
-                            return Some(response);
-                        }
-                    }
-                    if matches!(
-                        outcome,
-                        tuliprox_hls::api::HlsLeaseManifestPublicationOutcome::Rejected(
-                            tuliprox_hls::api::HlsLeaseManifestPublicationRejectReason::SnapshotChanged
-                                | tuliprox_hls::api::HlsLeaseManifestPublicationRejectReason::EntryChanged
-                                | tuliprox_hls::api::HlsLeaseManifestPublicationRejectReason::StripPolicyChanged
-                        )
-                    ) && publication_retries < 8
-                    {
-                        publication_retries += 1;
-                        continue;
-                    }
-                    if wait_for_hls_startup_evidence(started_at, options.wait_timeout).await {
-                        continue;
-                    }
-                    debug!(
-                        "HLS live window unavailable: proxy_session={} lease={} status=503 reason=publication_rejected outcome={outcome:?}",
-                        safe_proxy_session_id(&proxy_session_id), safe_hls_access_lease_id(access_lease_id),
-                    );
-                    return Some(hls_cached_manifest_temporarily_unavailable());
-                }
-                if let Some(plan) = retained_plan {
-                    debug!(
-                        "HLS live window retained: proxy_session={} lease={} reason=no_renderable_window status=200 previous_first={} previous_last={} desired_first={:?} desired_last={:?} remaining_validity_ms={}",
-                        safe_proxy_session_id(&proxy_session_id), safe_hls_access_lease_id(access_lease_id),
-                        startup_snapshot.first_proxy_seq, startup_snapshot.last_proxy_seq,
-                        plan.visible.first(), plan.visible.last(),
-                        startup_snapshot.delivered_at_ms.saturating_add(startup_snapshot.playlist_duration_ms).saturating_sub(app_state.hls.proxy.now_ms()),
-                    );
-                }
-                if retained_origin_generation {
-                    debug!(
-                        "HLS live window retained: proxy_session={} lease={} reason=origin_generation status=200",
-                        safe_proxy_session_id(&proxy_session_id),
-                        safe_hls_access_lease_id(access_lease_id),
-                    );
-                }
-                if let Some(snapshot_generation) = outcome.snapshot_generation() {
-                    let published_at_ms = app_state.hls.proxy.now_ms();
-                    let first_startup_publication =
-                        app_state.hls.proxy.startup_observability().record_manifest_publication(
-                            access_lease_id,
-                            snapshot_generation,
-                            admission_at_ms,
-                            published_at_ms,
-                            Arc::from(startup_snapshot.visible_proxy_seqs().collect::<Vec<_>>()),
-                        );
-                    if first_startup_publication && hls_access_manifest_uses_startup_view(access_lease_state) {
-                        app_state.hls.proxy.spawn_access_lease_repair_prewarm(
-                            Arc::clone(session),
-                            access_lease_id.clone(),
-                            startup_snapshot.clone(),
-                            snapshot_generation,
-                        );
-                    }
-                }
-                let publication_status = if outcome.is_committed() {
-                    HlsInitialStripPublicationStatus::Committed
-                } else {
-                    HlsInitialStripPublicationStatus::NotCommitted
-                };
-                let Some(strip_diagnostic) =
-                    hls_initial_strip_publication_diagnostic(publication_status, access_lease_state, &materialized)
-                else {
-                    return Some(hls_cached_manifest_temporarily_unavailable());
-                };
-                let mut committed_snapshot = startup_snapshot.clone();
-                committed_snapshot.snapshot_generation = outcome.snapshot_generation()?;
-                let response = view
-                    .finish(
-                        app_state,
-                        session,
-                        materialized,
-                        strip_diagnostic,
-                        &committed_snapshot,
-                        publication_guard.entry_generation(),
-                    )
-                    .await;
-                if fast_start {
-                    let current_session =
-                        app_state.hls.proxy.sessions().get_by_proxy_session_id(&proxy_session_id).await?;
-                    if !Arc::ptr_eq(&current_session, session) {
-                        return Some(hls_cached_manifest_temporarily_unavailable());
-                    }
-                    let current = app_state
-                        .hls
-                        .proxy
-                        .access_lease_response_snapshot(
-                            access_lease_id,
-                            &proxy_session_id,
-                            app_state.hls.proxy.now_ms(),
-                        )
-                        .await?;
-                    if let Some(terminal) =
-                        super::hls_terminal_playback_response(app_state, &current, &proxy_session_id, access_lease_id)
-                    {
-                        return Some(terminal);
-                    }
-                    if current.issued_at_ms != lease.issued_at_ms {
-                        return Some(hls_cached_manifest_temporarily_unavailable());
-                    }
-                    let current_generation = current.last_manifest_snapshot.as_ref()?.snapshot_generation;
-                    if current_generation != outcome.snapshot_generation()? {
-                        let mut expected = startup_snapshot;
-                        expected.snapshot_generation = current_generation;
-                        if current.last_manifest_snapshot.as_ref() != Some(&expected) {
-                            // Another view won while activity was recorded.
-                            continue;
-                        }
-                    }
-                }
-                return Some(response);
+                return HlsAdmittedManifestStep::Return(Some(hls_cached_manifest_temporarily_unavailable()));
             }
+            let startup_snapshot = candidate.snapshot.clone();
+            let payload = Box::new(HlsManifestCommitPayload {
+                snapshot: candidate.snapshot,
+                published_resource_ids: candidate.published_resource_ids,
+                retained_plan: candidate.retained_plan.clone(),
+                retained_origin_generation: candidate.retained_origin_generation,
+            });
+            let meta = Box::new(HlsCommittedPublicationMeta {
+                materialized: candidate.materialized,
+                startup_snapshot,
+                retained_plan: candidate.retained_plan,
+                retained_origin_generation: candidate.retained_origin_generation,
+                strip,
+                strip_state,
+                entry_generation: 0,
+                fast_start,
+            });
+            return HlsAdmittedManifestStep::Ready { payload, meta };
         }
-        if options.wait_timeout.is_zero() || !cached.should_wait || started_at.elapsed() >= options.wait_timeout {
-            return None;
-        }
-        // Only the fallback wait uses this reason. Fast start logs its own blocker.
+    }
+    if wait_for_fresh_hls_manifest_render(ctx, options.wait_timeout, should_wait, last_wait_reason).await {
+        HlsAdmittedManifestStep::Retry
+    } else {
+        HlsAdmittedManifestStep::Return(None)
+    }
+}
+
+async fn wait_for_fresh_hls_manifest_render(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    wait_timeout: Duration,
+    should_wait: bool,
+    last_wait_reason: &mut Option<(&'static str, bool, bool)>,
+) -> bool {
+    if wait_timeout.is_zero() || !should_wait || ctx.started_at.elapsed() >= wait_timeout {
+        return false;
+    }
+    // Only the fallback wait uses this reason. Fast start logs its own blocker.
+    log_hls_manifest_wait_transition(
+        last_wait_reason,
+        "fresh_render_required",
+        ctx.session,
+        ctx.access_lease_id,
+        ctx.started_at,
+        wait_timeout,
+    )
+    .await;
+    let remaining = wait_timeout.saturating_sub(ctx.started_at.elapsed());
+    tokio::time::sleep(remaining.min(HLS_MANIFEST_WAIT_POLL_INTERVAL)).await;
+    true
+}
+
+async fn resolve_unavailable_initial_guard(
+    app_state: &Arc<AppState>,
+    proxy_session_id: &ProxySessionId,
+    access_lease_id: &HlsAccessLeaseId,
+) -> Option<axum::response::Response> {
+    // A terminal commit or start failure can close live publication before
+    // preparation. Resolve the current lease as in the publication loop.
+    let lease = app_state
+        .hls
+        .proxy
+        .access_lease_response_snapshot(access_lease_id, proxy_session_id, app_state.hls.proxy.now_ms())
+        .await;
+    if let Some(response) = lease
+        .as_ref()
+        .and_then(|lease| super::hls_terminal_playback_response(app_state, lease, proxy_session_id, access_lease_id))
+    {
+        return Some(response);
+    }
+    if lease.as_ref().is_some_and(|lease| {
+        lease.state == HlsAccessLeaseState::Pending
+            && lease.last_manifest_snapshot.is_none()
+            && lease.manifest_start_attempt.as_ref().is_some_and(|attempt| attempt.failed())
+    }) {
+        return None;
+    }
+    debug!(
+        "HLS live window unavailable: proxy_session={} lease={} status=503 reason=publication_guard_unavailable",
+        safe_proxy_session_id(proxy_session_id),
+        safe_hls_access_lease_id(access_lease_id),
+    );
+    Some(hls_cached_manifest_temporarily_unavailable())
+}
+
+async fn validate_cached_manifest_lease(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    initial_lease_issued_at_ms: u64,
+) -> HlsLeaseCheckStep {
+    let Some(lease) = ctx
+        .app_state
+        .hls
+        .proxy
+        .access_lease_response_snapshot(ctx.access_lease_id, ctx.proxy_session_id, ctx.app_state.hls.proxy.now_ms())
+        .await
+    else {
+        return HlsLeaseCheckStep::Return(None);
+    };
+    if lease.issued_at_ms != initial_lease_issued_at_ms {
+        return HlsLeaseCheckStep::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    }
+    if let Some(response) =
+        super::hls_terminal_playback_response(ctx.app_state, &lease, ctx.proxy_session_id, ctx.access_lease_id)
+    {
+        return HlsLeaseCheckStep::Return(Some(response));
+    }
+    if let Some(response) = hls_exhausted_startup_response(ctx.app_state, ctx.session, &lease).await {
+        return HlsLeaseCheckStep::Return(Some(response));
+    }
+    if lease.manifest_start_attempt.as_ref().is_some_and(|attempt| attempt.failed())
+        || !matches!(
+            lease.state,
+            HlsAccessLeaseState::Pending | HlsAccessLeaseState::Activated | HlsAccessLeaseState::Idle
+        )
+        || !matches!(lease.playback_mode, tuliprox_hls::api::HlsLeasePlaybackMode::Live)
+    {
+        return HlsLeaseCheckStep::Return(None);
+    }
+    HlsLeaseCheckStep::Continue(Box::new(lease))
+}
+
+async fn resolve_entry_wait_timeout(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    entry_generation: u64,
+    wait_timeout: &mut Duration,
+    publication_retries: &mut u8,
+) -> Option<bool> {
+    let requested = u64::try_from(wait_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .min(ctx.app_state.hls.proxy.initial_manifest_wait_timeout_secs().saturating_mul(1_000));
+    #[cfg(test)]
+    hls_manifest_publication_checkpoint(HlsManifestPublicationStage::EntryWait).await;
+    let Some(deadline) = ctx
+        .app_state
+        .hls
+        .proxy
+        .bound_access_lease_entry_wait(
+            ctx.access_lease_id,
+            ctx.proxy_session_id,
+            entry_generation,
+            ctx.started_at_ms.saturating_add(requested),
+        )
+        .await
+    else {
+        return Some(retry_hls_manifest_publication(publication_retries, ctx.started_at, *wait_timeout).await);
+    };
+    *wait_timeout = (*wait_timeout).min(Duration::from_millis(deadline.saturating_sub(ctx.started_at_ms)));
+    None
+}
+
+async fn check_hls_startup_admission(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    lease: &tuliprox_hls::api::HlsAccessLease,
+    snapshot: &HlsLeaseManifestSnapshot,
+    delivered_at_ms: u64,
+    wait_timeout: Duration,
+    last_wait_reason: &mut Option<(&'static str, bool, bool)>,
+) -> bool {
+    if lease.uses_entry_view()
+        && !hls_startup_admission_allows_snapshot(
+            &ctx.app_state.hls_ctx(),
+            ctx.session,
+            snapshot,
+            &lease.playback_cursor,
+            delivered_at_ms,
+        )
+        .await
+    {
         log_hls_manifest_wait_transition(
-            &mut last_wait_reason,
-            "fresh_render_required",
-            session,
-            access_lease_id,
-            started_at,
+            last_wait_reason,
+            "admission_rejected",
+            ctx.session,
+            ctx.access_lease_id,
+            ctx.started_at,
+            wait_timeout,
+        )
+        .await;
+        return false;
+    }
+    true
+}
+
+async fn prepare_cached_manifest_candidate(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    view: &HlsCachedManifestViewContext<'_>,
+    lease: &tuliprox_hls::api::HlsAccessLease,
+    cached: HlsCachedManifestRead,
+    fast_start: bool,
+    options: HlsCachedManifestOptions,
+    last_wait_reason: &mut Option<(&'static str, bool, bool)>,
+) -> HlsCandidateOutcome {
+    if fast_start {
+        prepare_fast_start_manifest_candidate(ctx, view, lease, options, last_wait_reason).await
+    } else if let Some(ref transient) = cached.transient_body {
+        prepare_transient_manifest_candidate(ctx, view, transient)
+    } else if let Some(body) = cached.rendered_body {
+        prepare_normal_manifest_candidate(ctx, view, lease, body, options, last_wait_reason).await
+    } else {
+        HlsCandidateOutcome::None
+    }
+}
+
+async fn prepare_fast_start_manifest_candidate(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    view: &HlsCachedManifestViewContext<'_>,
+    lease: &tuliprox_hls::api::HlsAccessLease,
+    options: HlsCachedManifestOptions,
+    last_wait_reason: &mut Option<(&'static str, bool, bool)>,
+) -> HlsCandidateOutcome {
+    let mut retained_plan = None;
+    let mut retained_origin_generation = false;
+    let preparation = prepare_live_window_response(
+        ctx.app_state,
+        ctx.session,
+        view,
+        ctx.fingerprint,
+        options,
+        ctx.started_at_ms,
+        lease.clone(),
+    )
+    .await;
+    let selection = match preparation {
+        HlsLiveWindowPreparation::Prepared(prepared) => Ok(prepared),
+        HlsLiveWindowPreparation::RetainedOriginGeneration { lease } => {
+            retained_origin_generation = true;
+            retained_live_window_response(&lease, options, ctx.app_state.hls.proxy.now_ms())
+        }
+        HlsLiveWindowPreparation::NoRenderableWindow { lease, plan } => {
+            retained_plan = Some(plan);
+            retained_live_window_response(&lease, options, ctx.app_state.hls.proxy.now_ms())
+        }
+        HlsLiveWindowPreparation::Unavailable(reason) => Err(reason),
+    };
+    match selection {
+        Ok((materialized, snapshot, published_resource_ids, delivered_at_ms)) => {
+            HlsCandidateOutcome::Prepared(Box::new(HlsPreparedManifestCandidate {
+                materialized,
+                snapshot,
+                published_resource_ids,
+                delivered_at_ms,
+                retained_plan,
+                retained_origin_generation,
+            }))
+        }
+        Err(reason) => {
+            log_hls_manifest_wait_transition(
+                last_wait_reason,
+                reason,
+                ctx.session,
+                ctx.access_lease_id,
+                ctx.started_at,
+                options.wait_timeout,
+            )
+            .await;
+            if wait_for_hls_startup_evidence(ctx.started_at, options.wait_timeout).await {
+                return HlsCandidateOutcome::Retry;
+            }
+            if lease.state == HlsAccessLeaseState::Pending && lease.last_manifest_snapshot.is_none() {
+                return HlsCandidateOutcome::Return(None);
+            }
+            debug!(
+                "HLS live window unavailable: proxy_session={} lease={} status=503 reason={reason}",
+                safe_proxy_session_id(ctx.proxy_session_id),
+                safe_hls_access_lease_id(ctx.access_lease_id),
+            );
+            HlsCandidateOutcome::Return(Some(hls_cached_manifest_temporarily_unavailable()))
+        }
+    }
+}
+
+fn prepare_transient_manifest_candidate(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    view: &HlsCachedManifestViewContext<'_>,
+    transient: &HlsCachedTransientManifestRead,
+) -> HlsCandidateOutcome {
+    let materialized = view.materialize(&transient.body, "transient", transient.window_policy);
+    let published_resource_ids = if transient.window_policy.preserves_full_manifest() {
+        transient.published_resource_ids.clone()
+    } else {
+        HlsPublishedTransientResourceIds::from_manifest_body(&materialized.body)
+    };
+    let delivered_at_ms = ctx.app_state.hls.proxy.now_ms();
+    let snapshot_input = if transient.window_policy.preserves_full_manifest() {
+        HlsLeaseManifestSnapshotInput::TransientPassthroughTemplate {
+            template: &transient.template,
+            source_commit_identity: transient.source_commit_identity,
+            uri_materialization: HlsLeaseManifestUriMaterialization::new(
+                ctx.access_lease_id,
+                normalize_hls_proxy_public_path_prefix(ctx.server_path).map(Arc::from),
+            ),
+            finalized_manifest_generation: transient.finalized_manifest_generation,
+        }
+    } else {
+        HlsLeaseManifestSnapshotInput::TransientPassthrough {
+            materialized_body: &materialized.body,
+            source_commit_identity: transient.source_commit_identity,
+            finalized_manifest_generation: transient.finalized_manifest_generation,
+        }
+    };
+    let snapshot = observe_hls_lease_manifest_snapshot_derivation(
+        ctx.app_state,
+        ctx.proxy_session_id,
+        ctx.access_lease_id,
+        derive_hls_lease_manifest_snapshot(&snapshot_input, delivered_at_ms),
+    );
+    let Ok(Some(snapshot)) = snapshot else {
+        return HlsCandidateOutcome::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    };
+    HlsCandidateOutcome::Prepared(Box::new(HlsPreparedManifestCandidate {
+        materialized,
+        snapshot,
+        published_resource_ids,
+        delivered_at_ms,
+        retained_plan: None,
+        retained_origin_generation: false,
+    }))
+}
+
+async fn prepare_normal_manifest_candidate(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    view: &HlsCachedManifestViewContext<'_>,
+    lease: &tuliprox_hls::api::HlsAccessLease,
+    body: String,
+    options: HlsCachedManifestOptions,
+    last_wait_reason: &mut Option<(&'static str, bool, bool)>,
+) -> HlsCandidateOutcome {
+    let (preserve, provisioning) = {
+        let state = ctx.session.read().await;
+        let provisioning = state.last_rendered_manifest.as_ref().is_some_and(|rendered| {
+            !rendered.segment_proxy_seqs.is_empty()
+                && rendered
+                    .segment_proxy_seqs
+                    .iter()
+                    .all(|seq| state.segments.get(seq).is_some_and(tuliprox_hls::api::is_hls_provisioning_segment))
+        });
+        (
+            provisioning
+                || state.key.archive_reference.is_some()
+                || body.lines().any(|line| line.starts_with("#EXT-X-PLAYLIST-TYPE:") || line == "#EXT-X-ENDLIST"),
+            provisioning,
+        )
+    };
+    let mut materialized = view.materialize(
+        &body,
+        "normal",
+        if preserve { HlsManifestWindowPolicy::PreserveFullManifest } else { HlsManifestWindowPolicy::ApplyLiveWindow },
+    );
+    materialized.initial_strip_exception = provisioning.then_some("provisioning");
+    let published_resource_ids = HlsPublishedTransientResourceIds::from_manifest_body(&materialized.body);
+    let delivered_at_ms = ctx.app_state.hls.proxy.now_ms();
+    let snapshot = {
+        let session = ctx.session.read().await;
+        observe_hls_lease_manifest_snapshot_derivation(
+            ctx.app_state,
+            ctx.proxy_session_id,
+            ctx.access_lease_id,
+            derive_hls_lease_manifest_snapshot(
+                &HlsLeaseManifestSnapshotInput::NormalCacheTimeline {
+                    session: &session,
+                    committed_body: &body,
+                    materialized_body: &materialized.body,
+                    stripped_tail_segments: stripped_tail_segments(&materialized),
+                },
+                delivered_at_ms,
+            ),
+        )
+    };
+    let Ok(snapshot) = snapshot else {
+        return HlsCandidateOutcome::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    };
+    let Some(snapshot) = snapshot else {
+        if !lease.uses_entry_view() {
+            return HlsCandidateOutcome::Return(None);
+        }
+        log_hls_manifest_wait_transition(
+            last_wait_reason,
+            "missing_revision_or_head_readiness",
+            ctx.session,
+            ctx.access_lease_id,
+            ctx.started_at,
             options.wait_timeout,
         )
         .await;
-        let remaining = options.wait_timeout.saturating_sub(started_at.elapsed());
-        tokio::time::sleep(remaining.min(HLS_MANIFEST_WAIT_POLL_INTERVAL)).await;
+        if wait_for_hls_startup_evidence(ctx.started_at, options.wait_timeout).await {
+            return HlsCandidateOutcome::Retry;
+        }
+        return HlsCandidateOutcome::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    };
+    HlsCandidateOutcome::Prepared(Box::new(HlsPreparedManifestCandidate {
+        materialized,
+        snapshot,
+        published_resource_ids,
+        delivered_at_ms,
+        retained_plan: None,
+        retained_origin_generation: false,
+    }))
+}
+
+async fn finish_committed_hls_manifest_publication(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    lease: &tuliprox_hls::api::HlsAccessLease,
+    meta: HlsCommittedPublicationMeta,
+    admission_at_ms: u64,
+    outcome: tuliprox_hls::api::HlsLeaseManifestPublicationOutcome,
+    state: &mut HlsCachedManifestLoopState,
+) -> HlsCommitPublicationStep {
+    let wait_timeout = state.options.wait_timeout;
+    let publication_retries = &mut state.publication_retries;
+    let HlsCommittedPublicationMeta {
+        materialized,
+        startup_snapshot,
+        retained_plan,
+        retained_origin_generation,
+        strip,
+        strip_state,
+        entry_generation,
+        fast_start,
+    } = meta;
+    if !outcome.is_committed() {
+        return handle_rejected_hls_manifest_publication(ctx, outcome, wait_timeout, publication_retries).await;
     }
+    if let Some(plan) = retained_plan {
+        debug!(
+            "HLS live window retained: proxy_session={} lease={} reason=no_renderable_window status=200 previous_first={} previous_last={} desired_first={:?} desired_last={:?} remaining_validity_ms={}",
+            safe_proxy_session_id(ctx.proxy_session_id),
+            safe_hls_access_lease_id(ctx.access_lease_id),
+            startup_snapshot.first_proxy_seq,
+            startup_snapshot.last_proxy_seq,
+            plan.visible.first(),
+            plan.visible.last(),
+            startup_snapshot
+                .delivered_at_ms
+                .saturating_add(startup_snapshot.playlist_duration_ms)
+                .saturating_sub(ctx.app_state.hls.proxy.now_ms()),
+        );
+    }
+    if retained_origin_generation {
+        debug!(
+            "HLS live window retained: proxy_session={} lease={} reason=origin_generation status=200",
+            safe_proxy_session_id(ctx.proxy_session_id),
+            safe_hls_access_lease_id(ctx.access_lease_id),
+        );
+    }
+    if let Some(snapshot_generation) = outcome.snapshot_generation() {
+        let published_at_ms = ctx.app_state.hls.proxy.now_ms();
+        let first_startup_publication = ctx.app_state.hls.proxy.startup_observability().record_manifest_publication(
+            ctx.access_lease_id,
+            snapshot_generation,
+            admission_at_ms,
+            published_at_ms,
+            Arc::from(startup_snapshot.visible_proxy_seqs().collect::<Vec<_>>()),
+        );
+        if first_startup_publication && hls_access_manifest_uses_startup_view(lease.state) {
+            ctx.app_state.hls.proxy.spawn_access_lease_repair_prewarm(
+                Arc::clone(ctx.session),
+                ctx.access_lease_id.clone(),
+                startup_snapshot.clone(),
+                snapshot_generation,
+            );
+        }
+    }
+    let publication_status = if outcome.is_committed() {
+        HlsInitialStripPublicationStatus::Committed
+    } else {
+        HlsInitialStripPublicationStatus::NotCommitted
+    };
+    let Some(strip_diagnostic) =
+        hls_initial_strip_publication_diagnostic(publication_status, lease.state, &materialized)
+    else {
+        return HlsCommitPublicationStep::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    };
+    let Some(committed_generation) = outcome.snapshot_generation() else {
+        return HlsCommitPublicationStep::Return(None);
+    };
+    let mut committed_snapshot = startup_snapshot.clone();
+    committed_snapshot.snapshot_generation = committed_generation;
+    let view = HlsCachedManifestViewContext::new(
+        ctx.proxy_session_id,
+        ctx.access_lease_id,
+        strip_state,
+        &strip,
+        ctx.server_path,
+        ctx.bandwidth_learning,
+    );
+    let response = view
+        .finish(ctx.app_state, ctx.session, materialized, strip_diagnostic, &committed_snapshot, entry_generation)
+        .await;
+    if fast_start {
+        return revalidate_fast_start_post_finish(
+            ctx,
+            lease.issued_at_ms,
+            committed_generation,
+            startup_snapshot,
+            response,
+        )
+        .await;
+    }
+    HlsCommitPublicationStep::Return(Some(response))
+}
+
+async fn handle_rejected_hls_manifest_publication(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    outcome: tuliprox_hls::api::HlsLeaseManifestPublicationOutcome,
+    wait_timeout: Duration,
+    publication_retries: &mut u8,
+) -> HlsCommitPublicationStep {
+    let current = ctx
+        .app_state
+        .hls
+        .proxy
+        .access_lease_response_snapshot(ctx.access_lease_id, ctx.proxy_session_id, ctx.app_state.hls.proxy.now_ms())
+        .await;
+    if let Some(current) = current.as_ref() {
+        if let Some(response) =
+            super::hls_terminal_playback_response(ctx.app_state, current, ctx.proxy_session_id, ctx.access_lease_id)
+        {
+            return HlsCommitPublicationStep::Return(Some(response));
+        }
+    }
+    if matches!(
+        outcome,
+        tuliprox_hls::api::HlsLeaseManifestPublicationOutcome::Rejected(
+            tuliprox_hls::api::HlsLeaseManifestPublicationRejectReason::SnapshotChanged
+                | tuliprox_hls::api::HlsLeaseManifestPublicationRejectReason::EntryChanged
+                | tuliprox_hls::api::HlsLeaseManifestPublicationRejectReason::StripPolicyChanged
+        )
+    ) && *publication_retries < 8
+    {
+        *publication_retries += 1;
+        return HlsCommitPublicationStep::Retry;
+    }
+    if wait_for_hls_startup_evidence(ctx.started_at, wait_timeout).await {
+        return HlsCommitPublicationStep::Retry;
+    }
+    debug!(
+        "HLS live window unavailable: proxy_session={} lease={} status=503 reason=publication_rejected outcome={outcome:?}",
+        safe_proxy_session_id(ctx.proxy_session_id),
+        safe_hls_access_lease_id(ctx.access_lease_id),
+    );
+    HlsCommitPublicationStep::Return(Some(hls_cached_manifest_temporarily_unavailable()))
+}
+
+async fn revalidate_fast_start_post_finish(
+    ctx: &HlsCachedManifestLoopContext<'_>,
+    expected_lease_issued_at_ms: u64,
+    committed_generation: u64,
+    startup_snapshot: HlsLeaseManifestSnapshot,
+    response: axum::response::Response,
+) -> HlsCommitPublicationStep {
+    let Some(current_session) = ctx.app_state.hls.proxy.sessions().get_by_proxy_session_id(ctx.proxy_session_id).await
+    else {
+        return HlsCommitPublicationStep::Return(None);
+    };
+    if !Arc::ptr_eq(&current_session, ctx.session) {
+        return HlsCommitPublicationStep::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    }
+    let Some(current) = ctx
+        .app_state
+        .hls
+        .proxy
+        .access_lease_response_snapshot(ctx.access_lease_id, ctx.proxy_session_id, ctx.app_state.hls.proxy.now_ms())
+        .await
+    else {
+        return HlsCommitPublicationStep::Return(None);
+    };
+    if let Some(terminal) =
+        super::hls_terminal_playback_response(ctx.app_state, &current, ctx.proxy_session_id, ctx.access_lease_id)
+    {
+        return HlsCommitPublicationStep::Return(Some(terminal));
+    }
+    if current.issued_at_ms != expected_lease_issued_at_ms {
+        return HlsCommitPublicationStep::Return(Some(hls_cached_manifest_temporarily_unavailable()));
+    }
+    let Some(current_generation) = current.last_manifest_snapshot.as_ref().map(|snap| snap.snapshot_generation) else {
+        return HlsCommitPublicationStep::Return(None);
+    };
+    if current_generation != committed_generation {
+        let mut expected = startup_snapshot;
+        expected.snapshot_generation = current_generation;
+        if current.last_manifest_snapshot.as_ref() != Some(&expected) {
+            // Another view won while activity was recorded.
+            return HlsCommitPublicationStep::Retry;
+        }
+    }
+    HlsCommitPublicationStep::Return(Some(response))
 }
 
 async fn retry_hls_manifest_publication(

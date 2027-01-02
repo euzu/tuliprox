@@ -241,3 +241,69 @@ async fn activation_retry_cannot_cross_an_admission_generation_change() {
         assert_eq!(fixture.lease().await.last_manifest_snapshot, fixture.pending.last_manifest_snapshot);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn cached_manifest_initial_guard_unavailable_handles_unknown_and_failed_pending_lease() {
+    let fixture = Fixture::new(HlsStartupMode::FirstReady).await;
+    let strip = StripConfig { mode: HlsStripMode::Segments, value: 3 };
+
+    let unknown_id = HlsAccessLeaseId("unknown-lease".into());
+    let unknown_response = super::super::super::try_hls_cached_manifest_response(
+        &fixture.app,
+        None,
+        &fixture.session,
+        &unknown_id,
+        HlsAccessLeaseState::Pending,
+        &strip,
+        None,
+        HlsCachedManifestOptions::initial(Duration::ZERO),
+        super::super::super::HlsRuntimeBandwidthLearningContext::Disabled,
+    )
+    .await
+    .expect("unknown lease returns 503");
+    assert_eq!(unknown_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unknown_response.headers()[header::RETRY_AFTER], "1");
+
+    let failed_id = HlsAccessLeaseId("failed-pending-lease".into());
+    super::super::prepare_pending_test_hls_access_lease(&fixture.app, &fixture.proxy, &failed_id).await;
+    let mut failed_lease = fixture
+        .manager
+        .access_lease_response_snapshot(&failed_id, &fixture.proxy, fixture.manager.now_ms())
+        .await
+        .unwrap();
+    let attempt = Arc::new(tuliprox_hls::HlsManifestAttemptContext::new(
+        tuliprox_hls::api::HlsManifestCommitRequirement::CommittedManifestAllowed,
+        false,
+        None,
+    ));
+    attempt.finish(true);
+    failed_lease.manifest_start_attempt = Some(attempt);
+    fixture.manager.prepare_access_lease(failed_lease).await;
+
+    let failed_response = super::super::super::try_hls_cached_manifest_response(
+        &fixture.app,
+        None,
+        &fixture.session,
+        &failed_id,
+        HlsAccessLeaseState::Pending,
+        &strip,
+        None,
+        HlsCachedManifestOptions::initial(Duration::ZERO),
+        super::super::super::HlsRuntimeBandwidthLearningContext::Disabled,
+    )
+    .await;
+    assert!(failed_response.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cached_manifest_loop_rejects_reissued_lease_with_503() {
+    let fixture = Fixture::new(HlsStartupMode::FirstReady).await;
+    let (barrier, request) = fixture.paused_request_at(HlsManifestPublicationStage::Guard, Duration::ZERO).await;
+    let mut reissued = fixture.lease().await;
+    reissued.issued_at_ms += 1;
+    fixture.manager.prepare_access_lease(reissued).await;
+    barrier.resume.notify_one();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+}
