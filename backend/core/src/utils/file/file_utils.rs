@@ -305,6 +305,25 @@ pub fn resolve_contained_template_persist_file_path(
     Ok(raw_resolved.clean())
 }
 
+/// Canonicalizes `candidate` and `root_dir` and returns the canonical path only when
+/// `candidate` is an existing regular file strictly inside `root_dir`.
+#[must_use]
+pub fn resolve_contained_existing_file(candidate: &Path, root_dir: &Path) -> Option<PathBuf> {
+    if candidate.components().any(|component| matches!(component, Component::ParentDir)) {
+        return None;
+    }
+    let canon_root = fs::canonicalize(root_dir).ok()?;
+    let canon_file = fs::canonicalize(candidate).ok()?;
+    let root_components: Vec<Component<'_>> = canon_root.components().collect();
+    let file_components: Vec<Component<'_>> = canon_file.components().collect();
+    let contained = file_components.len() > root_components.len()
+        && file_components[..root_components.len()] == root_components[..]
+        && !file_components[root_components.len()..]
+            .iter()
+            .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir | Component::ParentDir));
+    (contained && canon_file.is_file()).then_some(canon_file)
+}
+
 #[inline]
 pub fn get_default_api_proxy_config_path(config_path: &str) -> String {
     get_default_file_path(config_path, API_PROXY_FILE)

@@ -33,7 +33,7 @@ use crate::{
         resolve_m3u_catchup_url, FlussonicArchiveKind, M3uCatchupToken,
     },
     model::{AppConfig, ConfigTarget, ProxyUserCredentials},
-    repository::{m3u_get_item_for_stream_id, m3u_load_rewrite_playlist, storage_const, PlaylistStorageState},
+    repository::{m3u_get_item_for_stream_id, m3u_load_rewrite_playlist, PlaylistStorageState},
     utils::{debug_if_enabled, PROVIDER_SCHEME_PREFIX},
 };
 use axum::response::IntoResponse;
@@ -47,7 +47,7 @@ use shared::{
         CatchupProperties, ConnectFailureReason, FieldGetAccessor, PlaylistEntry, PlaylistItemType, StreamProperties,
         TargetType, UserConnectionPermission, VirtualId, XtreamCluster,
     },
-    utils::{concat_path, extract_extension_from_url, sanitize_sensitive_info},
+    utils::{extract_extension_from_url, sanitize_sensitive_info},
 };
 use std::{borrow::Cow, sync::Arc};
 use tuliprox_repository::{
@@ -1882,16 +1882,6 @@ create_m3u_api_stream!(m3u_api_movie_stream, ApiStreamContext::Movie);
 create_nested_m3u_api_stream!(m3u_api_live_stream_alt_nested, ApiStreamContext::LiveAlt);
 create_nested_m3u_api_stream!(m3u_api_live_stream_nested, ApiStreamContext::Live);
 
-macro_rules! register_m3u_api_stream {
-     ($router:expr, [$(($path:expr, $fn_name:ident)),*]) => {{
-         $router
-       $(
-        .route(&format!("/{}/{{username}}/{{password}}/{{stream_id}}", $path), axum::routing::get($fn_name))
-            // $cfg.service(web::resource(format!("/{M3U_STREAM_PATH}/{}/{{username}}/{{password}}/{{stream_id}}", $path)).route(web::get().to(m3u_api_stream)));
-        )*
-    }};
-}
-
 macro_rules! register_m3u_api_routes {
     ($router:expr, [$($path:expr),*]) => {{
         $router
@@ -1905,33 +1895,16 @@ macro_rules! register_m3u_api_routes {
 pub fn m3u_api_register() -> axum::Router<Arc<AppState>> {
     let mut router = axum::Router::new();
     router = register_m3u_api_routes!(router, ["get.php", "apiget", "m3u"]);
-    router = router.route("/m3u-catchup/{token}", axum::routing::get(m3u_api_catchup));
-    router = register_m3u_api_stream!(
-        router,
-        [
-            (storage_const::M3U_STREAM_PATH, m3u_api_live_stream_alt),
-            (concat_path(storage_const::M3U_STREAM_PATH, "live"), m3u_api_live_stream),
-            (concat_path(storage_const::M3U_STREAM_PATH, "movie"), m3u_api_movie_stream),
-            (concat_path(storage_const::M3U_STREAM_PATH, "series"), m3u_api_series_stream)
-        ]
-    );
+    router = router.route(shared::utils::ROUTE_M3U_CATCHUP, axum::routing::get(m3u_api_catchup));
     router = router
-        .route(
-            &format!("/{}/{{username}}/{{password}}/{{stream_id}}/{{file}}", storage_const::M3U_STREAM_PATH),
-            axum::routing::get(m3u_api_live_stream_alt_nested),
-        )
-        .route(
-            &format!(
-                "/{}/{{username}}/{{password}}/{{stream_id}}/{{file}}",
-                concat_path(storage_const::M3U_STREAM_PATH, "live")
-            ),
-            axum::routing::get(m3u_api_live_stream_nested),
-        );
+        .route(shared::utils::ROUTE_M3U_STREAM_ALT, axum::routing::get(m3u_api_live_stream_alt))
+        .route(shared::utils::ROUTE_M3U_STREAM_LIVE, axum::routing::get(m3u_api_live_stream))
+        .route(shared::utils::ROUTE_M3U_STREAM_MOVIE, axum::routing::get(m3u_api_movie_stream))
+        .route(shared::utils::ROUTE_M3U_STREAM_SERIES, axum::routing::get(m3u_api_series_stream))
+        .route(shared::utils::ROUTE_M3U_STREAM_ALT_NESTED, axum::routing::get(m3u_api_live_stream_alt_nested))
+        .route(shared::utils::ROUTE_M3U_STREAM_LIVE_NESTED, axum::routing::get(m3u_api_live_stream_nested));
 
-    router.route(
-        &format!("/{}/{{username}}/{{password}}/{{stream_id}}/{{resource}}", storage_const::M3U_RESOURCE_PATH),
-        axum::routing::get(m3u_api_resource),
-    )
+    router.route(shared::utils::ROUTE_M3U_RESOURCE, axum::routing::get(m3u_api_resource))
 }
 
 #[cfg(test)]
@@ -3535,5 +3508,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.status(), StatusCode::FORBIDDEN, "token must be rejected after password change");
+    }
+
+    #[tokio::test]
+    async fn m3u_api_resource_rejects_bad_credentials_and_non_numeric_stream_id() {
+        use crate::{api::model::create_test_app_state, model::Config};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let app_state = create_test_app_state(Config::default());
+        let router = super::m3u_api_register()
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(app_state);
+
+        let bad_auth = router
+            .clone()
+            .oneshot(Request::builder().uri("/resource/m3u/nobody/wrongpass/123/logo").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bad_auth.status(), StatusCode::FORBIDDEN);
+
+        let bad_id = router
+            .oneshot(Request::builder().uri("/resource/m3u/nobody/wrongpass/notanid/logo").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
     }
 }

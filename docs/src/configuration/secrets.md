@@ -172,6 +172,8 @@ groups the user defaults to `admin`.
 
 3. Restart the server (or reload) and verify the login.
 
+Web UI user and group edits preserve the existing file permissions on Unix and create new files with mode `0600`.
+
 `user.txt` is environment-injectable only in the sense that the *path* may come from a CLI/`${env:...}` path; the
 hashes themselves are generated on the machine and are never committed. The `config/user.txt` shipped in this
 repository contains comments only and no default accounts — generate your own accounts with `tuliprox --genpwd`.

@@ -1,4 +1,5 @@
 mod bitset;
+mod credential_routes;
 mod crypto;
 mod csv;
 mod directed_graph;
@@ -25,6 +26,7 @@ pub mod constants;
 
 pub use self::{
     constants::*,
+    credential_routes::*,
     crypto::*,
     csv::*,
     directed_graph::*,

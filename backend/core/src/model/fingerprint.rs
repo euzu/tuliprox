@@ -67,6 +67,9 @@ pub fn publish_trusted_proxies(proxies: TrustedProxyList) { ACTIVE_TRUSTED_PROXI
 
 fn active_trusted_proxies() -> arc_swap::Guard<Arc<TrustedProxyList>> { ACTIVE_TRUSTED_PROXIES.load() }
 
+/// Whether the live config counts the forwarding headers of this peer.
+pub fn is_trusted_proxy(peer: IpAddr) -> bool { active_trusted_proxies().is_proxy(peer) }
+
 fn parse_header_ip(value: &str) -> Option<IpAddr> {
     client_ip_from_header_value(value)?.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
 }

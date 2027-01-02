@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{fs, sync::Mutex};
-use tuliprox_core::utils::atomic_json_store::write_file_atomic;
+use tuliprox_core::utils::atomic_json_store::{write_file_atomic, write_file_atomic_shared};
 
 const THUMBNAILS_PATH: &str = "thumbnails";
 const DEEZER_PATH: &str = "deezer";
@@ -526,7 +526,8 @@ impl MetadataStorage {
 
         if !fs::try_exists(&nfo_path).await.unwrap_or(false) {
             debug!("Writing NFO file: {}", nfo_path.display());
-            self.store_file(nfo_content.as_bytes(), nfo_path).await?;
+            // Media servers under another account read the sidecar.
+            write_file_atomic_shared(&nfo_path, nfo_content.as_bytes()).await?;
         }
 
         Ok(())
@@ -1061,5 +1062,31 @@ mod tests {
         storage.initialize().await.expect("general initialization must not require the deezer directory");
         assert!(temp_dir.path().join(LIBRARY_PATH).is_dir());
         assert!(temp_dir.path().join(THUMBNAILS_PATH).is_dir());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nfo_sidecar_is_readable_for_media_servers_and_the_catalog_entry_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+        storage.initialize().await.expect("initialize");
+        let entry = MetadataCacheEntry::new(
+            temp_dir.path().join("movie.mkv").to_string_lossy().into_owned(),
+            1024,
+            1_234_567_890,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.expect("store entry");
+        storage.write_nfo(&entry).await.expect("write nfo");
+
+        // Whatever the umask gives a plain file is what another account may read.
+        let plain = temp_dir.path().join("plain");
+        std::fs::write(&plain, b"x").expect("plain file");
+        let mode = |path: &std::path::Path| std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+
+        assert_eq!(mode(&temp_dir.path().join("movie.nfo")), mode(&plain));
+        assert_eq!(mode(&storage.get_library_metadata_file_path(&entry.uuid)), 0o600);
     }
 }

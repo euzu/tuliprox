@@ -1853,16 +1853,16 @@ fn collect_match(matches: &mut Vec<ChannelMatch>, needle: &SearchNeedle, id: &st
 /// The channels of a target's EPG database, filtered by `text`.
 /// The target guide path: the Xtream guide when present, else the
 /// M3U guide. Confirmed absence is `None`; a lookup error is an error.
-fn target_epg_path_checked(
+async fn target_epg_path_checked(
     config: &crate::model::Config,
     target: &ConfigTarget,
 ) -> Result<Option<std::path::PathBuf>, OverrideApiError> {
     let locate = |path: Result<Option<std::path::PathBuf>, TuliproxError>| {
         path.map_err(|err| OverrideApiError::internal(format!("Failed to locate the EPG database: {err}")))
     };
-    match locate(get_epg_path_for_target_by_type_checked(config, target, TargetType::Xtream))? {
+    match locate(get_epg_path_for_target_by_type_checked(config, target, TargetType::Xtream).await)? {
         Some(path) => Ok(Some(path)),
-        None => locate(get_epg_path_for_target_by_type_checked(config, target, TargetType::M3u)),
+        None => locate(get_epg_path_for_target_by_type_checked(config, target, TargetType::M3u).await),
     }
 }
 
@@ -1879,8 +1879,8 @@ async fn target_epg_matches(
     target: &ConfigTarget,
     text: &str,
 ) -> Result<Vec<ChannelMatch>, OverrideApiError> {
-    let config = app_state.app_config.config.load();
-    let epg_path = target_epg_path_checked(&config, target)?;
+    let config = app_state.app_config.config.load_full();
+    let epg_path = target_epg_path_checked(&config, target).await?;
     drop(config);
     let Some(epg_path) = epg_path else {
         // A target that has produced no EPG database yet has nothing to match; it is not an error.
@@ -2007,8 +2007,8 @@ async fn target_guide_channels(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
 ) -> Result<(Vec<(String, String)>, bool), OverrideApiError> {
-    let config = app_state.app_config.config.load();
-    let epg_path = target_epg_path_checked(&config, target)?;
+    let config = app_state.app_config.config.load_full();
+    let epg_path = target_epg_path_checked(&config, target).await?;
     drop(config);
     let Some(epg_path) = epg_path else {
         return Ok((Vec::new(), false));

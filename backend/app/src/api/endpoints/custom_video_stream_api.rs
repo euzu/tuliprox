@@ -442,9 +442,9 @@ async fn cvs_provisioning_manifest_api(
 
 pub fn cvs_api_register() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
-        .route("/cvs/hls/{username}/{password}/provisioning.m3u8", axum::routing::get(cvs_provisioning_manifest_api))
-        .route("/cvs/{route_kind}/{username}/{password}/{stream_type}", axum::routing::get(cvs_typed_api))
-        .route("/cvs/{username}/{password}/{stream_type}", axum::routing::get(cvs_api))
+        .route(shared::utils::ROUTE_CVS_HLS_PROVISIONING, axum::routing::get(cvs_provisioning_manifest_api))
+        .route(shared::utils::ROUTE_CVS_TYPED, axum::routing::get(cvs_typed_api))
+        .route(shared::utils::ROUTE_CVS, axum::routing::get(cvs_api))
 }
 
 #[cfg(test)]

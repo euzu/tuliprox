@@ -4641,3 +4641,37 @@ async fn xtream_stream_proxy_mode_depends_on_client_network() {
     assert!(body.contains("media-body"), "{body}");
     assert!(hits.load(Ordering::SeqCst) >= 1, "the reverse stream must fetch through the server");
 }
+
+#[tokio::test]
+async fn xtream_player_token_stream_rejects_invalid_token_and_bad_cluster() {
+    use super::xtream_api_register;
+    use crate::model::ConfigSource;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let app_state = create_test_app_state(Config::default());
+    let target = Arc::new(ConfigTarget { id: 1, name: "test-target".to_string(), ..short_epg_target() });
+    app_state.app_config.sources.store(Arc::new(SourcesConfig {
+        sources: vec![ConfigSource { inputs: vec![], targets: vec![target] }],
+        ..Default::default()
+    }));
+    let router = xtream_api_register()
+        .layer(axum::extract::connect_info::MockConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345))))
+        .with_state(app_state);
+
+    let bad_cluster = router
+        .clone()
+        .oneshot(Request::builder().uri("/token/bogus-token/1/badcluster/100").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bad_cluster.status(), StatusCode::BAD_REQUEST);
+
+    let bad_token = router
+        .oneshot(Request::builder().uri("/token/bogus-token/1/live/100").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
+}

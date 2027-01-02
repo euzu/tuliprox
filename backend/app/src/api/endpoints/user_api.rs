@@ -228,3 +228,50 @@ pub fn user_api_register(app_state: &Arc<AppState>, web_ui_path: &str) -> axum::
     //     .route("/playlist/bouquet", web::get().to(playlist_bouquet))
     //     .route("/playlist/bouquet", web::post().to(save_playlist_bouquet)));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::user_api_register;
+    use crate::{api::model::create_test_app_state, model::Config};
+    use axum::{
+        body::Body,
+        http::{header, Method, Request, StatusCode},
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn user_bouquet_routes_reject_unauthenticated_and_wrong_tokens() {
+        let state = create_test_app_state(Config::default());
+        let router = user_api_register(&state, "")
+            .layer(axum::extract::connect_info::MockConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(Arc::clone(&state));
+
+        for (method, uri, body) in [
+            (Method::GET, "/api/v1/user/playlist/bouquet", Body::empty()),
+            (Method::POST, "/api/v1/user/playlist/bouquet", Body::from("{}")),
+        ] {
+            let unauth = router
+                .clone()
+                .oneshot(Request::builder().method(method.clone()).uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{method} {uri} without auth");
+
+            let wrong_token = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer invalid.jwt.token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong_token.status(), StatusCode::UNAUTHORIZED, "{method} {uri} with invalid token");
+        }
+    }
+}

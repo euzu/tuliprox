@@ -1,4 +1,7 @@
-use super::{create_config_input_for_m3u, create_config_input_for_xtream};
+use super::{
+    create_config_input_for_m3u, create_config_input_for_xtream,
+    custom_url::{custom_url_client, fetch_custom_series_info, validate_custom_playlist_url},
+};
 use crate::{
     api::{
         api_utils::{create_api_proxy_user, try_unwrap_body},
@@ -21,7 +24,6 @@ use shared::{
     utils::{concat_path_leading_slash, Internable},
 };
 use std::sync::Arc;
-use url::Url;
 
 pub(super) async fn playlist_content(
     accept: Option<String>,
@@ -31,7 +33,6 @@ pub(super) async fn playlist_content(
     cluster: XtreamCluster,
     explorer: bool,
 ) -> impl IntoResponse + Send {
-    let client = app_state.http_clients.default.load();
     match playlist_req {
         PlaylistRequest::Target(target_id) => {
             let sources = match app_state.playlist_sources_for_request(headers) {
@@ -57,31 +58,31 @@ pub(super) async fn playlist_content(
         )
         .await
         .into_response(),
-        PlaylistRequest::CustomXtream(xtream) => match Url::parse(&xtream.url) {
-            Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {
+        PlaylistRequest::CustomXtream(xtream) => match validate_custom_playlist_url(app_state, &xtream.url).await {
+            Ok(_) => {
+                let client = match custom_url_client(app_state) {
+                    Ok(client) => client,
+                    Err(response) => return *response,
+                };
                 let input = Arc::new(create_config_input_for_xtream(&xtream.username, &xtream.password, &xtream.url));
-                get_playlist_for_custom_provider(client.as_ref(), Some(&input), app_state, cluster, accept.as_deref())
+                get_playlist_for_custom_provider(&client, Some(&input), app_state, cluster, accept.as_deref())
                     .await
                     .into_response()
             }
-            _ => (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(json!({"error": "Invalid url scheme; only http/https are allowed"})),
-            )
-                .into_response(),
+            Err(err_resp) => err_resp.into_response(),
         },
-        PlaylistRequest::CustomM3u(m3u) => match Url::parse(&m3u.url) {
-            Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {
+        PlaylistRequest::CustomM3u(m3u) => match validate_custom_playlist_url(app_state, &m3u.url).await {
+            Ok(_) => {
+                let client = match custom_url_client(app_state) {
+                    Ok(client) => client,
+                    Err(response) => return *response,
+                };
                 let input = Arc::new(create_config_input_for_m3u(&m3u.url));
-                get_playlist_for_custom_provider(client.as_ref(), Some(&input), app_state, cluster, accept.as_deref())
+                get_playlist_for_custom_provider(&client, Some(&input), app_state, cluster, accept.as_deref())
                     .await
                     .into_response()
             }
-            _ => (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(json!({"error": "Invalid url scheme; only http/https are allowed"})),
-            )
-                .into_response(),
+            Err(err_resp) => err_resp.into_response(),
         },
     }
 }
@@ -161,28 +162,21 @@ pub(super) async fn playlist_series_info(
             }
         }
         PlaylistRequest::CustomXtream(xtream_req) => {
+            if let Err(err_resp) = validate_custom_playlist_url(&app_state, &xtream_req.url).await {
+                return err_resp.into_response();
+            }
             if let Some(provider_id) = provider_id {
-                let input = create_config_input_for_xtream(&xtream_req.username, &xtream_req.password, &xtream_req.url);
-                if let Some(info_url) =
-                    xtream::get_xtream_player_api_info_url(&input, XtreamCluster::Series, provider_id)
+                let client = match custom_url_client(&app_state) {
+                    Ok(client) => client,
+                    Err(response) => return *response,
+                };
+                if let Some(content) =
+                    fetch_custom_series_info(&app_state.app_config, &client, &xtream_req, provider_id).await
                 {
-                    // A custom login has no configured input, so the default route is the only one it has.
-                    let Ok(input_source) = InputSource::for_request_url(&input, info_url, None) else {
-                        return axum::http::StatusCode::NO_CONTENT.into_response();
-                    };
-                    if let Ok(content) = xtream::get_xtream_stream_info_content(
-                        &app_state.app_config,
-                        &app_state.http_clients.default.load(),
-                        &input_source,
-                        false,
-                    )
-                    .await
-                    {
-                        return try_unwrap_body!(axum::response::Response::builder()
-                            .status(axum::http::StatusCode::OK)
-                            .header(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.to_string())
-                            .body(axum::body::Body::from(content)));
-                    }
+                    return try_unwrap_body!(axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.to_string())
+                        .body(axum::body::Body::from(content)));
                 }
             }
         }

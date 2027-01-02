@@ -610,9 +610,11 @@ fn discover_templates(prefix: &str, templates: &mut std::collections::HashMap<Ev
             );
             for filename in candidates {
                 let file_path = templates_dir.join(filename);
-                if file_path.exists() {
-                    e.insert(format!("file://{}", file_path.to_string_lossy()));
-                    break;
+                if let Some(canonical) = crate::utils::resolve_contained_existing_file(&file_path, templates_dir) {
+                    if let Ok(url) = url::Url::from_file_path(&canonical) {
+                        e.insert(url.to_string());
+                        break;
+                    }
                 }
             }
         }

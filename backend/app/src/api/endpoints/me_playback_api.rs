@@ -72,8 +72,7 @@ pub(super) fn me_playback_api_router() -> Router<Arc<AppState>> {
 
 /// The media route. A video element cannot send the sign-in token, so the random session id is the key.
 pub fn player_stream_api_register(web_ui_path: &str) -> Router<Arc<AppState>> {
-    Router::new()
-        .route(&concat_path_leading_slash(web_ui_path, &format!("{PLAYER_STREAM_PATH}/{{id}}/{{file}}")), get(play))
+    Router::new().route(&concat_path_leading_slash(web_ui_path, shared::utils::ROUTE_PLAYER_STREAM), get(play))
 }
 
 fn refuse(refusal: WebPlayerRefusalDto) -> Response {

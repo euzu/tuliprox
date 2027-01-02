@@ -287,7 +287,7 @@ async fn lookup_catchup_parent_virtual_id(
     let config = app_state.app_config.config.load();
     let target_path = get_target_storage_path(&config, target.name.as_str())?;
     let target_id_mapping_file = get_target_id_mapping_file(&target_path);
-    if !target_id_mapping_file.exists() {
+    if !file_exists_async(&target_id_mapping_file).await {
         return None;
     }
     let file_lock = app_state.app_config.file_locks.read_lock(&target_id_mapping_file).await;
@@ -2443,26 +2443,6 @@ macro_rules! register_xtream_api {
     }};
 }
 
-macro_rules! register_xtream_api_stream {
-     ($router:expr, [$(($path:expr, $fn_name:ident)),*]) => {{
-         $router
-       $(
-          .route(format!("{}/{{username}}/{{password}}/{{stream_id}}", $path).as_str(), axum::routing::get($fn_name))
-            // $cfg.service(web::resource(format!("{}/{{username}}/{{password}}/{{stream_id}}", $path)).route(web::get().to($fn_name)));
-        )*
-    }};
-}
-
-macro_rules! register_xtream_api_resource {
-     ($router:expr, [$(($path:expr, $fn_name:ident)),*]) => {{
-         $router
-       $(
-           .route(format!("/resource/{}/{{username}}/{{password}}/{{stream_id}}/{{resource}}", $path).as_str(), axum::routing::get($fn_name))
-            // $cfg.service(web::resource(format!("/resource/{}/{{username}}/{{password}}/{{stream_id}}/{{resource}}", $path)).route(web::get().to($fn_name)));
-        )*
-    }};
-}
-
 macro_rules! register_xtream_api_timeshift {
      ($router:expr, [$($path:expr),*]) => {{
          $router
@@ -2496,30 +2476,19 @@ async fn xtream_player_token_stream(
 pub fn xtream_api_register() -> axum::Router<Arc<AppState>> {
     let router = axum::Router::new();
     let mut router = register_xtream_api!(router, ["/player_api.php", "/panel_api.php", "/xtream"]);
+    router = router.route(shared::utils::ROUTE_XTREAM_TOKEN_STREAM, axum::routing::get(xtream_player_token_stream));
     router = router
-        .route("/token/{token}/{target_id}/{cluster}/{stream_id}", axum::routing::get(xtream_player_token_stream));
-    router = register_xtream_api_stream!(
-        router,
-        [
-            ("", xtream_player_api_live_stream_alt),
-            ("/live", xtream_player_api_live_stream),
-            ("/movie", xtream_player_api_movie_stream),
-            ("/series", xtream_player_api_series_stream)
-        ]
-    );
-    router = router.route(
-        "/timeshift/{username}/{password}/{duration}/{start}/{stream_id}",
-        axum::routing::get(xtream_player_api_timeshift_stream),
-    );
+        .route(shared::utils::ROUTE_XTREAM_LIVE_STREAM_ALT, axum::routing::get(xtream_player_api_live_stream_alt))
+        .route(shared::utils::ROUTE_XTREAM_LIVE_STREAM, axum::routing::get(xtream_player_api_live_stream))
+        .route(shared::utils::ROUTE_XTREAM_MOVIE_STREAM, axum::routing::get(xtream_player_api_movie_stream))
+        .route(shared::utils::ROUTE_XTREAM_SERIES_STREAM, axum::routing::get(xtream_player_api_series_stream));
+    router = router
+        .route(shared::utils::ROUTE_XTREAM_TIMESHIFT_STREAM, axum::routing::get(xtream_player_api_timeshift_stream));
     router = register_xtream_api_timeshift!(router, ["/timeshift.php", "/streaming/timeshift.php"]);
-    register_xtream_api_resource!(
-        router,
-        [
-            ("live", xtream_player_api_live_resource),
-            ("movie", xtream_player_api_movie_resource),
-            ("series", xtream_player_api_series_resource)
-        ]
-    )
+    router
+        .route(shared::utils::ROUTE_XTREAM_LIVE_RESOURCE, axum::routing::get(xtream_player_api_live_resource))
+        .route(shared::utils::ROUTE_XTREAM_MOVIE_RESOURCE, axum::routing::get(xtream_player_api_movie_resource))
+        .route(shared::utils::ROUTE_XTREAM_SERIES_RESOURCE, axum::routing::get(xtream_player_api_series_resource))
 }
 
 mod stream_entry;
