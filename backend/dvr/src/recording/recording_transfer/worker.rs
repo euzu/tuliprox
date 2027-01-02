@@ -194,7 +194,43 @@ pub async fn ensure_recording_worker_running<E: EventSink + Clone + 'static>(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+struct RecordingWorkerCtx<E> {
+    dq: Arc<RecordingQueue>,
+    worker_uuid: String,
+    control_signal: Arc<tokio::sync::RwLock<RecordingControl>>,
+    control_notify: Arc<tokio::sync::Notify>,
+    event_manager: E,
+    capacity: Arc<dyn RecordingCapacityPort>,
+    download_cfg: RecordingConfig,
+    recording_binary: std::path::PathBuf,
+    app_config: Arc<AppConfig>,
+    http_clients: Arc<tuliprox_core::model::HttpClients>,
+    upstream_headers: reqwest::header::HeaderMap,
+    transfer_client: reqwest::Client,
+    client: reqwest::Client,
+}
+
+struct ActiveTaskHead {
+    paused: bool,
+    window_deadline: Option<tokio::time::Instant>,
+    first_start: bool,
+    download_kind: RecordingKind,
+    source: shared::model::RecordingSource,
+    file_path: std::path::PathBuf,
+}
+
+enum AcquireDecision {
+    Proceed(Option<tuliprox_core::model::ProviderHandle>),
+    Continue,
+    Break,
+}
+
+enum WorkerLoopStep {
+    Continue,
+    Break,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn start_recording_worker<E: EventSink + Clone + 'static>(
     cfg: &AppConfig,
     http_clients: &Arc<tuliprox_core::model::HttpClients>,
@@ -218,16 +254,6 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
             disabled_headers.as_ref(),
             config.default_user_agent.as_deref(),
         );
-        let dq = Arc::clone(download_queue);
-        let control_signal = Arc::clone(&worker.control_signal);
-        let control_notify = Arc::clone(&worker.control_notify);
-        let event_manager = event_manager.clone();
-        let capacity = Arc::clone(capacity);
-        let download_cfg = download_cfg.clone();
-        let recording_binary = recording_binary.to_path_buf();
-        let app_config = Arc::new(cfg.clone());
-        let http_clients = Arc::clone(http_clients);
-
         // The listener authenticates through its recording URL and bypasses proxies.
         // Notifications retain the default proxy without recording headers.
         // External VOD/Series redirect hops build an upstream client per input/alias proxy selection.
@@ -235,756 +261,769 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
             create_client(cfg).no_proxy().redirect(reqwest::redirect::Policy::none()).build(),
             create_client(cfg).build(),
         );
-        if let (Ok(transfer_client), Ok(client)) = clients {
-            if let Some(active) = dq.active.read().await.iter().find(|task| task.uuid == worker_uuid) {
-                info!("Starting download worker for active download {} ({})", active.uuid, active.filename);
-            }
-            tokio::spawn(async move {
-                let mut attempt_shared_join = true;
-                'worker: loop {
-                    // One read: the uuid, pause flag and live window must describe
-                    // the same task.
-                    let active_head =
-                        dq.active.read().await.iter().find(|task| task.uuid == worker_uuid).map(|download| {
-                            // A retry or a requeue of a recording that already ran is not a new
-                            // start; maintenance only refuses new ones.
-                            let first_start = !download.recording.provider_started;
-                            (
-                                download.paused,
-                                recording_deadline_instant(download),
-                                first_start,
-                                download.kind,
-                                download.recording.source.clone(),
-                                download.file_path.clone(),
-                            )
-                        });
-                    if let Some((paused, window_deadline, first_start, download_kind, source, file_path)) = active_head
-                    {
-                        if paused {
-                            break;
-                        }
-
-                        let (input_name, priority) =
-                            dq.active_scheduling_priority(&worker_uuid).await.unwrap_or((None, 0i8));
-
-                        let should_try_shared_join =
-                            attempt_shared_join && first_start && download_kind == RecordingKind::Live && {
-                                let sources = app_config.sources.load();
-                                sources
-                                    .get_target_by_name(&source.target_id)
-                                    .and_then(|t| t.options.as_ref())
-                                    .is_some_and(shared::model::ConfigTargetOptions::share_live_mpeg_ts_enabled)
-                            };
-
-                        let can_join_shared = if should_try_shared_join {
-                            let virtual_id = source.virtual_id.parse::<u32>().unwrap_or(0);
-                            capacity
-                                .shared_stream_available(
-                                    &source.target_id,
-                                    &source.input_name,
-                                    virtual_id,
-                                    source.cluster,
-                                )
-                                .await
-                        } else {
-                            false
-                        };
-
-                        // The input whose slot was reserved; another group member's when the planned one is full.
-                        let mut slot_input: Option<Arc<str>> = None;
-                        // Acquire a provider connection slot for this download.
-                        // If the provider is at capacity, wait in the priority queue until signalled.
-                        // Never proceeds without a slot when input_name is set — account bans otherwise.
-                        let (provider_acquire_result, joined_shared) = if can_join_shared {
-                            (ProviderAcquireResult::Acquired(None), true)
-                        } else {
-                            let acquire_res = if let Some(input_name) = input_name {
-                                let inputs = if download_kind == RecordingKind::Live {
-                                    let virtual_id = source.virtual_id.parse::<u32>().unwrap_or(0);
-                                    capacity.inputs_for_recording(&source.target_id, &input_name, virtual_id).await
-                                } else {
-                                    vec![Arc::clone(&input_name)]
-                                };
-                                loop {
-                                    if let Some(stopped) = acquire_result_for_control(*control_signal.read().await) {
-                                        break stopped;
-                                    }
-                                    if inputs.is_empty() {
-                                        break ProviderAcquireResult::InputRemoved(format!(
-                                            "Recording input {input_name} is not configured"
-                                        ));
-                                    }
-                                    let attempt = {
-                                        // Keep the policy check and allocation together so
-                                        // concurrent recording starts respect background limits.
-                                        let _capacity = dq.capacity_guard.lock().await;
-                                        let live_config = app_config.config.load();
-                                        let capacity_cfg = live_config.recording().unwrap_or(&download_cfg);
-                                        reserve_recording_slot(
-                                            capacity.as_ref(),
-                                            &inputs,
-                                            priority,
-                                            first_start,
-                                            capacity_cfg,
-                                        )
-                                        .await
-                                    };
-                                    let waiting = match attempt {
-                                        SlotAttempt::Reserved(input, handle) => {
-                                            slot_input = Some(input);
-                                            break ProviderAcquireResult::Acquired(Some(handle));
-                                        }
-                                        SlotAttempt::Maintenance => break ProviderAcquireResult::Maintenance,
-                                        SlotAttempt::Busy(waiting) => waiting,
-                                    };
-                                    if let Err(err) = broadcast_worker_mutation(
-                                        &event_manager,
-                                        set_active_download_state(
-                                            &dq,
-                                            &worker_uuid,
-                                            RecordingTaskState::WaitingForCapacity,
-                                            None,
-                                            false,
-                                        )
-                                        .await,
-                                        "waiting-for-capacity state",
-                                    ) {
-                                        error!("Download worker commit failed: {err}");
-                                        break 'worker;
-                                    }
-                                    // Wait for highest-priority signal -- no sleep, no polling.
-                                    let waited = wait_for_provider_slot(
-                                        &dq,
-                                        &waiting,
-                                        priority,
-                                        control_signal.as_ref(),
-                                        control_notify.as_ref(),
-                                        window_deadline,
-                                    )
-                                    .await;
-                                    if let Some(stopped) = acquire_result_after_wait(waited) {
-                                        break stopped;
-                                    }
-                                }
-                            } else {
-                                ProviderAcquireResult::Acquired(None)
-                            };
-                            (acquire_res, false)
-                        };
-
-                        let provider_handle = match provider_acquire_result {
-                            ProviderAcquireResult::Acquired(handle) => {
-                                match commit_acquired_download(&dq, &worker_uuid).await {
-                                    Ok(Some(notification)) => {
-                                        spawn_recording_notification_after_persist(
-                                            &app_config,
-                                            &client,
-                                            notification,
-                                            true,
-                                        );
-                                        publish_recording_change(&event_manager);
-                                    }
-                                    Ok(None) => {
-                                        capacity.release(handle).await;
-                                        error!("Download worker active task changed after provider acquire");
-                                        break 'worker;
-                                    }
-                                    Err(err) => {
-                                        capacity.release(handle).await;
-                                        error!("Download worker commit failed after provider acquire: {err}");
-                                        break 'worker;
-                                    }
-                                }
-                                handle
-                            }
-                            ProviderAcquireResult::WindowClosed => {
-                                // No slot was ever acquired, so there is nothing
-                                // to release and nothing was written.
-                                if let Err(err) = fail_active_download_worker(
-                                    &dq,
-                                    &app_config,
-                                    &client,
-                                    &event_manager,
-                                    &worker_uuid,
-                                    LIVE_CAPACITY_WINDOW_CLOSED,
-                                )
-                                .await
-                                {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                continue;
-                            }
-                            ProviderAcquireResult::Maintenance => {
-                                if let Err(err) = fail_active_download_worker(
-                                    &dq,
-                                    &app_config,
-                                    &client,
-                                    &event_manager,
-                                    &worker_uuid,
-                                    MAINTENANCE_REASON,
-                                )
-                                .await
-                                {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                continue;
-                            }
-                            ProviderAcquireResult::InputRemoved(reason) => {
-                                if let Err(err) = fail_active_download_worker(
-                                    &dq,
-                                    &app_config,
-                                    &client,
-                                    &event_manager,
-                                    &worker_uuid,
-                                    &reason,
-                                )
-                                .await
-                                {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                continue;
-                            }
-                            ProviderAcquireResult::Paused => {
-                                break;
-                            }
-                            ProviderAcquireResult::Cancelled => {
-                                if let Err(err) = broadcast_required_worker_mutation(
-                                    &event_manager,
-                                    cancel_active_and_promote(&dq, &worker_uuid).await,
-                                    "provider-wait cancellation",
-                                ) {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                continue;
-                            }
-                            ProviderAcquireResult::Preempted => {
-                                if let Err(err) = broadcast_required_worker_mutation(
-                                    &event_manager,
-                                    requeue_active_download_for_capacity_wait(
-                                        &dq,
-                                        &worker_uuid,
-                                        "Reloading download service configuration",
-                                        true,
-                                        Some(RecordingControl::Restart),
-                                    )
-                                    .await,
-                                    "configuration-reload requeue",
-                                ) {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                break;
-                            }
-                        };
-
-                        let mut execution_result = {
-                            let Some(download) = active_download_snapshot_for_worker(&dq.active, &worker_uuid).await
-                            else {
-                                capacity.release(provider_handle).await;
-                                break 'worker;
-                            };
-                            // Last point before a destination is opened.
-                            if let Some(reason) = refused_before_start(&dq, &app_config, &worker_uuid).await {
-                                capacity.release(provider_handle).await;
-                                if let Err(err) = fail_active_download_worker(
-                                    &dq,
-                                    &app_config,
-                                    &client,
-                                    &event_manager,
-                                    &worker_uuid,
-                                    reason,
-                                )
-                                .await
-                                {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                continue;
-                            }
-                            match download.kind {
-                                RecordingKind::Vod | RecordingKind::Series => 'http_execution: {
-                                    let execution_download = match recording_execution_download(
-                                        &app_config,
-                                        &download,
-                                        &download.recording.source.input_name,
-                                        provider_handle.as_ref(),
-                                        false,
-                                        None,
-                                    ) {
-                                        Ok(execution) => execution,
-                                        Err(error) => break 'http_execution DownloadExecutionResult::Failed(error),
-                                    };
-                                    let snapshot = http_clients.proxy_manager.snapshot();
-                                    let route = match recording_proxy_route(
-                                        &app_config,
-                                        &snapshot,
-                                        &download.recording.source.input_name,
-                                        provider_handle.as_ref(),
-                                    ) {
-                                        Ok(route) => route,
-                                        Err(err) => {
-                                            break 'http_execution DownloadExecutionResult::Failed(err.to_string())
-                                        }
-                                    };
-                                    let upstream_transfer_client = match create_client_with_redirect_for_selection_in(
-                                        &transfer_config(&app_config, &snapshot),
-                                        &route.selection,
-                                        reqwest::redirect::Policy::none(),
-                                    )
-                                    .and_then(|builder| {
-                                        builder
-                                            .default_headers(upstream_headers.clone())
-                                            .build()
-                                            .map_err(|err| shared::error::TuliproxError::ConfigProxy(err.to_string()))
-                                    }) {
-                                        Ok(built) => built,
-                                        Err(err) => {
-                                            break 'http_execution DownloadExecutionResult::Failed(err.to_string())
-                                        }
-                                    };
-                                    download_file(
-                                        Arc::clone(&dq.active),
-                                        execution_download,
-                                        &transfer_client,
-                                        Some(&upstream_transfer_client),
-                                        Arc::clone(&control_signal),
-                                        Arc::clone(&control_notify),
-                                        Some(&event_manager),
-                                        Some(QuotaGate { queue: &dq, app_config: &app_config }),
-                                    )
-                                    .await
-                                }
-                                RecordingKind::Live => 'recording_execution: {
-                                    let execution_download = match recording_execution_download(
-                                        &app_config,
-                                        &download,
-                                        slot_input.as_deref().unwrap_or(&download.recording.source.input_name),
-                                        provider_handle.as_ref(),
-                                        joined_shared,
-                                        Some(priority),
-                                    ) {
-                                        Ok(execution_download) => execution_download,
-                                        Err(err) => break 'recording_execution DownloadExecutionResult::Failed(err),
-                                    };
-                                    let progress_path = recording_partial_path(&execution_download.file_path);
-                                    let container_format =
-                                        app_config.config.load().recording().map_or_else(
-                                            shared::model::RecordingContainerFormat::default,
-                                            |recording| recording.container_format,
-                                        );
-                                    let mut recording_future = Box::pin(run_recording_with_binary(
-                                        &recording_binary,
-                                        &execution_download,
-                                        &control_signal,
-                                        &control_notify,
-                                        None,
-                                        container_format,
-                                    ));
-                                    let mut progress_tick = time::interval(RECORDING_PROGRESS_UPDATE_INTERVAL);
-                                    progress_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
-                                    let result = loop {
-                                        tokio::select! {
-                                            recording_result = &mut recording_future => break recording_result,
-                                            _ = progress_tick.tick() => {
-                                                refresh_recording_progress(
-                                                    &dq.active,
-                                                    &worker_uuid,
-                                                    &progress_path,
-                                                    &event_manager,
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    };
-                                    let final_progress_path = if matches!(&result, RecordingExecutionResult::Completed)
-                                    {
-                                        &execution_download.file_path
-                                    } else {
-                                        &progress_path
-                                    };
-                                    refresh_recording_progress(
-                                        &dq.active,
-                                        &worker_uuid,
-                                        final_progress_path,
-                                        &event_manager,
-                                    )
-                                    .await;
-
-                                    match result {
-                                        RecordingExecutionResult::Completed => DownloadExecutionResult::Completed,
-                                        RecordingExecutionResult::Paused => DownloadExecutionResult::Paused,
-                                        RecordingExecutionResult::Cancelled => DownloadExecutionResult::Cancelled,
-                                        RecordingExecutionResult::Preempted => DownloadExecutionResult::Preempted,
-                                        RecordingExecutionResult::SharedJoinUnavailable { message, retryable } => {
-                                            DownloadExecutionResult::SharedJoinUnavailable { message, retryable }
-                                        }
-                                        RecordingExecutionResult::Retryable(err) => {
-                                            DownloadExecutionResult::Retryable(err)
-                                        }
-                                        RecordingExecutionResult::Failed(err) => DownloadExecutionResult::Failed(err),
-                                    }
-                                }
-                            }
-                        };
-
-                        // The internal HTTP stream owns the same provider allocation, and its
-                        // normal EOF/client-close cleanup cancels the allocation token too, so
-                        // cancellation alone does not mean foreground preemption. The manager
-                        // records an explicit close reason before a real priority eviction;
-                        // only that outcome requeues the recording.
-                        if provider_handle.as_ref().is_some_and(|handle| {
-                            handle.get_close_reason() == tuliprox_core::model::ProviderCloseReason::PriorityPreempted
-                        }) {
-                            execution_result = DownloadExecutionResult::Preempted;
-                        }
-
-                        if joined_shared {
-                            let failed_with_503 =
-                                matches!(&execution_result, DownloadExecutionResult::SharedJoinUnavailable { .. });
-                            // Later attempts never try the shared join again.
-                            attempt_shared_join = false;
-                            let progress_path = recording_partial_path(&file_path);
-                            // Restart on an own slot only when the join captured nothing: a
-                            // shared stream that ended mid-recording keeps its partial file
-                            // and goes through the normal retry handling below.
-                            let captured_nothing =
-                                tokio::fs::metadata(&progress_path).await.map_or(true, |meta| meta.len() == 0);
-                            if failed_with_503 && captured_nothing {
-                                let _ = tokio::fs::remove_file(&progress_path).await;
-                                let _ = mutate_optional(&dq, |candidate| {
-                                    if let Some(active) =
-                                        candidate.active.iter_mut().find(|task| task.uuid == worker_uuid)
-                                    {
-                                        active.recording.provider_started = false;
-                                        Ok(Some(true))
-                                    } else {
-                                        Ok(None)
-                                    }
-                                })
-                                .await;
-                                continue 'worker;
-                            }
-                        }
-
-                        match execution_result {
-                            DownloadExecutionResult::Completed => {
-                                capacity.release(provider_handle).await;
-                                // Path copied out first: the lock must not be held across
-                                // the filesystem call, or progress writers and commits stall.
-                                let finished_file = dq
-                                    .active
-                                    .read()
-                                    .await
-                                    .iter()
-                                    .find(|task| task.uuid == worker_uuid)
-                                    .map(|fd| (fd.file_path.clone(), fd.size));
-                                let measured_bytes = match finished_file {
-                                    Some((path, fallback)) => {
-                                        tokio::fs::metadata(&path).await.map_or(fallback, |metadata| metadata.len())
-                                    }
-                                    None => 0,
-                                };
-                                // Beside the file, before the repository is told
-                                // it is complete: an operator finding an orphan
-                                // needs the record even if the commit is what
-                                // failed.
-                                write_completion_sidecar(&dq, &worker_uuid, measured_bytes).await;
-                                let completion_limits = app_config.config.load().recording().map(|recording| {
-                                    crate::recording::recording_service::quota_limits_from_config(
-                                        recording.quota.as_ref(),
-                                        app_config.live_api_user_recording_quotas(),
-                                    )
-                                });
-                                let mut completed_meta = None;
-                                let committed =
-                                    finish_active_and_promote(&dq, &worker_uuid, completion_limits.as_ref(), |fd| {
-                                        fd.finished = true;
-                                        fd.paused = false;
-                                        fd.size = measured_bytes;
-                                        fd.next_retry_at = None;
-                                        let meta = &mut fd.recording;
-                                        meta.measured_bytes = measured_bytes;
-                                        meta.reserved_bytes = 0;
-                                        meta.completed_at = Some(chrono::Utc::now().timestamp());
-                                        meta.partial_relative_path = None;
-                                        if fd.cancelled_by_owner {
-                                            fd.state = RecordingTaskState::Cancelled;
-                                            fd.error = Some("Cancelled by user".to_string());
-                                            RecordingNotificationPlan::empty()
-                                        } else {
-                                            fd.state = RecordingTaskState::Completed;
-                                            fd.error = None;
-                                            completed_meta = if event_manager.has_event_receivers() {
-                                                Some(Arc::new(fd.recording.clone()))
-                                            } else {
-                                                None
-                                            };
-                                            mark_recording_metadata_notification(
-                                                &mut fd.recording,
-                                                LifecycleEvent::Completed,
-                                                None,
-                                            )
-                                        }
-                                    })
-                                    .await;
-                                match committed {
-                                    Ok(Some(notification)) => {
-                                        spawn_recording_notification_after_persist(
-                                            &app_config,
-                                            &client,
-                                            notification,
-                                            true,
-                                        );
-                                        publish_recording_change(&event_manager);
-                                        if let Some(meta) = completed_meta {
-                                            event_manager.emit(EventMessage::RecordingFinished {
-                                                id: worker_uuid.clone(),
-                                                state: RecordingFinishedState::Completed,
-                                                metadata: meta,
-                                            });
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        error!("Failed to persist completed download state: {err}");
-                                        break 'worker;
-                                    }
-                                }
-                            }
-                            DownloadExecutionResult::Paused => {
-                                capacity.release(provider_handle).await;
-                                // A resume observed here continues this worker. A later resume
-                                // is picked up after release_worker clears the claim and wakes
-                                // the scheduler to start a new worker.
-                                if continue_after_pause(&dq, &worker_uuid).await {
-                                    continue 'worker;
-                                }
-                                break 'worker;
-                            }
-                            DownloadExecutionResult::Cancelled => {
-                                capacity.release(provider_handle).await;
-                                if let Err(err) = broadcast_required_worker_mutation(
-                                    &event_manager,
-                                    cancel_active_and_promote(&dq, &worker_uuid).await,
-                                    "cancelled state",
-                                ) {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                            }
-                            DownloadExecutionResult::Preempted => {
-                                capacity.release(provider_handle).await;
-                                let control = *control_signal.read().await;
-                                match control {
-                                    RecordingControl::Restart => warn!(
-                                        "Active transfer is restarting to apply updated download service configuration"
-                                    ),
-                                    _ => warn!("Active transfer was preempted by a higher-priority stream"),
-                                }
-                                let reason = {
-                                    let active = dq.active.read().await;
-                                    if control == RecordingControl::Restart {
-                                        "Reloading download service configuration"
-                                    } else {
-                                        active
-                                            .iter()
-                                            .find(|task| task.uuid == worker_uuid)
-                                            .map_or(DOWNLOAD_PREEMPTED_REASON, preemption_reason_for)
-                                    }
-                                };
-                                if let Err(err) = broadcast_required_worker_mutation(
-                                    &event_manager,
-                                    requeue_active_download_for_capacity_wait(
-                                        &dq,
-                                        &worker_uuid,
-                                        reason,
-                                        true,
-                                        (control == RecordingControl::Restart).then_some(RecordingControl::Restart),
-                                    )
-                                    .await,
-                                    "preempted requeue",
-                                ) {
-                                    error!("Download worker commit failed: {err}");
-                                    break 'worker;
-                                }
-                                if should_exit_worker_after_preempt(control) {
-                                    break;
-                                }
-                            }
-                            other => match download_retry_decision(&other) {
-                                Some(DownloadRetryDecision::Retry(err)) => {
-                                    capacity.release(provider_handle).await;
-                                    let err = redact_url_tokens(err);
-                                    warn!("Recording transfer encountered a transient failure: {err}");
-                                    let retry_commit = prepare_active_retry(
-                                        &dq,
-                                        &worker_uuid,
-                                        &download_cfg,
-                                        &err,
-                                        event_manager.has_event_receivers(),
-                                    )
-                                    .await;
-                                    let retry_delay_secs = match retry_commit {
-                                        Ok(Some(RetryCommit::Waiting { delay_secs, attempts })) => {
-                                            debug!("Download retry attempt {attempts} scheduled in {delay_secs}s");
-                                            publish_recording_change(&event_manager);
-                                            delay_secs
-                                        }
-                                        Ok(Some(RetryCommit::Failed { notification, metadata })) => {
-                                            spawn_recording_notification_after_persist(
-                                                &app_config,
-                                                &client,
-                                                notification,
-                                                true,
-                                            );
-                                            publish_recording_change(&event_manager);
-                                            if let Some(meta) = metadata {
-                                                event_manager.emit(EventMessage::RecordingFinished {
-                                                    id: worker_uuid.clone(),
-                                                    state: RecordingFinishedState::Failed,
-                                                    metadata: meta,
-                                                });
-                                            }
-                                            if dq.active.read().await.iter().any(|task| task.uuid == worker_uuid) {
-                                                continue;
-                                            }
-                                            break;
-                                        }
-                                        Ok(None) => {
-                                            match broadcast_worker_mutation(
-                                                &event_manager,
-                                                settle_pending_cancel(&dq, &worker_uuid).await,
-                                                "cancelled state",
-                                            ) {
-                                                Ok(true) => continue,
-                                                Ok(false) => {}
-                                                Err(err) => error!("Download worker commit failed: {err}"),
-                                            }
-                                            break;
-                                        }
-                                        Err(err) => {
-                                            error!("Failed to persist retry state: {err}");
-                                            break;
-                                        }
-                                    };
-                                    let mut retry_sleep = Box::pin(time::sleep(Duration::from_secs(retry_delay_secs)));
-                                    let retry_wait_outcome = loop {
-                                        tokio::select! {
-                                            () = &mut retry_sleep => break DownloadExecutionResult::Retryable(String::new()),
-                                            control = next_download_control(&control_signal, &control_notify) => {
-                                                match control {
-                                                    RecordingControl::Pause => break DownloadExecutionResult::Paused,
-                                                    RecordingControl::Cancel => break DownloadExecutionResult::Cancelled,
-                                                    RecordingControl::Restart => break DownloadExecutionResult::Preempted,
-                                                    RecordingControl::None => {}
-                                                }
-                                            }
-                                        }
-                                    };
-
-                                    match retry_wait_outcome {
-                                        DownloadExecutionResult::Retryable(_)
-                                        | DownloadExecutionResult::SharedJoinUnavailable { retryable: true, .. } => {
-                                            if let Err(err) = broadcast_required_worker_mutation(
-                                                &event_manager,
-                                                requeue_active_download_for_retry(&dq, &worker_uuid, true).await,
-                                                "retry requeue",
-                                            ) {
-                                                error!("Download worker commit failed: {err}");
-                                                break 'worker;
-                                            }
-                                        }
-                                        DownloadExecutionResult::Paused => {
-                                            if let Err(err) = broadcast_required_worker_mutation(
-                                                &event_manager,
-                                                set_active_download_state(
-                                                    &dq,
-                                                    &worker_uuid,
-                                                    RecordingTaskState::Paused,
-                                                    None,
-                                                    true,
-                                                )
-                                                .await,
-                                                "paused retry state",
-                                            ) {
-                                                error!("Download worker commit failed: {err}");
-                                                break 'worker;
-                                            }
-                                            break;
-                                        }
-                                        DownloadExecutionResult::Cancelled => {
-                                            if let Err(err) = broadcast_required_worker_mutation(
-                                                &event_manager,
-                                                cancel_active_and_promote(&dq, &worker_uuid).await,
-                                                "cancelled retry state",
-                                            ) {
-                                                error!("Download worker commit failed: {err}");
-                                                break 'worker;
-                                            }
-                                        }
-                                        DownloadExecutionResult::Completed
-                                        | DownloadExecutionResult::Failed(_)
-                                        | DownloadExecutionResult::SharedJoinUnavailable { retryable: false, .. } => {}
-                                        DownloadExecutionResult::Preempted => {
-                                            if let Err(err) = broadcast_required_worker_mutation(
-                                                &event_manager,
-                                                requeue_active_download_for_capacity_wait(
-                                                    &dq,
-                                                    &worker_uuid,
-                                                    "Reloading download service configuration",
-                                                    true,
-                                                    Some(RecordingControl::Restart),
-                                                )
-                                                .await,
-                                                "configuration-reload retry requeue",
-                                            ) {
-                                                error!("Download worker commit failed: {err}");
-                                                break 'worker;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                                Some(DownloadRetryDecision::Failed(err)) => {
-                                    capacity.release(provider_handle).await;
-                                    let err = redact_url_tokens(err);
-                                    warn!("Download failed permanently: {err}");
-                                    if let Err(commit_err) = fail_active_download_worker(
-                                        &dq,
-                                        &app_config,
-                                        &client,
-                                        &event_manager,
-                                        &worker_uuid,
-                                        &err,
-                                    )
-                                    .await
-                                    {
-                                        error!("Failed to persist failed download state: {commit_err}");
-                                        break 'worker;
-                                    }
-                                }
-                                None => {}
-                            },
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                dq.release_worker(&worker_uuid).await;
-            });
-        } else {
+        let (Ok(transfer_client), Ok(client)) = clients else {
             *worker.running.write().await = false;
             return Err("Failed to build http client".to_string());
+        };
+        if let Some(active) = download_queue.active.read().await.iter().find(|task| task.uuid == worker_uuid) {
+            info!("Starting download worker for active download {} ({})", active.uuid, active.filename);
         }
+        let ctx = RecordingWorkerCtx {
+            dq: Arc::clone(download_queue),
+            worker_uuid,
+            control_signal: Arc::clone(&worker.control_signal),
+            control_notify: Arc::clone(&worker.control_notify),
+            event_manager: event_manager.clone(),
+            capacity: Arc::clone(capacity),
+            download_cfg: download_cfg.clone(),
+            recording_binary: recording_binary.to_path_buf(),
+            app_config: Arc::new(cfg.clone()),
+            http_clients: Arc::clone(http_clients),
+            upstream_headers,
+            transfer_client,
+            client,
+        };
+        tokio::spawn(run_recording_worker_loop(ctx));
     } else {
         download_queue.release_worker(&worker_uuid).await;
     }
     Ok(())
+}
+
+async fn read_active_task_head(dq: &RecordingQueue, worker_uuid: &str) -> Option<ActiveTaskHead> {
+    // One read: the uuid, pause flag and live window must describe
+    // the same task.
+    dq.active.read().await.iter().find(|task| task.uuid == worker_uuid).map(|download| {
+        // A retry or a requeue of a recording that already ran is not a new
+        // start; maintenance only refuses new ones.
+        let first_start = !download.recording.provider_started;
+        ActiveTaskHead {
+            paused: download.paused,
+            window_deadline: recording_deadline_instant(download),
+            first_start,
+            download_kind: download.kind,
+            source: download.recording.source.clone(),
+            file_path: download.file_path.clone(),
+        }
+    })
+}
+
+async fn check_shared_join_eligibility<E>(
+    ctx: &RecordingWorkerCtx<E>,
+    head: &ActiveTaskHead,
+    attempt_shared_join: bool,
+) -> bool {
+    let should_try_shared_join =
+        attempt_shared_join && head.first_start && head.download_kind == RecordingKind::Live && {
+            let sources = ctx.app_config.sources.load();
+            sources
+                .get_target_by_name(&head.source.target_id)
+                .and_then(|t| t.options.as_ref())
+                .is_some_and(shared::model::ConfigTargetOptions::share_live_mpeg_ts_enabled)
+        };
+    if !should_try_shared_join {
+        return false;
+    }
+    let virtual_id = head.source.virtual_id.parse::<u32>().unwrap_or(0);
+    ctx.capacity
+        .shared_stream_available(&head.source.target_id, &head.source.input_name, virtual_id, head.source.cluster)
+        .await
+}
+
+async fn acquire_worker_slot<E: EventSink + Clone>(
+    ctx: &RecordingWorkerCtx<E>,
+    head: &ActiveTaskHead,
+    input_name: Option<Arc<str>>,
+    priority: i8,
+    can_join_shared: bool,
+) -> Option<(ProviderAcquireResult, Option<Arc<str>>, bool)> {
+    // The input whose slot was reserved; another group member's when the planned one is full.
+    let mut slot_input: Option<Arc<str>> = None;
+    // Acquire a provider connection slot for this download.
+    // If the provider is at capacity, wait in the priority queue until signalled.
+    // Never proceeds without a slot when input_name is set - account bans otherwise.
+    if can_join_shared {
+        return Some((ProviderAcquireResult::Acquired(None), slot_input, true));
+    }
+    let acquire_res = if let Some(input_name) = input_name {
+        let inputs = if head.download_kind == RecordingKind::Live {
+            let virtual_id = head.source.virtual_id.parse::<u32>().unwrap_or(0);
+            ctx.capacity.inputs_for_recording(&head.source.target_id, &input_name, virtual_id).await
+        } else {
+            vec![Arc::clone(&input_name)]
+        };
+        loop {
+            if let Some(stopped) = acquire_result_for_control(*ctx.control_signal.read().await) {
+                break stopped;
+            }
+            if inputs.is_empty() {
+                break ProviderAcquireResult::InputRemoved(format!("Recording input {input_name} is not configured"));
+            }
+            let attempt = {
+                // Keep the policy check and allocation together so
+                // concurrent recording starts respect background limits.
+                let _capacity = ctx.dq.capacity_guard.lock().await;
+                let live_config = ctx.app_config.config.load();
+                let capacity_cfg = live_config.recording().unwrap_or(&ctx.download_cfg);
+                reserve_recording_slot(ctx.capacity.as_ref(), &inputs, priority, head.first_start, capacity_cfg).await
+            };
+            let waiting = match attempt {
+                SlotAttempt::Reserved(input, handle) => {
+                    slot_input = Some(input);
+                    break ProviderAcquireResult::Acquired(Some(handle));
+                }
+                SlotAttempt::Maintenance => break ProviderAcquireResult::Maintenance,
+                SlotAttempt::Busy(waiting) => waiting,
+            };
+            if let Err(err) = broadcast_worker_mutation(
+                &ctx.event_manager,
+                set_active_download_state(
+                    &ctx.dq,
+                    &ctx.worker_uuid,
+                    RecordingTaskState::WaitingForCapacity,
+                    None,
+                    false,
+                )
+                .await,
+                "waiting-for-capacity state",
+            ) {
+                error!("Download worker commit failed: {err}");
+                return None;
+            }
+            // Wait for highest-priority signal -- no sleep, no polling.
+            let waited = wait_for_provider_slot(
+                &ctx.dq,
+                &waiting,
+                priority,
+                ctx.control_signal.as_ref(),
+                ctx.control_notify.as_ref(),
+                head.window_deadline,
+            )
+            .await;
+            if let Some(stopped) = acquire_result_after_wait(waited) {
+                break stopped;
+            }
+        }
+    } else {
+        ProviderAcquireResult::Acquired(None)
+    };
+    Some((acquire_res, slot_input, false))
+}
+
+async fn handle_acquire_result<E: EventSink + Clone>(
+    ctx: &RecordingWorkerCtx<E>,
+    acquire_result: ProviderAcquireResult,
+) -> AcquireDecision {
+    match acquire_result {
+        ProviderAcquireResult::Acquired(handle) => match commit_acquired_download(&ctx.dq, &ctx.worker_uuid).await {
+            Ok(Some(notification)) => {
+                spawn_recording_notification_after_persist(&ctx.app_config, &ctx.client, notification, true);
+                publish_recording_change(&ctx.event_manager);
+                AcquireDecision::Proceed(handle)
+            }
+            Ok(None) => {
+                ctx.capacity.release(handle).await;
+                error!("Download worker active task changed after provider acquire");
+                AcquireDecision::Break
+            }
+            Err(err) => {
+                ctx.capacity.release(handle).await;
+                error!("Download worker commit failed after provider acquire: {err}");
+                AcquireDecision::Break
+            }
+        },
+        ProviderAcquireResult::WindowClosed => {
+            // No slot was ever acquired, so there is nothing
+            // to release and nothing was written.
+            fail_prestart_worker(ctx, LIVE_CAPACITY_WINDOW_CLOSED).await
+        }
+        ProviderAcquireResult::Maintenance => fail_prestart_worker(ctx, MAINTENANCE_REASON).await,
+        ProviderAcquireResult::InputRemoved(reason) => fail_prestart_worker(ctx, &reason).await,
+        ProviderAcquireResult::Paused => AcquireDecision::Break,
+        ProviderAcquireResult::Cancelled => {
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                cancel_active_and_promote(&ctx.dq, &ctx.worker_uuid).await,
+                "provider-wait cancellation",
+            ) {
+                error!("Download worker commit failed: {err}");
+                return AcquireDecision::Break;
+            }
+            AcquireDecision::Continue
+        }
+        ProviderAcquireResult::Preempted => {
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                requeue_active_download_for_capacity_wait(
+                    &ctx.dq,
+                    &ctx.worker_uuid,
+                    "Reloading download service configuration",
+                    true,
+                    Some(RecordingControl::Restart),
+                )
+                .await,
+                "configuration-reload requeue",
+            ) {
+                error!("Download worker commit failed: {err}");
+            }
+            AcquireDecision::Break
+        }
+    }
+}
+
+async fn fail_prestart_worker<E: EventSink + Clone>(ctx: &RecordingWorkerCtx<E>, reason: &str) -> AcquireDecision {
+    if let Err(err) =
+        fail_active_download_worker(&ctx.dq, &ctx.app_config, &ctx.client, &ctx.event_manager, &ctx.worker_uuid, reason)
+            .await
+    {
+        error!("Download worker commit failed: {err}");
+        return AcquireDecision::Break;
+    }
+    AcquireDecision::Continue
+}
+
+async fn execute_http_transfer<E: EventSink + Clone + 'static>(
+    ctx: &RecordingWorkerCtx<E>,
+    download: &crate::recording::recording_queue::RecordingTask,
+    provider_handle: Option<&tuliprox_core::model::ProviderHandle>,
+) -> DownloadExecutionResult {
+    let execution_download = match recording_execution_download(
+        &ctx.app_config,
+        download,
+        &download.recording.source.input_name,
+        provider_handle,
+        false,
+        None,
+    ) {
+        Ok(execution) => execution,
+        Err(error) => return DownloadExecutionResult::Failed(error),
+    };
+    let snapshot = ctx.http_clients.proxy_manager.snapshot();
+    let route =
+        match recording_proxy_route(&ctx.app_config, &snapshot, &download.recording.source.input_name, provider_handle)
+        {
+            Ok(route) => route,
+            Err(err) => return DownloadExecutionResult::Failed(err.to_string()),
+        };
+    let upstream_transfer_client = match create_client_with_redirect_for_selection_in(
+        &transfer_config(&ctx.app_config, &snapshot),
+        &route.selection,
+        reqwest::redirect::Policy::none(),
+    )
+    .and_then(|builder| {
+        builder
+            .default_headers(ctx.upstream_headers.clone())
+            .build()
+            .map_err(|err| shared::error::TuliproxError::ConfigProxy(err.to_string()))
+    }) {
+        Ok(built) => built,
+        Err(err) => return DownloadExecutionResult::Failed(err.to_string()),
+    };
+    download_file(
+        Arc::clone(&ctx.dq.active),
+        execution_download,
+        &ctx.transfer_client,
+        Some(&upstream_transfer_client),
+        Arc::clone(&ctx.control_signal),
+        Arc::clone(&ctx.control_notify),
+        Some(&ctx.event_manager),
+        Some(QuotaGate { queue: &ctx.dq, app_config: &ctx.app_config }),
+    )
+    .await
+}
+
+async fn execute_live_recording<E: EventSink + Clone + 'static>(
+    ctx: &RecordingWorkerCtx<E>,
+    download: &crate::recording::recording_queue::RecordingTask,
+    slot_input: Option<&str>,
+    provider_handle: Option<&tuliprox_core::model::ProviderHandle>,
+    joined_shared: bool,
+    priority: i8,
+) -> DownloadExecutionResult {
+    let execution_download = match recording_execution_download(
+        &ctx.app_config,
+        download,
+        slot_input.unwrap_or(&download.recording.source.input_name),
+        provider_handle,
+        joined_shared,
+        Some(priority),
+    ) {
+        Ok(execution_download) => execution_download,
+        Err(err) => return DownloadExecutionResult::Failed(err),
+    };
+    let progress_path = recording_partial_path(&execution_download.file_path);
+    let container_format = ctx
+        .app_config
+        .config
+        .load()
+        .recording()
+        .map_or_else(shared::model::RecordingContainerFormat::default, |recording| recording.container_format);
+    let mut recording_future = Box::pin(run_recording_with_binary(
+        &ctx.recording_binary,
+        &execution_download,
+        &ctx.control_signal,
+        &ctx.control_notify,
+        None,
+        container_format,
+    ));
+    let mut progress_tick = time::interval(RECORDING_PROGRESS_UPDATE_INTERVAL);
+    progress_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    let result = loop {
+        tokio::select! {
+            recording_result = &mut recording_future => break recording_result,
+            _ = progress_tick.tick() => {
+                refresh_recording_progress(&ctx.dq.active, &ctx.worker_uuid, &progress_path, &ctx.event_manager)
+                    .await;
+            }
+        }
+    };
+    let final_progress_path = if matches!(&result, RecordingExecutionResult::Completed) {
+        &execution_download.file_path
+    } else {
+        &progress_path
+    };
+    refresh_recording_progress(&ctx.dq.active, &ctx.worker_uuid, final_progress_path, &ctx.event_manager).await;
+
+    match result {
+        RecordingExecutionResult::Completed => DownloadExecutionResult::Completed,
+        RecordingExecutionResult::Paused => DownloadExecutionResult::Paused,
+        RecordingExecutionResult::Cancelled => DownloadExecutionResult::Cancelled,
+        RecordingExecutionResult::Preempted => DownloadExecutionResult::Preempted,
+        RecordingExecutionResult::SharedJoinUnavailable { message, retryable } => {
+            DownloadExecutionResult::SharedJoinUnavailable { message, retryable }
+        }
+        RecordingExecutionResult::Retryable(err) => DownloadExecutionResult::Retryable(err),
+        RecordingExecutionResult::Failed(err) => DownloadExecutionResult::Failed(err),
+    }
+}
+
+async fn reset_shared_join_on_empty_503<E>(
+    ctx: &RecordingWorkerCtx<E>,
+    execution_result: &DownloadExecutionResult,
+    file_path: &Path,
+) -> bool {
+    let failed_with_503 = matches!(execution_result, DownloadExecutionResult::SharedJoinUnavailable { .. });
+    let progress_path = recording_partial_path(file_path);
+    // Restart on an own slot only when the join captured nothing: a
+    // shared stream that ended mid-recording keeps its partial file
+    // and goes through the normal retry handling below.
+    let captured_nothing = tokio::fs::metadata(&progress_path).await.map_or(true, |meta| meta.len() == 0);
+    if !(failed_with_503 && captured_nothing) {
+        return false;
+    }
+    let _ = tokio::fs::remove_file(&progress_path).await;
+    let worker_uuid = ctx.worker_uuid.clone();
+    let _ = mutate_optional(&ctx.dq, |candidate| {
+        if let Some(active) = candidate.active.iter_mut().find(|task| task.uuid == worker_uuid) {
+            active.recording.provider_started = false;
+            Ok(Some(true))
+        } else {
+            Ok(None)
+        }
+    })
+    .await;
+    true
+}
+
+async fn handle_completed_transfer<E: EventSink + Clone>(ctx: &RecordingWorkerCtx<E>) -> WorkerLoopStep {
+    // Path copied out first: the lock must not be held across
+    // the filesystem call, or progress writers and commits stall.
+    let finished_file = ctx
+        .dq
+        .active
+        .read()
+        .await
+        .iter()
+        .find(|task| task.uuid == ctx.worker_uuid)
+        .map(|fd| (fd.file_path.clone(), fd.size));
+    let measured_bytes = match finished_file {
+        Some((path, fallback)) => tokio::fs::metadata(&path).await.map_or(fallback, |metadata| metadata.len()),
+        None => 0,
+    };
+    // Beside the file, before the repository is told
+    // it is complete: an operator finding an orphan
+    // needs the record even if the commit is what
+    // failed.
+    write_completion_sidecar(&ctx.dq, &ctx.worker_uuid, measured_bytes).await;
+    let completion_limits = ctx.app_config.config.load().recording().map(|recording| {
+        crate::recording::recording_service::quota_limits_from_config(
+            recording.quota.as_ref(),
+            ctx.app_config.live_api_user_recording_quotas(),
+        )
+    });
+    let mut completed_meta = None;
+    let committed = finish_active_and_promote(&ctx.dq, &ctx.worker_uuid, completion_limits.as_ref(), |fd| {
+        fd.finished = true;
+        fd.paused = false;
+        fd.size = measured_bytes;
+        fd.next_retry_at = None;
+        let meta = &mut fd.recording;
+        meta.measured_bytes = measured_bytes;
+        meta.reserved_bytes = 0;
+        meta.completed_at = Some(chrono::Utc::now().timestamp());
+        meta.partial_relative_path = None;
+        if fd.cancelled_by_owner {
+            fd.state = RecordingTaskState::Cancelled;
+            fd.error = Some("Cancelled by user".to_string());
+            RecordingNotificationPlan::empty()
+        } else {
+            fd.state = RecordingTaskState::Completed;
+            fd.error = None;
+            completed_meta =
+                if ctx.event_manager.has_event_receivers() { Some(Arc::new(fd.recording.clone())) } else { None };
+            mark_recording_metadata_notification(&mut fd.recording, LifecycleEvent::Completed, None)
+        }
+    })
+    .await;
+    match committed {
+        Ok(Some(notification)) => {
+            spawn_recording_notification_after_persist(&ctx.app_config, &ctx.client, notification, true);
+            publish_recording_change(&ctx.event_manager);
+            if let Some(meta) = completed_meta {
+                ctx.event_manager.emit(EventMessage::RecordingFinished {
+                    id: ctx.worker_uuid.clone(),
+                    state: RecordingFinishedState::Completed,
+                    metadata: meta,
+                });
+            }
+            WorkerLoopStep::Continue
+        }
+        Ok(None) => WorkerLoopStep::Continue,
+        Err(err) => {
+            error!("Failed to persist completed download state: {err}");
+            WorkerLoopStep::Break
+        }
+    }
+}
+
+async fn handle_preempted_transfer<E: EventSink + Clone>(ctx: &RecordingWorkerCtx<E>) -> WorkerLoopStep {
+    let control = *ctx.control_signal.read().await;
+    match control {
+        RecordingControl::Restart => {
+            warn!("Active transfer is restarting to apply updated download service configuration");
+        }
+        _ => warn!("Active transfer was preempted by a higher-priority stream"),
+    }
+    let reason = {
+        let active = ctx.dq.active.read().await;
+        if control == RecordingControl::Restart {
+            "Reloading download service configuration"
+        } else {
+            active
+                .iter()
+                .find(|task| task.uuid == ctx.worker_uuid)
+                .map_or(DOWNLOAD_PREEMPTED_REASON, preemption_reason_for)
+        }
+    };
+    if let Err(err) = broadcast_required_worker_mutation(
+        &ctx.event_manager,
+        requeue_active_download_for_capacity_wait(
+            &ctx.dq,
+            &ctx.worker_uuid,
+            reason,
+            true,
+            (control == RecordingControl::Restart).then_some(RecordingControl::Restart),
+        )
+        .await,
+        "preempted requeue",
+    ) {
+        error!("Download worker commit failed: {err}");
+        return WorkerLoopStep::Break;
+    }
+    if should_exit_worker_after_preempt(control) {
+        WorkerLoopStep::Break
+    } else {
+        WorkerLoopStep::Continue
+    }
+}
+
+async fn handle_retryable_transfer<E: EventSink + Clone>(ctx: &RecordingWorkerCtx<E>, err: &str) -> WorkerLoopStep {
+    let err = redact_url_tokens(err);
+    warn!("Recording transfer encountered a transient failure: {err}");
+    let retry_commit = prepare_active_retry(
+        &ctx.dq,
+        &ctx.worker_uuid,
+        &ctx.download_cfg,
+        &err,
+        ctx.event_manager.has_event_receivers(),
+    )
+    .await;
+    let retry_delay_secs = match retry_commit {
+        Ok(Some(RetryCommit::Waiting { delay_secs, attempts })) => {
+            debug!("Download retry attempt {attempts} scheduled in {delay_secs}s");
+            publish_recording_change(&ctx.event_manager);
+            delay_secs
+        }
+        Ok(Some(RetryCommit::Failed { notification, metadata })) => {
+            spawn_recording_notification_after_persist(&ctx.app_config, &ctx.client, notification, true);
+            publish_recording_change(&ctx.event_manager);
+            if let Some(meta) = metadata {
+                ctx.event_manager.emit(EventMessage::RecordingFinished {
+                    id: ctx.worker_uuid.clone(),
+                    state: RecordingFinishedState::Failed,
+                    metadata: meta,
+                });
+            }
+            return if ctx.dq.active.read().await.iter().any(|task| task.uuid == ctx.worker_uuid) {
+                WorkerLoopStep::Continue
+            } else {
+                WorkerLoopStep::Break
+            };
+        }
+        Ok(None) => {
+            match broadcast_worker_mutation(
+                &ctx.event_manager,
+                settle_pending_cancel(&ctx.dq, &ctx.worker_uuid).await,
+                "cancelled state",
+            ) {
+                Ok(true) => return WorkerLoopStep::Continue,
+                Ok(false) => {}
+                Err(err) => error!("Download worker commit failed: {err}"),
+            }
+            return WorkerLoopStep::Break;
+        }
+        Err(err) => {
+            error!("Failed to persist retry state: {err}");
+            return WorkerLoopStep::Break;
+        }
+    };
+
+    let mut retry_sleep = Box::pin(time::sleep(Duration::from_secs(retry_delay_secs)));
+    let retry_wait_outcome = loop {
+        tokio::select! {
+            () = &mut retry_sleep => break DownloadExecutionResult::Retryable(String::new()),
+            control = next_download_control(&ctx.control_signal, &ctx.control_notify) => {
+                match control {
+                    RecordingControl::Pause => break DownloadExecutionResult::Paused,
+                    RecordingControl::Cancel => break DownloadExecutionResult::Cancelled,
+                    RecordingControl::Restart => break DownloadExecutionResult::Preempted,
+                    RecordingControl::None => {}
+                }
+            }
+        }
+    };
+    apply_retry_wait_outcome(ctx, retry_wait_outcome).await
+}
+
+async fn apply_retry_wait_outcome<E: EventSink + Clone>(
+    ctx: &RecordingWorkerCtx<E>,
+    outcome: DownloadExecutionResult,
+) -> WorkerLoopStep {
+    match outcome {
+        DownloadExecutionResult::Retryable(_)
+        | DownloadExecutionResult::SharedJoinUnavailable { retryable: true, .. } => {
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                requeue_active_download_for_retry(&ctx.dq, &ctx.worker_uuid, true).await,
+                "retry requeue",
+            ) {
+                error!("Download worker commit failed: {err}");
+                return WorkerLoopStep::Break;
+            }
+            WorkerLoopStep::Continue
+        }
+        DownloadExecutionResult::Paused => {
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                set_active_download_state(&ctx.dq, &ctx.worker_uuid, RecordingTaskState::Paused, None, true).await,
+                "paused retry state",
+            ) {
+                error!("Download worker commit failed: {err}");
+            }
+            WorkerLoopStep::Break
+        }
+        DownloadExecutionResult::Cancelled => {
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                cancel_active_and_promote(&ctx.dq, &ctx.worker_uuid).await,
+                "cancelled retry state",
+            ) {
+                error!("Download worker commit failed: {err}");
+                return WorkerLoopStep::Break;
+            }
+            WorkerLoopStep::Continue
+        }
+        DownloadExecutionResult::Completed
+        | DownloadExecutionResult::Failed(_)
+        | DownloadExecutionResult::SharedJoinUnavailable { retryable: false, .. } => WorkerLoopStep::Continue,
+        DownloadExecutionResult::Preempted => {
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                requeue_active_download_for_capacity_wait(
+                    &ctx.dq,
+                    &ctx.worker_uuid,
+                    "Reloading download service configuration",
+                    true,
+                    Some(RecordingControl::Restart),
+                )
+                .await,
+                "configuration-reload retry requeue",
+            ) {
+                error!("Download worker commit failed: {err}");
+            }
+            WorkerLoopStep::Break
+        }
+    }
+}
+
+async fn handle_execution_outcome<E: EventSink + Clone>(
+    ctx: &RecordingWorkerCtx<E>,
+    execution_result: DownloadExecutionResult,
+    provider_handle: Option<tuliprox_core::model::ProviderHandle>,
+) -> WorkerLoopStep {
+    match execution_result {
+        DownloadExecutionResult::Completed => {
+            ctx.capacity.release(provider_handle).await;
+            handle_completed_transfer(ctx).await
+        }
+        DownloadExecutionResult::Paused => {
+            ctx.capacity.release(provider_handle).await;
+            // A resume observed here continues this worker. A later resume
+            // is picked up after release_worker clears the claim and wakes
+            // the scheduler to start a new worker.
+            if continue_after_pause(&ctx.dq, &ctx.worker_uuid).await {
+                WorkerLoopStep::Continue
+            } else {
+                WorkerLoopStep::Break
+            }
+        }
+        DownloadExecutionResult::Cancelled => {
+            ctx.capacity.release(provider_handle).await;
+            if let Err(err) = broadcast_required_worker_mutation(
+                &ctx.event_manager,
+                cancel_active_and_promote(&ctx.dq, &ctx.worker_uuid).await,
+                "cancelled state",
+            ) {
+                error!("Download worker commit failed: {err}");
+                return WorkerLoopStep::Break;
+            }
+            WorkerLoopStep::Continue
+        }
+        DownloadExecutionResult::Preempted => {
+            ctx.capacity.release(provider_handle).await;
+            handle_preempted_transfer(ctx).await
+        }
+        other => match download_retry_decision(&other) {
+            Some(DownloadRetryDecision::Retry(err)) => {
+                ctx.capacity.release(provider_handle).await;
+                handle_retryable_transfer(ctx, err).await
+            }
+            Some(DownloadRetryDecision::Failed(err)) => {
+                ctx.capacity.release(provider_handle).await;
+                let err = redact_url_tokens(err);
+                warn!("Download failed permanently: {err}");
+                if let Err(commit_err) = fail_active_download_worker(
+                    &ctx.dq,
+                    &ctx.app_config,
+                    &ctx.client,
+                    &ctx.event_manager,
+                    &ctx.worker_uuid,
+                    &err,
+                )
+                .await
+                {
+                    error!("Failed to persist failed download state: {commit_err}");
+                    return WorkerLoopStep::Break;
+                }
+                WorkerLoopStep::Continue
+            }
+            None => WorkerLoopStep::Continue,
+        },
+    }
+}
+
+async fn run_recording_worker_loop<E: EventSink + Clone + 'static>(ctx: RecordingWorkerCtx<E>) {
+    let mut attempt_shared_join = true;
+    'worker: loop {
+        let Some(head) = read_active_task_head(&ctx.dq, &ctx.worker_uuid).await else {
+            break;
+        };
+        if head.paused {
+            break;
+        }
+
+        let (input_name, priority) = ctx.dq.active_scheduling_priority(&ctx.worker_uuid).await.unwrap_or((None, 0i8));
+        let can_join_shared = check_shared_join_eligibility(&ctx, &head, attempt_shared_join).await;
+
+        let Some((provider_acquire_result, slot_input, joined_shared)) =
+            acquire_worker_slot(&ctx, &head, input_name, priority, can_join_shared).await
+        else {
+            break 'worker;
+        };
+
+        let provider_handle = match handle_acquire_result(&ctx, provider_acquire_result).await {
+            AcquireDecision::Proceed(handle) => handle,
+            AcquireDecision::Continue => continue,
+            AcquireDecision::Break => break,
+        };
+
+        let mut execution_result = {
+            let Some(download) = active_download_snapshot_for_worker(&ctx.dq.active, &ctx.worker_uuid).await else {
+                ctx.capacity.release(provider_handle).await;
+                break 'worker;
+            };
+            // Last point before a destination is opened.
+            if let Some(reason) = refused_before_start(&ctx.dq, &ctx.app_config, &ctx.worker_uuid).await {
+                ctx.capacity.release(provider_handle).await;
+                if let Err(err) = fail_active_download_worker(
+                    &ctx.dq,
+                    &ctx.app_config,
+                    &ctx.client,
+                    &ctx.event_manager,
+                    &ctx.worker_uuid,
+                    reason,
+                )
+                .await
+                {
+                    error!("Download worker commit failed: {err}");
+                    break 'worker;
+                }
+                continue;
+            }
+            match download.kind {
+                RecordingKind::Vod | RecordingKind::Series => {
+                    execute_http_transfer(&ctx, &download, provider_handle.as_ref()).await
+                }
+                RecordingKind::Live => {
+                    execute_live_recording(
+                        &ctx,
+                        &download,
+                        slot_input.as_deref(),
+                        provider_handle.as_ref(),
+                        joined_shared,
+                        priority,
+                    )
+                    .await
+                }
+            }
+        };
+
+        // The internal HTTP stream owns the same provider allocation, and its
+        // normal EOF/client-close cleanup cancels the allocation token too, so
+        // cancellation alone does not mean foreground preemption. The manager
+        // records an explicit close reason before a real priority eviction;
+        // only that outcome requeues the recording.
+        if provider_handle.as_ref().is_some_and(|handle| {
+            handle.get_close_reason() == tuliprox_core::model::ProviderCloseReason::PriorityPreempted
+        }) {
+            execution_result = DownloadExecutionResult::Preempted;
+        }
+
+        if joined_shared {
+            // Later attempts never try the shared join again.
+            attempt_shared_join = false;
+            if reset_shared_join_on_empty_503(&ctx, &execution_result, &head.file_path).await {
+                ctx.capacity.release(provider_handle).await;
+                continue 'worker;
+            }
+        }
+
+        if matches!(handle_execution_outcome(&ctx, execution_result, provider_handle).await, WorkerLoopStep::Break) {
+            break 'worker;
+        }
+    }
+    ctx.dq.release_worker(&ctx.worker_uuid).await;
 }
 
 pub fn spawn_recording_services<E: EventSink + Clone + 'static>(

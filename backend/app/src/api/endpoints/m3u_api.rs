@@ -1,26 +1,13 @@
 use crate::{
     api::{
         api_utils::{
-            admission_failure_response, archive_member_order, blocks_new_playback, coalesce_byte_stream,
-            create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity, evaluate_free_join,
-            failover_group::{effective_client_ip, handle_stream_failure_for_group, resolve_playback_source},
-            force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
-            get_user_target_by_credentials, is_running_playback, is_seekable_media_request, is_session_based_playback,
-            is_stream_share_enabled, local_stream_response_guarded, maintenance_rejection_response,
-            radio_head_response, radio_station_id_for, radio_stream_response_guarded, redirect_response,
-            reentry_suppressed_response, resolve_initial_stalker_playback_url, resource_proxy_response,
-            resource_redirect_or_proxy, separate_number_and_remainder, should_allow_exhausted_shared_reconnect,
-            stream_response_with_provider_handle, try_option_bad_request, try_result_bad_request, try_result_not_found,
-            try_unwrap_body, tv_channel_id_for, tv_entry_head_response, tv_stream_response_guarded, PlaybackSource,
-            ProviderStreamRequest, RedirectParams, RedirectSigningItem, StreamPlaybackOutcome,
+            archive_member_order, coalesce_byte_stream, create_m3u_catchup_session_key,
+            create_playback_session_fingerprint_with_identity, failover_group::handle_stream_failure_for_group,
+            get_user_target, get_user_target_by_credentials, resource_proxy_response, resource_redirect_or_proxy,
+            separate_number_and_remainder, try_option_bad_request, try_result_bad_request, try_result_not_found,
+            try_unwrap_body, PlaybackSource, RedirectSigningItem, StreamPlaybackOutcome,
         },
         endpoints::{
-            hls_api::{
-                build_virtual_hls_entry_path, handle_hls_stream_request, hls_admission_failure_manifest_response,
-                hls_custom_video_manifest_response, m3u_archive_epg_reference_ts, user_allows_entry_filter,
-                user_allows_entry_output, HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
-                HlsStreamRequest,
-            },
             list_etag::{self, ListRequest},
             xtream_api::{ApiStreamContext, ApiStreamRequest},
         },
@@ -34,7 +21,7 @@ use crate::{
     },
     model::{AppConfig, ConfigTarget, ProxyUserCredentials},
     repository::{m3u_get_item_for_stream_id, m3u_load_rewrite_playlist, PlaylistStorageState},
-    utils::{debug_if_enabled, PROVIDER_SCHEME_PREFIX},
+    utils::PROVIDER_SCHEME_PREFIX,
 };
 use axum::response::IntoResponse;
 use bytes::Bytes;
@@ -44,8 +31,8 @@ use shared::{
     defaults::HLS_EXT,
     error::TuliproxError,
     model::{
-        CatchupProperties, ConnectFailureReason, FieldGetAccessor, PlaylistEntry, PlaylistItemType, StreamProperties,
-        TargetType, UserConnectionPermission, VirtualId, XtreamCluster,
+        CatchupProperties, FieldGetAccessor, PlaylistEntry, PlaylistItemType, StreamProperties, TargetType, VirtualId,
+        XtreamCluster,
     },
     utils::{extract_extension_from_url, sanitize_sensitive_info},
 };
@@ -55,6 +42,8 @@ use tuliprox_repository::{
     FailoverGroupRecord,
 };
 use tuliprox_session::{failover_group::FailureClass, ResolvedIdentity};
+
+mod stream_loaded;
 
 async fn m3u_api(
     user: Arc<ProxyUserCredentials>,
@@ -298,14 +287,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
     .await
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     user: Arc<ProxyUserCredentials>,
     target: Arc<ConfigTarget>,
     fingerprint: &Fingerprint,
     req_headers: &axum::http::HeaderMap,
     app_state: &Arc<AppState>,
-    mut pli: shared::model::M3uPlaylistItem,
+    pli: shared::model::M3uPlaylistItem,
     input: Arc<crate::model::ConfigInput>,
     stream_ext: Option<&str>,
     archive_discriminator: Option<&str>,
@@ -317,642 +306,24 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     is_head: bool,
     attempt_identity: Option<&ResolvedIdentity>,
 ) -> StreamPlaybackOutcome {
-    let target_name = &target.name;
-    if !target.has_output(TargetType::M3u) {
-        debug!("Target has no m3u playlist {target_name}");
-        return StreamPlaybackOutcome::failure(
-            axum::http::StatusCode::BAD_REQUEST.into_response(),
-            FailureClass::Stream,
-        );
-    }
-
-    let is_hls_manifest_request = effective_playback_extension(pli.item_type, &pli.url, stream_ext) == Some(HLS_EXT);
-    let virtual_id = pli.virtual_id;
-
-    let resolved_target = match resolved_target {
-        Some(target) => target,
-        None => classify_virtual_id(&app_state.app_config, &app_state.playlists, &target, virtual_id).await,
-    };
-
-    let output_allowed = user_allows_entry_output(&user, HlsEntryOutputScope::ItemType(pli.item_type))
-        && if user.t_filter.is_none() {
-            true
-        } else {
-            let filter_item = crate::api::api_utils::failover_group::content_filter_item_for_m3u(
-                &resolved_target,
-                &pli,
-                &app_state.app_config,
-                &app_state.playlists,
-                &target,
-            )
-            .await;
-            filter_item.as_ref().is_some_and(|item| user_allows_entry_filter(&user, item.as_ref()))
-        };
-
-    if !output_allowed {
-        if is_hls_manifest_request {
-            return StreamPlaybackOutcome::failure(
-                hls_custom_video_manifest_response(
-                    app_state,
-                    &user,
-                    crate::api::model::CustomVideoStreamType::ChannelUnavailable,
-                    axum::http::StatusCode::FORBIDDEN,
-                )
-                .await,
-                FailureClass::Stream,
-            );
-        }
-        return StreamPlaybackOutcome::failure(
-            crate::api::model::create_custom_video_stream_response(
-                &app_state.provider_stream_ctx(),
-                &fingerprint.addr,
-                crate::api::model::CustomVideoStreamType::ChannelUnavailable,
-            )
-            .into_response(),
-            FailureClass::Stream,
-        );
-    }
-    let is_group = source
-        .as_ref()
-        .map_or_else(|| resolved_target.group().is_some(), |s| matches!(s, PlaybackSource::Group { .. }));
-
-    let check_vid = resolved_target.group().map_or(virtual_id, |group| group.group_vid);
-    if app_state.active_users.is_user_blocked_for_stream(&user.username, check_vid).await {
-        return StreamPlaybackOutcome::failure(
-            axum::http::StatusCode::BAD_REQUEST.into_response(),
-            FailureClass::Stream,
-        );
-    }
-
-    if user.permission_denied(&app_state.app_config) {
-        if is_hls_manifest_request {
-            return StreamPlaybackOutcome::failure(
-                hls_admission_failure_manifest_response(
-                    app_state,
-                    fingerprint,
-                    &user,
-                    pli.to_stream_channel(target.id),
-                    pli.input_name.clone(),
-                    req_headers,
-                    ConnectFailureReason::UserAccountExpired,
-                )
-                .await,
-                FailureClass::Capacity,
-            );
-        }
-        return StreamPlaybackOutcome::failure(
-            admission_failure_response(
-                app_state,
-                fingerprint,
-                &user,
-                pli.to_stream_channel(target.id),
-                pli.input_name.clone(),
-                req_headers,
-                ConnectFailureReason::UserAccountExpired,
-            ),
-            FailureClass::Capacity,
-        );
-    }
-
-    if let Some(station_id) = radio_station_id_for(&input, pli.override_source_url()) {
-        if is_head {
-            return StreamPlaybackOutcome::success(
-                radio_head_response(app_state, &station_id, req_headers).await.into_response(),
-            );
-        }
-        if !crate::api::api_utils::radio_station_request_valid(app_state, &input, &station_id).await {
-            return StreamPlaybackOutcome::failure(
-                axum::http::StatusCode::NOT_FOUND.into_response(),
-                FailureClass::Stream,
-            );
-        }
-        let identity =
-            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
-                .await;
-        let guarded = crate::api::api_utils::resolve_guarded_admission(
-            app_state,
-            &user,
-            fingerprint,
-            &identity,
-            virtual_id.get(),
-            req_headers,
-        )
-        .await;
-        if guarded.is_reentry_suppressed() {
-            return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
-        }
-        return StreamPlaybackOutcome::success(
-            radio_stream_response_guarded(
-                fingerprint,
-                app_state,
-                pli.to_stream_channel(target.id),
-                &station_id,
-                req_headers,
-                &input,
-                &target,
-                &user,
-                guarded.admission.permission(),
-                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
-                Some(guarded.playback_session_token.as_str()),
-                Some(guarded.request_class),
-                guarded.grace_mode,
-                Some(guarded.transition_guard),
-                is_head,
-            )
-            .await
-            .into_response(),
-        );
-    }
-
-    if let Some(channel_id) = tv_channel_id_for(&input, pli.override_source_url()) {
-        if is_head {
-            let is_hls_request = effective_playback_extension(pli.item_type, &pli.url, stream_ext) == Some(HLS_EXT);
-            return StreamPlaybackOutcome::success(
-                tv_entry_head_response(app_state, &channel_id, is_hls_request).await.into_response(),
-            );
-        }
-        let identity =
-            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
-                .await;
-        let guarded = crate::api::api_utils::resolve_guarded_admission(
-            app_state,
-            &user,
-            fingerprint,
-            &identity,
-            virtual_id.get(),
-            req_headers,
-        )
-        .await;
-        if guarded.is_reentry_suppressed() {
-            return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
-        }
-        let is_hls_request = effective_playback_extension(pli.item_type, &pli.url, stream_ext) == Some(HLS_EXT);
-        return StreamPlaybackOutcome::success(
-            tv_stream_response_guarded(
-                fingerprint,
-                app_state,
-                pli.to_stream_channel(target.id),
-                &channel_id,
-                req_headers,
-                &input,
-                &target,
-                &user,
-                guarded.admission.permission(),
-                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
-                Some(guarded.playback_session_token.as_str()),
-                Some(guarded.request_class),
-                guarded.grace_mode,
-                Some(guarded.transition_guard),
-                is_hls_request,
-                is_head,
-            )
-            .await
-            .into_response(),
-        );
-    }
-
-    if pli.item_type.is_local() {
-        let identity =
-            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
-                .await;
-        let guarded = crate::api::api_utils::resolve_guarded_admission(
-            app_state,
-            &user,
-            fingerprint,
-            &identity,
-            virtual_id.get(),
-            req_headers,
-        )
-        .await;
-        if guarded.is_reentry_suppressed() {
-            return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
-        }
-        return StreamPlaybackOutcome::success(
-            local_stream_response_guarded(
-                fingerprint,
-                app_state,
-                pli.to_stream_channel(target.id),
-                req_headers,
-                &input,
-                &target,
-                &user,
-                guarded.admission.permission(),
-                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
-                Some(guarded.playback_session_token.as_str()),
-                Some(guarded.request_class),
-                true,
-                guarded.transition_guard,
-            )
-            .await
-            .into_response(),
-        );
-    }
-
-    let cluster = pli.item_type.cluster();
-    if !is_group {
-        pli.url = match resolve_initial_stalker_playback_url(
-            app_state,
-            &input,
-            &user,
-            pli.get_provider_id().unwrap_or_default(),
-            cluster,
-            pli.item_type,
-            &pli.url,
-        )
-        .await
-        {
-            Ok(url) => url,
-            Err(err) => {
-                error!("Failed to resolve initial Stalker playback URL: {}", sanitize_sensitive_info(&err.to_string()));
-                return StreamPlaybackOutcome::failure(
-                    axum::http::StatusCode::BAD_GATEWAY.into_response(),
-                    FailureClass::Transport,
-                );
-            }
-        };
-    }
-
-    let stream_channel = || {
-        let mut channel = pli.to_stream_channel(target.id);
-        if input.input_type == shared::model::InputType::Xtream && pli.item_type == PlaylistItemType::Video {
-            if let Some(provider_id) = pli.get_input_stream_id().and_then(|id| id.parse().ok()) {
-                channel.provider_id = provider_id;
-            }
-        }
-        if let Some(group) = resolved_target.group() {
-            channel.group_virtual_id = Some(group.group_vid.get());
-        }
-        channel
-    };
-
-    debug_if_enabled!("M3U playback for virtual_id={virtual_id}, item_type={}", pli.item_type);
-    let effective_stream_ext = effective_playback_extension(pli.item_type, &pli.url, stream_ext);
-    let extension = effective_stream_ext.unwrap_or_default();
-    let session_vid = resolved_target.group().map_or(virtual_id.get(), |g| g.group_vid.get());
-    let identity =
-        crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity).await;
-    let session_key = m3u_stream_session_key(
-        &identity,
+    stream_loaded::execute_m3u_stream_loaded_dedicated(
+        user,
+        target,
         fingerprint,
-        &user.username,
-        session_vid,
-        &pli,
+        req_headers,
+        app_state,
+        pli,
+        input,
         stream_ext,
         archive_discriminator,
-    );
-    let eviction_reentry_guard = if pli.item_type == PlaylistItemType::Catchup
-        || !crate::api::api_utils::is_socket_bound_playback_session(pli.item_type, Some(extension))
-    {
-        crate::api::api_utils::EvictionReentryGuard::Session(&session_key)
-    } else {
-        crate::api::api_utils::EvictionReentryGuard::SocketPlayback { virtual_id: pli.virtual_id }
-    };
-    let user_session = app_state.active_users.get_and_update_user_session(&user.username, &session_key).await;
-
-    let session_url = if let Some(session) = &user_session {
-        if session.permission == UserConnectionPermission::Exhausted {
-            if extension == HLS_EXT {
-                return StreamPlaybackOutcome::failure(
-                    hls_admission_failure_manifest_response(
-                        app_state,
-                        fingerprint,
-                        &user,
-                        stream_channel(),
-                        session.provider.clone(),
-                        req_headers,
-                        ConnectFailureReason::UserConnectionsExhausted,
-                    )
-                    .await,
-                    FailureClass::Capacity,
-                );
-            }
-            return StreamPlaybackOutcome::failure(
-                admission_failure_response(
-                    app_state,
-                    fingerprint,
-                    &user,
-                    stream_channel(),
-                    session.provider.clone(),
-                    req_headers,
-                    ConnectFailureReason::UserConnectionsExhausted,
-                ),
-                FailureClass::Capacity,
-            );
-        }
-
-        if app_state.active_provider.is_over_limit(&session.provider) {
-            if extension == HLS_EXT {
-                return StreamPlaybackOutcome::failure(
-                    hls_admission_failure_manifest_response(
-                        app_state,
-                        fingerprint,
-                        &user,
-                        stream_channel(),
-                        session.provider.clone(),
-                        req_headers,
-                        ConnectFailureReason::ProviderConnectionsExhausted,
-                    )
-                    .await,
-                    FailureClass::Capacity,
-                );
-            }
-            return StreamPlaybackOutcome::failure(
-                admission_failure_response(
-                    app_state,
-                    fingerprint,
-                    &user,
-                    stream_channel(),
-                    session.provider.clone(),
-                    req_headers,
-                    ConnectFailureReason::ProviderConnectionsExhausted,
-                ),
-                FailureClass::Capacity,
-            );
-        }
-        if session.virtual_id == virtual_id.get() && is_seekable_media_request(cluster, req_headers, Some(extension)) {
-            // partial request means we are in reverse proxy mode, seek happened
-            let (input, stream_channel) =
-                crate::api::api_utils::sticky_playback_context(app_state, session, &input, stream_channel());
-            return StreamPlaybackOutcome::success(
-                force_provider_stream_response(
-                    fingerprint,
-                    app_state,
-                    session,
-                    stream_channel,
-                    crate::api::api_utils::ForceStreamRequestContext {
-                        is_head,
-                        req_headers,
-                        input: &input,
-                        user: &user,
-                        session_reservation_ttl_secs: get_session_reservation_ttl_secs(app_state, pli.item_type),
-                        content_representation:
-                            crate::api::model::ProviderContentRepresentationMode::for_playback_extension(extension),
-                    },
-                    None,
-                )
-                .await
-                .into_response(),
-            );
-        }
-        if pli.item_type == PlaylistItemType::Catchup {
-            pli.url.clone()
-        } else {
-            session.stream_url.clone()
-        }
-    } else {
-        pli.url.clone()
-    };
-
-    // A group checks maintenance per member during selection; its representative input says nothing.
-    if !is_group && !is_running_playback(user_session.as_ref()) && blocks_new_playback(app_state, &input, &user, false)
-    {
-        return StreamPlaybackOutcome::failure(
-            maintenance_rejection_response(
-                app_state,
-                fingerprint,
-                &user,
-                stream_channel(),
-                &input,
-                req_headers,
-                extension == HLS_EXT,
-                is_head,
-            )
-            .await,
-            FailureClass::Stream,
-        );
-    }
-
-    let playback_id = if archive_discriminator.is_none()
-        && pli.item_type != PlaylistItemType::Catchup
-        && crate::api::api_utils::should_redirect_playback(
-            app_state,
-            &input,
-            &target,
-            &user,
-            pli.item_type,
-            pli.url.as_ref(),
-            effective_stream_ext,
-        ) {
-        None
-    } else {
-        crate::api::api_utils::effective_playback_id_for_user(&app_state.app_config.config.load(), &user, req_headers)
-    };
-    let (connection_admission, grace_mode, request_class) =
-        crate::api::api_utils::resolve_playback_request_admission_with_playback_id(
-            &app_state.admission_ctx(),
-            &user,
-            fingerprint,
-            user_session.as_ref(),
-            &session_key,
-            false,
-            eviction_reentry_guard,
-            false,
-            false,
-            playback_id,
-        )
-        .await;
-    let connection_permission = connection_admission.permission();
-    let connection_kind = connection_admission
-        .kind()
-        .or(user_session.as_ref().and_then(|session| session.connection_kind))
-        .unwrap_or(crate::api::model::ConnectionKind::Normal);
-    let allow_exhausted_shared_reconnect = should_allow_exhausted_shared_reconnect(
-        is_stream_share_enabled(pli.item_type, &target),
-        user_session.as_ref(),
-        virtual_id.get(),
-        session_url.as_ref(),
-    );
-    let may_free_join =
-        evaluate_free_join(app_state, &user, connection_permission, is_stream_share_enabled(pli.item_type, &target))
-            .await;
-    if connection_permission == UserConnectionPermission::Exhausted
-        && !allow_exhausted_shared_reconnect
-        && !may_free_join
-    {
-        if connection_admission.is_reentry_suppressed() {
-            return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
-        }
-        if extension == HLS_EXT {
-            return StreamPlaybackOutcome::failure(
-                hls_admission_failure_manifest_response(
-                    app_state,
-                    fingerprint,
-                    &user,
-                    stream_channel(),
-                    input.name.clone(),
-                    req_headers,
-                    ConnectFailureReason::UserConnectionsExhausted,
-                )
-                .await,
-                FailureClass::Capacity,
-            );
-        }
-        return StreamPlaybackOutcome::failure(
-            admission_failure_response(
-                app_state,
-                fingerprint,
-                &user,
-                stream_channel(),
-                input.name.clone(),
-                req_headers,
-                ConnectFailureReason::UserConnectionsExhausted,
-            ),
-            FailureClass::Capacity,
-        );
-    }
-
-    let context = ApiStreamContext::try_from(cluster).unwrap_or(ApiStreamContext::Live);
-
-    let redirect_params = RedirectParams {
-        item: &pli,
-        provider_id: pli.get_provider_id(),
-        cluster,
-        target_type: TargetType::M3u,
-        target: &target,
-        input: &input,
-        user: &user,
-        stream_ext: effective_stream_ext,
-        req_context: context,
-        action_path: "", // TODO is there timeshift or something like that ?
-        client_ip: &fingerprint.trusted_addr().to_string(),
         provider_allocation_id,
-    };
-
-    if let Some(response) = redirect_response(app_state, &redirect_params).await {
-        // Archive/catchup must keep the resolved provider archive URL — do not redirect to live.
-        if archive_discriminator.is_none() && pli.item_type != PlaylistItemType::Catchup {
-            return StreamPlaybackOutcome::success(response.into_response());
-        }
-    }
-
-    let is_session_request = is_session_based_playback(pli.item_type, Some(extension));
-    // The archive/catchup EPG reference timestamp is parsed from the request
-    // URL once and shared between the HLS and the non-HLS branch. The HLS
-    // handler threads it into its own manifest construction; the non-HLS
-    // branch attaches it to the StreamChannel so the frontend's stream_epg
-    // request can centre its EPG window on the archive timestamp instead of
-    // falling back to `now`.
-    let archive_reference = m3u_archive_epg_reference_ts(&pli.url).or_else(|| {
-        archive_discriminator.and_then(|disc| {
-            disc.strip_prefix("archive|")
-                .or_else(|| disc.strip_prefix("timeshift_abs|"))
-                .and_then(|rest| rest.split('|').next())
-                .and_then(|start| start.parse::<i64>().ok())
-        })
-    });
-    // Reverse proxy mode — only route genuine HLS into the HLS handler, not DASH
-    if is_session_request && extension == shared::defaults::HLS_EXT {
-        // HLS owns capacity per manifest/segment session rather than for one
-        // long-lived provider body. Release the worker's admission reservation
-        // before the HLS machinery performs its own concrete acquisition.
-        if let Some(allocation_id) = provider_allocation_id {
-            app_state.active_provider.complete_release(allocation_id);
-        }
-        let Some(stream_context) = HlsEntryStreamContext::from_playlist_item(&pli) else {
-            error!("HLS input stream identity missing for virtual_id={}; refresh target playlist", pli.virtual_id);
-            return StreamPlaybackOutcome::failure(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                FailureClass::Capacity,
-            );
-        };
-        let original_hls_entry_path = build_virtual_hls_entry_path(&target, &input, &user, pli.virtual_id.get());
-        return StreamPlaybackOutcome::success(
-            handle_hls_stream_request(HlsStreamRequest {
-                fingerprint,
-                app_state,
-                user: &user,
-                target: &target,
-                user_session: user_session.as_ref(),
-                session_token_hint: Some(session_key.as_str()),
-                hls_url: &pli.url,
-                archive_reference,
-                stream_context,
-                input: &input,
-                req_headers,
-                connection_permission,
-                connection_kind: Some(connection_kind),
-                original_hls_entry_path: &original_hls_entry_path,
-                stage: HlsRequestStage::Entry,
-                entry_identity: Some(&identity),
-                is_head,
-            })
-            .await
-            .into_response(),
-        );
-    }
-
-    let pinned_provider =
-        user_session.as_ref().filter(|_| pli.item_type.requires_provider_affinity()).map(|session| &session.provider);
-    let preacquired_provider_handle = if let Some(allocation_id) = provider_allocation_id {
-        let Some(handle) = app_state.active_provider.claim_download_connection(allocation_id, &input.name) else {
-            return StreamPlaybackOutcome::failure(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                FailureClass::Capacity,
-            );
-        };
-        Some(tuliprox_session::ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), handle))
-    } else {
-        None
-    };
-
-    let bound_prefer = user_session
-        .as_ref()
-        .and_then(|session| session.member_binding.as_ref())
-        .map(|b| (b.group_vid, b.member_index));
-
-    let is_catchup = archive_discriminator.is_some() || pli.item_type == PlaylistItemType::Catchup;
-    let is_live = !is_catchup;
-    let mut bound_prefer_idx =
-        bound_prefer.and_then(|(gvid, idx)| resolved_target.group().filter(|g| g.group_vid.get() == gvid).map(|_| idx));
-    if is_live && bound_prefer_idx.is_none() {
-        if let Some(group) = resolved_target.group() {
-            let client_ip = effective_client_ip(&fingerprint.client_ip, &fingerprint.addr);
-            if let Some(member_vid) = app_state
-                .active_users
-                .manual_switch_preference(&user.username, &client_ip, target.id, group.group_vid.get())
-                .await
-            {
-                bound_prefer_idx = group.members.iter().position(|m| m.member_vid.get() == member_vid);
-            }
-        }
-    }
-    let mut source = source
-        .unwrap_or_else(|| resolve_playback_source(&resolved_target, is_live, &input, &session_url, bound_prefer_idx));
-
-    if let PlaybackSource::Group { group, prefer, member_requested, .. } = &mut source {
-        if prefer.is_none() && !*member_requested {
-            if let Some((gvid, idx)) = bound_prefer {
-                if gvid == group.group_vid.get() {
-                    *prefer = Some(idx);
-                }
-            }
-            if prefer.is_none() && resolved_target.group().is_some_and(|g| g.group_vid == group.group_vid) {
-                *prefer = bound_prefer_idx;
-            }
-        }
-    }
-
-    stream_response_with_provider_handle(ProviderStreamRequest {
-        fingerprint,
-        app_state,
-        session_token: &session_key,
-        request_class: Some(request_class),
-        stream_channel: stream_channel().with_epg_reference_ts(archive_reference),
         source,
-        pinned_provider,
-        req_headers,
-        target: &target,
-        user: &user,
-        connection_permission,
-        connection_kind,
-        allow_exhausted_shared_reconnect,
-        grace_mode,
-        preacquired_provider_handle,
+        resolved_target,
         join_shared,
-        is_free_join: may_free_join,
         dedicated,
         is_head,
-    })
+        attempt_identity,
+    )
     .await
 }
 
@@ -2933,7 +2304,7 @@ mod tests {
         use crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv;
         use shared::model::{WebAuthConfigDto, WebUiConfigDto};
 
-        let env = GroupPlaybackEnv::builder(&["solis"]).build().await;
+        let env = GroupPlaybackEnv::builder(&["solis"]).m3u("solis").build().await;
 
         let web_ui_dto = WebUiConfigDto {
             enabled: true,
@@ -3537,5 +2908,310 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn m3u_stream_loaded_rejects_target_without_m3u_output() {
+        use super::m3u_api_stream_loaded_dedicated;
+        use crate::{api::api_utils::tests::group_playback_support::GroupPlaybackEnv, auth::Fingerprint};
+        use axum::http::{HeaderMap, StatusCode};
+        use tuliprox_session::failover_group::FailureClass;
+
+        let env = GroupPlaybackEnv::builder(&["solis"]).m3u("solis").build().await;
+        let mut target_no_m3u = (*env.target).clone();
+        target_no_m3u.output.clear();
+        let target_no_m3u = Arc::new(target_no_m3u);
+        let input = env.app_state.app_config.get_input_by_name(&Arc::from("solis")).expect("input");
+        let proxy = env.app_state.app_config.api_proxy.load_full().expect("api proxy");
+        let user = Arc::clone(&proxy.user[0].credentials[0]);
+        let pli = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8");
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:5000".parse().expect("addr"));
+
+        let outcome = m3u_api_stream_loaded_dedicated(
+            user,
+            target_no_m3u,
+            &fp,
+            &HeaderMap::new(),
+            &env.app_state,
+            pli,
+            input,
+            Some(".ts"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.failure_class, Some(FailureClass::Stream));
+        assert_eq!(outcome.response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn m3u_stream_loaded_rejects_blocked_user_and_expired_user() {
+        use super::m3u_api_stream_loaded_dedicated;
+        use crate::{api::api_utils::tests::group_playback_support::GroupPlaybackEnv, auth::Fingerprint};
+        use axum::http::{HeaderMap, StatusCode};
+        use tuliprox_session::failover_group::FailureClass;
+
+        let env = GroupPlaybackEnv::builder(&["solis"]).m3u("solis").build().await;
+        let input = env.app_state.app_config.get_input_by_name(&Arc::from("solis")).expect("input");
+        let proxy = env.app_state.app_config.api_proxy.load_full().expect("api proxy");
+        let user = Arc::clone(&proxy.user[0].credentials[0]);
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:5000".parse().expect("addr"));
+        let pli = crate::repository::m3u_get_item_for_stream_id(
+            env.plain_vid,
+            &env.app_state.app_config,
+            &env.app_state.playlists,
+            &env.target,
+        )
+        .await
+        .expect("plain item");
+
+        // 1. Blocked user for stream -> BAD_REQUEST / Stream
+        let active_channel = pli.to_stream_channel(env.target.id);
+        env.app_state
+            .connection_manager
+            .update_connection(crate::api::model::ConnectionParams {
+                meter_uid: 1,
+                username: &user.username,
+                max_connections: 5,
+                soft_connections: 0,
+                connection_kind: crate::api::model::ConnectionKind::Normal,
+                priority: 0,
+                soft_priority: 0,
+                fingerprint: &fp,
+                provider: "solis".into(),
+                stream_channel: &active_channel,
+                user_agent: std::borrow::Cow::Borrowed("player/1.0"),
+                session_token: Some("block-session"),
+            })
+            .await;
+        env.app_state.active_users.block_user_for_stream(&fp.addr, pli.virtual_id, 60).await;
+        assert!(env.app_state.active_users.is_user_blocked_for_stream(&user.username, pli.virtual_id).await);
+        let blocked = m3u_api_stream_loaded_dedicated(
+            Arc::clone(&user),
+            Arc::clone(&env.target),
+            &fp,
+            &HeaderMap::new(),
+            &env.app_state,
+            pli.clone(),
+            Arc::clone(&input),
+            Some(".ts"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(blocked.failure_class, Some(FailureClass::Stream));
+        assert_eq!(blocked.response.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Expired user on unblocked item -> Capacity failure for both .ts and .m3u8
+        let mut expired_user = (*user).clone();
+        expired_user.status = Some(shared::model::ProxyUserStatus::Expired);
+        let expired_user = Arc::new(expired_user);
+        let mut other_pli = pli;
+        other_pli.virtual_id = VirtualId::new(env.plain_vid + 100);
+        for ext in [".ts", ".m3u8"] {
+            let outcome = m3u_api_stream_loaded_dedicated(
+                Arc::clone(&expired_user),
+                Arc::clone(&env.target),
+                &fp,
+                &HeaderMap::new(),
+                &env.app_state,
+                other_pli.clone(),
+                Arc::clone(&input),
+                Some(ext),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(outcome.failure_class, Some(FailureClass::Capacity), "ext {ext}");
+            assert_eq!(env.origin_hits("solis"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn m3u_stream_loaded_rejects_maintenance_and_missing_preacquired_allocation() {
+        use super::m3u_api_stream_loaded_dedicated;
+        use crate::{api::api_utils::tests::group_playback_support::GroupPlaybackEnv, auth::Fingerprint};
+        use axum::http::{HeaderMap, StatusCode};
+        use tuliprox_session::failover_group::FailureClass;
+
+        let env = GroupPlaybackEnv::builder(&["solis"]).m3u("solis").build().await;
+        let input = env.app_state.app_config.get_input_by_name(&Arc::from("solis")).expect("input");
+        let proxy = env.app_state.app_config.api_proxy.load_full().expect("api proxy");
+        let user = Arc::clone(&proxy.user[0].credentials[0]);
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:5000".parse().expect("addr"));
+        let pli = crate::repository::m3u_get_item_for_stream_id(
+            env.plain_vid,
+            &env.app_state.app_config,
+            &env.app_state.playlists,
+            &env.target,
+        )
+        .await
+        .expect("plain item");
+
+        // 1. Missing preacquired provider allocation -> SERVICE_UNAVAILABLE / Capacity
+        let missing_alloc = m3u_api_stream_loaded_dedicated(
+            Arc::clone(&user),
+            Arc::clone(&env.target),
+            &fp,
+            &HeaderMap::new(),
+            &env.app_state,
+            pli.clone(),
+            Arc::clone(&input),
+            Some(".ts"),
+            None,
+            Some(999_999),
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(missing_alloc.failure_class, Some(FailureClass::Capacity));
+        assert_eq!(missing_alloc.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. Maintenance active on non-group input -> Stream failure, zero origin hits
+        let _ = env.app_state.maintenance.add(&input.name, None, chrono::Utc::now().timestamp()).await;
+        let maint = m3u_api_stream_loaded_dedicated(
+            user,
+            Arc::clone(&env.target),
+            &fp,
+            &HeaderMap::new(),
+            &env.app_state,
+            pli,
+            input,
+            Some(".ts"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(maint.failure_class, Some(FailureClass::Stream));
+        assert_eq!(env.origin_hits("solis"), 0);
+    }
+
+    #[tokio::test]
+    async fn m3u_stream_loaded_uses_manual_switch_preference_on_live_group() {
+        use crate::{api::api_utils::tests::group_playback_support::GroupPlaybackEnv, auth::Fingerprint};
+        use axum::http::StatusCode;
+
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+        let proxy = env.app_state.app_config.api_proxy.load_full().expect("api proxy");
+        let user = Arc::clone(&proxy.user[0].credentials[0]);
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:5000".parse().expect("addr"));
+        let member_1_vid = env.group_record.members[1].member_vid.get();
+
+        // Live group without explicit prefer picks recorded manual switch preference (korath).
+        env.app_state
+            .active_users
+            .record_manual_switch_preference(
+                &user.username,
+                &fp.trusted_addr().to_string(),
+                env.target.id,
+                env.group_vid,
+                member_1_vid,
+            )
+            .await;
+        let res = env.get_m3u_live(env.group_vid).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(env.origin_hits("korath"), 1);
+        assert_eq!(env.origin_hits("solis"), 0);
+    }
+
+    #[tokio::test]
+    async fn m3u_stream_loaded_redirect_and_catchup_preserve_archive() {
+        use super::m3u_api_stream_loaded_dedicated;
+        use crate::{api::api_utils::tests::group_playback_support::GroupPlaybackEnv, auth::Fingerprint};
+        use axum::http::{header, HeaderMap, StatusCode};
+
+        let env = GroupPlaybackEnv::builder(&["solis"]).m3u("solis").build().await;
+        let input_solis = env.app_state.app_config.get_input_by_name(&Arc::from("solis")).expect("input");
+        let proxy = env.app_state.app_config.api_proxy.load_full().expect("api proxy");
+        let user = Arc::clone(&proxy.user[0].credentials[0]);
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:5000".parse().expect("addr"));
+
+        // Redirect user redirects normal live stream, but keeps provider archive URL for catchup.
+        let mut redirect_user = (*user).clone();
+        redirect_user.proxy = shared::model::ProxyType::Redirect;
+        redirect_user.output_clusters = ClusterFlags::all();
+        let redirect_user = Arc::new(redirect_user);
+        let pli = crate::repository::m3u_get_item_for_stream_id(
+            env.plain_vid,
+            &env.app_state.app_config,
+            &env.app_state.playlists,
+            &env.target,
+        )
+        .await
+        .expect("plain item");
+
+        let live_redirect = m3u_api_stream_loaded_dedicated(
+            Arc::clone(&redirect_user),
+            Arc::clone(&env.target),
+            &fp,
+            &HeaderMap::new(),
+            &env.app_state,
+            pli.clone(),
+            Arc::clone(&input_solis),
+            Some(".ts"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(live_redirect.response.status(), StatusCode::FOUND);
+        assert!(live_redirect.response.headers().contains_key(header::LOCATION));
+
+        let mut catchup_pli = pli;
+        catchup_pli.item_type = PlaylistItemType::Catchup;
+        let catchup_outcome = m3u_api_stream_loaded_dedicated(
+            redirect_user,
+            Arc::clone(&env.target),
+            &fp,
+            &HeaderMap::new(),
+            &env.app_state,
+            catchup_pli,
+            input_solis,
+            Some(".ts"),
+            Some("archive|1700000000|60"),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(catchup_outcome.response.status(), StatusCode::OK);
+        assert_eq!(env.origin_hits("solis"), 1);
     }
 }
