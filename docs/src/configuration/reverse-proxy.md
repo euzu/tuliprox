@@ -180,6 +180,36 @@ reverse_proxy:
 Users with `network_access` or `proxy_by_network` behind a proxy with a public address must list that
 proxy, or their clients are checked by the proxy address instead of their own.
 
+### Web UI WebSockets behind a proxy
+
+With Web UI authentication on, the login token guards `/ws` and `/ws/logs`, and the `Origin` of the upgrade
+request is not checked.
+
+With authentication off, a request with an `Origin` header is accepted when that origin matches one of these,
+and is answered with `403` otherwise:
+
+* the `Host` header,
+* the first value of `X-Forwarded-Host`, only when the peer is a [trusted proxy](#trusted-proxies-trusted_proxies),
+* an entry of `mcp.allowed_origins`.
+
+A proxy that rewrites `Host` (nginx sends the upstream name unless told otherwise) has to keep the public host, or
+send it in `X-Forwarded-Host` and be a trusted proxy. One of the two `Host` lines below is enough:
+
+```nginx
+location /ws {
+    proxy_pass http://127.0.0.1:8901;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+}
+```
+
+Use `$http_host` rather than `$host`: the `Origin` of the browser carries a port that is not the default one.
+With a `web_ui.path`, put it in front of `/ws`.
+
 ---
 
 ## 1. Stream Management (`stream`)

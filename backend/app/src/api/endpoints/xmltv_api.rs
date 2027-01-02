@@ -119,7 +119,7 @@ pub(in crate::api) fn get_epg_path_for_target_by_type(
 /// Like [`get_epg_path_for_target_by_type`], but a metadata error
 /// other than confirmed absence is an error instead of `None`, so
 /// callers can tell a missing guide from a failed lookup.
-pub(in crate::api) fn get_epg_path_for_target_by_type_checked(
+pub(in crate::api) async fn get_epg_path_for_target_by_type_checked(
     config: &Config,
     target: &ConfigTarget,
     output_type: TargetType,
@@ -140,7 +140,7 @@ pub(in crate::api) fn get_epg_path_for_target_by_type_checked(
             return Ok(None)
         }
     };
-    match std::fs::metadata(&epg_path) {
+    match tokio::fs::metadata(&epg_path).await {
         Ok(metadata) if metadata.is_file() => Ok(Some(epg_path)),
         Ok(_) => Ok(None),
         Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -1076,10 +1076,7 @@ pub fn xmltv_api_register() -> axum::Router<Arc<AppState>> {
         .route("/xmltv.php", axum::routing::get(xmltv_api_get).post(xmltv_api_post))
         .route("/epg", axum::routing::get(xmltv_api_get).post(xmltv_api_post))
         .route("/update/epg.php", axum::routing::get(xmltv_api_get).post(xmltv_api_post))
-        .route(
-            &format!("/{}/{{username}}/{{password}}/{{resource}}", storage_const::EPG_RESOURCE_PATH),
-            axum::routing::get(epg_api_resource),
-        )
+        .route(shared::utils::ROUTE_EPG_RESOURCE, axum::routing::get(epg_api_resource))
 }
 
 #[cfg(test)]
@@ -1371,8 +1368,8 @@ mod tests {
         assert_eq!(picked_m3u, m3u_epg);
     }
 
-    #[test]
-    fn get_epg_path_checked_distinguishes_absent_from_inaccessible() {
+    #[tokio::test]
+    async fn get_epg_path_checked_distinguishes_absent_from_inaccessible() {
         let dir = tempdir().expect("temp dir");
         let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
         let target = test_target_with_xtream_and_m3u();
@@ -1380,6 +1377,7 @@ mod tests {
         // Confirmed absence is Ok(None), not an error.
         assert_eq!(
             super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .await
                 .expect("absent xtream"),
             None
         );
@@ -1390,6 +1388,7 @@ mod tests {
         fs::write(&xtream_epg, b"xtream").expect("write xtream epg");
         assert_eq!(
             super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .await
                 .expect("present xtream"),
             Some(xtream_epg.clone())
         );
@@ -1404,14 +1403,14 @@ mod tests {
                 fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
                 return;
             }
-            let result = super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream);
+            let result = super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream).await;
             fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
             assert!(result.is_err(), "inaccessible guide must be an error, got {result:?}");
         }
     }
 
-    #[test]
-    fn get_epg_path_checked_treats_a_directory_at_the_xtream_guide_as_absent() {
+    #[tokio::test]
+    async fn get_epg_path_checked_treats_a_directory_at_the_xtream_guide_as_absent() {
         let dir = tempdir().expect("temp dir");
         let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
         let target = test_target_with_xtream_and_m3u();
@@ -1426,12 +1425,15 @@ mod tests {
 
         assert_eq!(
             super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .await
                 .expect("xtream checked"),
             None,
             "a directory is not a readable guide database"
         );
         assert_eq!(
-            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::M3u).expect("m3u checked"),
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::M3u)
+                .await
+                .expect("m3u checked"),
             Some(m3u_epg),
             "the M3U fallback stays reachable"
         );

@@ -6,10 +6,7 @@ use crate::{
         ProxyUserCredentials,
     },
     repository::{m3u_get_item_for_stream_id, storage_const, xtream_get_item_for_stream_id},
-    utils::{
-        decode_provider_resolve_token, extract_extension_from_url, sanitize_sensitive_info, ProviderResolveToken,
-        PROVIDER_RESOLVE_ROUTE_PREFIX,
-    },
+    utils::{decode_provider_resolve_token, extract_extension_from_url, sanitize_sensitive_info, ProviderResolveToken},
 };
 use axum::{extract, response::IntoResponse};
 use log::{debug, error};
@@ -246,8 +243,7 @@ async fn provider_resolve(
 }
 
 pub fn provider_resolve_api_register() -> axum::Router<Arc<AppState>> {
-    axum::Router::new()
-        .route(&format!("{PROVIDER_RESOLVE_ROUTE_PREFIX}/{{token}}"), axum::routing::get(provider_resolve))
+    axum::Router::new().route(shared::utils::ROUTE_PROVIDER_RESOLVE, axum::routing::get(provider_resolve))
 }
 
 #[cfg(test)]
@@ -559,11 +555,23 @@ mod tests {
 
         set_users("new-password");
         let after = router
+            .clone()
             .oneshot(
                 Request::builder().uri(format!("{PROVIDER_RESOLVE_ROUTE_PREFIX}/{token}")).body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(after.status(), StatusCode::FORBIDDEN, "token must be rejected after password change");
+
+        let malformed = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{PROVIDER_RESOLVE_ROUTE_PREFIX}/not-valid"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST, "malformed token must be rejected");
     }
 }

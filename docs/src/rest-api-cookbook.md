@@ -920,7 +920,9 @@ Cache-Control: no-store
 ```
 
 CORS exposes `X-Tuliprox-Fallback`, `X-Tuliprox-Rejection`, `X-Tuliprox-Stream-Uid`, and `X-Tuliprox-Player-Api-Path`
-via `Access-Control-Expose-Headers`.
+via `Access-Control-Expose-Headers`. Responses send `Access-Control-Allow-Origin: *`, except `/api/v1` and `/auth`
+while Web UI authentication is disabled (excluding the token-authenticated player routes `/api/v1/playlist/webplayer`,
+`/api/v1/playlist/recording`, and `/api/v1/player/stream`): those are readable from the Web UI's own origin only.
 
 Possible values for `X-Tuliprox-Fallback`:
 

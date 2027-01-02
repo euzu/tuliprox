@@ -13,14 +13,14 @@ use crate::{
             plugins_ui_api::plugins_ui_frames_register,
             provider_resolve_api::provider_resolve_api_register,
             stremio_api::stremio_api_register,
-            v1_api::v1_api_register,
+            v1_api::{v1_api_register, API_V1_PATH},
             web_index::{index_register_with_path, index_register_without_path},
             websocket_api::ws_api_register,
             xmltv_api::xmltv_api_register,
             xtream_api::xtream_api_register,
         },
         hdhomerun_proprietary::spawn_proprietary_tasks,
-        http_layers::create_cors_layer,
+        http_layers::{create_cors_layer, same_origin_only, SameOriginPolicy},
         model::{
             build_http_clients, create_cache, exec_provider_dns, exec_qos_aggregation_with_listener,
             load_playlists_into_memory_cache, recording_rule_scheduler::spawn_recording_rule_scheduler,
@@ -57,7 +57,7 @@ use shared::{
     defaults::default_cleanup_queue_capacity,
     error::TuliproxError,
     model::{JobSourceDto, JobSourceKind, ServerLifecycleEvent},
-    utils::{concat_path_leading_slash, sanitize_sensitive_info},
+    utils::{concat_path_leading_slash, is_sanitize_sensitive_info_enabled, sanitize_sensitive_info},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -931,16 +931,7 @@ pub async fn start_server(
         router = router.merge(index_register_without_path(&web_dir_path));
     }
 
-    router = router
-        .layer(axum::middleware::from_fn(log_req))
-        .layer(create_cors_layer([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::OPTIONS,
-            axum::http::Method::HEAD,
-            axum::http::Method::DELETE,
-        ]))
-        .layer(create_compression_layer());
+    router = apply_request_layers(router, web_auth_enabled, web_ui_path.as_str());
 
     let router: axum::Router<()> = router.with_state(shared_data.clone());
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
@@ -1076,6 +1067,50 @@ fn add_rate_limiter(router: Router<Arc<AppState>>, rate_limit_cfg: &RateLimitCon
     }
 }
 
+/// Request logging, CORS and compression of the main web server.
+fn apply_request_layers(
+    router: axum::Router<Arc<AppState>>,
+    web_auth_enabled: bool,
+    web_ui_path: &str,
+) -> axum::Router<Arc<AppState>> {
+    // `layer`, not `route_layer`: requests that match no route are logged as well.
+    let mut router = router.layer(axum::middleware::from_fn(log_req)).layer(create_cors_layer([
+        axum::http::Method::GET,
+        axum::http::Method::POST,
+        axum::http::Method::OPTIONS,
+        axum::http::Method::HEAD,
+        axum::http::Method::DELETE,
+    ]));
+    // Browser players and other web clients need the open policy; the admin API without a login must not have it.
+    if !web_auth_enabled {
+        let policy = SameOriginPolicy {
+            prefixes: [API_V1_PATH, "auth"].map(|path| concat_path_leading_slash(web_ui_path, path)).into(),
+            exempt: ["playlist/webplayer", "playlist/recording", "player/stream"]
+                .map(|path| concat_path_leading_slash(web_ui_path, &format!("{API_V1_PATH}/{path}")))
+                .into(),
+        };
+        router = router.layer(axum::middleware::from_fn_with_state(policy, same_origin_only));
+    }
+    router.layer(create_compression_layer())
+}
+
+fn sanitize_request_uri(uri: &axum::http::Uri, matched_path: Option<&str>) -> String {
+    if !is_sanitize_sensitive_info_enabled() {
+        return uri.to_string();
+    }
+    let raw = match matched_path {
+        Some(pattern) => {
+            let masked_path = shared::utils::mask_path_with_route_pattern(uri.path(), pattern);
+            match uri.query() {
+                Some(query) => std::borrow::Cow::Owned(format!("{masked_path}?{query}")),
+                None => masked_path,
+            }
+        }
+        None => std::borrow::Cow::Owned(uri.to_string()),
+    };
+    sanitize_sensitive_info(raw.as_ref()).into_owned()
+}
+
 async fn log_req(req: Request, next: Next) -> impl axum::response::IntoResponse {
     let is_trace_path = matches!(req.uri().path(), "/api/v1/plugins/metrics" | "/healthcheck" | "/metrics" | "/ready");
     if is_trace_path {
@@ -1088,14 +1123,14 @@ async fn log_req(req: Request, next: Next) -> impl axum::response::IntoResponse 
 
     let method = req.method().clone();
     let uri = req.uri().clone();
+    let matched_path = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
 
     let client_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| {
         tuliprox_core::model::fingerprint::trusted_addr_from_headers(req.headers(), info.0.ip()).to_string()
     });
 
     let safe_ip = client_ip.as_deref().map_or_else(|| sanitize_sensitive_info("<unknown>"), sanitize_sensitive_info);
-    let uri_string = uri.to_string();
-    let safe_uri = sanitize_sensitive_info(&uri_string);
+    let safe_uri = sanitize_request_uri(&uri, matched_path.as_deref());
 
     if is_trace_path {
         trace!("Client request [{method}] -> {safe_uri} from {safe_ip}");
@@ -1215,6 +1250,47 @@ mod tests {
                     expect_mounted,
                     "web_ui_enabled={web_ui_enabled} path={path} status={status}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_request_layers_exempts_token_player_routes_from_acao_strip() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+            routing::get,
+            Router,
+        };
+        use tower::ServiceExt as _;
+
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        for (web_ui_path, prefix) in [("", ""), ("/admin", "/admin")] {
+            let app = super::apply_request_layers(
+                Router::new().fallback(get(|| async { StatusCode::OK })),
+                false,
+                web_ui_path,
+            )
+            .with_state(std::sync::Arc::clone(&state));
+
+            let cases = [
+                (format!("{prefix}/api/v1/status"), None),
+                (format!("{prefix}/auth/token"), None),
+                (format!("{prefix}/api/v1/playlist/webplayer/tok/1/live/10"), Some("*")),
+                (format!("{prefix}/api/v1/playlist/recording/tok/live/10"), Some("*")),
+                (format!("{prefix}/api/v1/player/stream/sess/file.mp4"), Some("*")),
+                (format!("{prefix}/api/v1/playlist/webplayerx/tok"), None),
+                (format!("{prefix}/api/v1/player/streamx/sess"), None),
+            ];
+            for (uri, expected) in cases {
+                let request = Request::builder()
+                    .uri(&uri)
+                    .header(header::ORIGIN, "https://cast.example")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let acao = response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok());
+                assert_eq!(acao, expected, "uri={uri}");
             }
         }
     }
@@ -2013,5 +2089,236 @@ mod tests {
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::1")).await, StatusCode::OK);
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::1")).await, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::2")).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn request_uri_is_only_masked_while_sanitizing_is_on() {
+        let uri: axum::http::Uri = "/live/alice/SECRETPASS/123.ts?token=abc".parse().expect("uri");
+        let route = Some("/live/{username}/{password}/{stream_id}");
+        {
+            let _sanitize = crate::api::model::lock_sanitize_flag(false);
+            assert_eq!(super::sanitize_request_uri(&uri, route), "/live/alice/SECRETPASS/123.ts?token=abc");
+        }
+        let _sanitize = crate::api::model::lock_sanitize_flag(true);
+        assert_eq!(super::sanitize_request_uri(&uri, route), "/live/***/***/123.ts?token=***");
+    }
+
+    #[tokio::test]
+    async fn log_req_masks_credentials_on_every_registered_credential_route() {
+        use axum::{
+            body::Body,
+            extract::{MatchedPath, Request},
+            http::StatusCode,
+            middleware::{self, Next},
+            response::IntoResponse,
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+        use tower::ServiceExt;
+
+        let _sanitize = crate::api::model::lock_sanitize_flag(true);
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let logged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logged_clone = Arc::clone(&logged);
+
+        let router = Router::new()
+            .merge(super::xtream_api_register())
+            .merge(super::m3u_api_register())
+            .merge(super::xmltv_api_register())
+            .merge(super::hls_api_register())
+            .merge(super::cvs_api_register())
+            .merge(super::provider_resolve_api_register())
+            .merge(super::stremio_api_register())
+            .merge(super::v1_api_register(false, &state, ""))
+            .route_layer(middleware::from_fn(move |req: Request, _next: Next| {
+                let logged = Arc::clone(&logged_clone);
+                async move {
+                    let matched = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string());
+                    let sanitized = super::sanitize_request_uri(req.uri(), matched.as_deref());
+                    logged.lock().unwrap().push(sanitized);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+            }))
+            .with_state(state);
+
+        let cases = [
+            "/u/SECRETPASS/id",
+            "/live/alice/SECRETPASS/123.ts",
+            "/movie/alice/SECRETPASS/456.mp4",
+            "/series/alice/SECRETPASS/789.mkv",
+            "/timeshift/alice/SECRETPASS/30/2026-01-01:12-00/123",
+            "/resource/live/alice/SECRETPASS/123/logo.png",
+            "/resource/movie/alice/SECRETPASS/456/cover.jpg",
+            "/resource/series/alice/SECRETPASS/789/poster.jpg",
+            "/token/SECRETTOKEN/1/live/123",
+            "/m3u-stream/alice/SECRETPASS/123",
+            "/m3u-stream/live/alice/SECRETPASS/123",
+            "/m3u-stream/movie/alice/SECRETPASS/456",
+            "/m3u-stream/series/alice/SECRETPASS/789",
+            "/m3u-stream/alice/SECRETPASS/123/index.m3u8",
+            "/m3u-stream/live/alice/SECRETPASS/123/index.m3u8",
+            "/resource/m3u/alice/SECRETPASS/123/logo.png",
+            "/m3u-catchup/SECRETTOKEN",
+            "/resource/epg/alice/SECRETPASS/icon.png",
+            "/hls/alice/SECRETPASS/1/2/3/SECRETTOKEN",
+            "/hls/shared/live/sess1/SECRETTOKEN/manifest.m3u8",
+            "/hls/shared/live/sess1/SECRETTOKEN/terminal/2/seg.ts",
+            "/hls/shared/live/sess1/SECRETTOKEN/seg_0.ts",
+            "/hls/shared/live/sess1/SECRETTOKEN/map/init.mp4",
+            "/hls/shared/live/sess1/SECRETTOKEN/r/key.bin",
+            "/cvs/alice/SECRETPASS/ts",
+            "/cvs/alt/alice/SECRETPASS/ts",
+            "/cvs/hls/alice/SECRETPASS/provisioning.m3u8",
+            "/provider/resolve/SECRETTOKEN",
+            "/stremio/SECRETTOKEN/target/manifest.json",
+            "/stremio/SECRETTOKEN/target/catalog/movie/cat.json",
+            "/stremio/SECRETTOKEN/target/catalog/movie/cat/extra.json",
+            "/stremio/SECRETTOKEN/target/meta/movie/id.json",
+            "/stremio/SECRETTOKEN/target/stream/movie/id.json",
+            "/api/v1/playlist/webplayer/SECRETTOKEN/1/live/123",
+            "/api/v1/playlist/recording/SECRETTOKEN/live/123",
+            "/api/v1/player/stream/SECRETTOKEN/video.mp4",
+        ];
+
+        for uri in cases {
+            let resp = router.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT, "route did not match: {uri}");
+        }
+
+        let entries = logged.lock().unwrap();
+        assert_eq!(entries.len(), cases.len());
+        for (uri, entry) in cases.iter().zip(entries.iter()) {
+            assert!(!entry.contains("SECRETPASS"), "password leaked for {uri}: {entry}");
+            assert!(!entry.contains("SECRETTOKEN"), "token leaked for {uri}: {entry}");
+            assert!(entry.contains("***"), "expected mask for {uri}: {entry}");
+        }
+        assert_eq!(entries[0], "/***/***/id");
+        assert_eq!(entries[5], "/resource/live/***/***/123/logo.png");
+        assert_eq!(entries[10], "/m3u-stream/live/***/***/123");
+        assert_eq!(entries[18], "/hls/***/***/1/2/3/***");
+        assert_eq!(entries[24], "/cvs/***/***/ts");
+        assert_eq!(entries[27], "/provider/resolve/***");
+    }
+
+    #[tokio::test]
+    async fn cors_stays_open_for_players_and_is_closed_for_the_api_without_login() {
+        use axum::{
+            body::Body,
+            http::{header, Request},
+        };
+        use tower::ServiceExt;
+
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let web_dir = tempfile::tempdir().expect("web dir");
+        for (web_auth_enabled, api_origin) in [(false, None), (true, Some("*"))] {
+            let router = axum::Router::new()
+                .merge(super::v1_api_register(web_auth_enabled, &state, "tv"))
+                .merge(super::index_register_with_path(web_dir.path(), "tv"))
+                .merge(super::xtream_api_register())
+                .merge(super::stremio_api_register());
+            let app =
+                super::apply_request_layers(router, web_auth_enabled, "tv").with_state(std::sync::Arc::clone(&state));
+
+            let cases = [
+                ("OPTIONS", "/player_api.php", Some("*")),
+                ("GET", "/player_api.php", Some("*")),
+                ("OPTIONS", "/stremio/token/target/manifest.json", Some("*")),
+                ("OPTIONS", "/tv/api/v1/config", api_origin),
+                ("GET", "/tv/api/v1/status", api_origin),
+                ("OPTIONS", "/tv/auth/token", api_origin),
+            ];
+            for (method, uri, expected) in cases {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::ORIGIN, "https://web.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .expect("request");
+                let response = app.clone().oneshot(request).await.expect("response");
+                let origin =
+                    response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|value| value.to_str().ok());
+                assert_eq!(origin, expected, "auth {web_auth_enabled}: {method} {uri}");
+            }
+        }
+    }
+
+    const REQUEST_LOG_CHILD: &str = "TULIPROX_TEST_REQUEST_LOG";
+
+    struct RequestLog(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for RequestLog {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool { true }
+        fn log(&self, record: &log::Record<'_>) {
+            let line = record.args().to_string();
+            if line.starts_with("Client request") {
+                self.0.lock().expect("log lines").push(line);
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static REQUEST_LOG: RequestLog = RequestLog(std::sync::Mutex::new(Vec::new()));
+
+    /// The logger is process global, so the assertions run in a test process of their own.
+    #[test]
+    fn log_req_masks_matched_and_unmatched_requests() {
+        if std::env::var_os(REQUEST_LOG_CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(logged_requests());
+            return;
+        }
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg(format!("{module}::log_req_masks_matched_and_unmatched_requests"))
+            .args(["--exact", "--nocapture"])
+            .env(REQUEST_LOG_CHILD, "1")
+            .output()
+            .expect("child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+    }
+
+    async fn logged_requests() {
+        use axum::{
+            body::Body,
+            http::Request,
+            routing::{get, post},
+        };
+        use tower::ServiceExt;
+
+        log::set_logger(&REQUEST_LOG).expect("logger");
+        log::set_max_level(log::LevelFilter::Debug);
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let router = axum::Router::new()
+            .route(shared::utils::ROUTE_XTREAM_MOVIE_STREAM, get(|| async {}))
+            .route("/api/v1/me/player/sessions/{id}/heartbeat", post(|| async {}));
+        let app = super::apply_request_layers(router, false, "").with_state(state);
+
+        for (method, uri) in [
+            ("GET", "/movie/alice/SECRETPASS/456.mp4"),
+            ("GET", "/movie/alice/SECRETPASS/456.mp4/"),
+            ("GET", "/live/alice/SECRETPASS/"),
+            ("GET", "/missing/page"),
+            ("POST", "/api/v1/me/player/sessions/SECRET/heartbeat"),
+        ] {
+            let request = Request::builder().method(method).uri(uri).body(Body::empty()).expect("request");
+            app.clone().oneshot(request).await.expect("response");
+        }
+
+        assert_eq!(
+            *REQUEST_LOG.0.lock().expect("log lines"),
+            [
+                "Client request [GET] -> /movie/***/***/456.mp4 from <unknown>",
+                "Client request [GET] -> /movie/***/456.mp4/ from <unknown>",
+                "Client request [GET] -> /live/***/ from <unknown>",
+                "Client request [GET] -> /missing/page from <unknown>",
+                "Client request [POST] -> /api/v1/me/player/sessions/***/heartbeat from <unknown>",
+            ]
+        );
     }
 }

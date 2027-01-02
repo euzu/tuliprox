@@ -194,22 +194,27 @@ fn join_relative_path(root: &std::path::Path, name: &str) -> PathBuf {
     path
 }
 
-fn is_symlink(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+async fn is_symlink(path: &std::path::Path) -> bool {
+    tokio::fs::symlink_metadata(path).await.is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
-fn has_case_insensitive_entry(dir: &std::path::Path, target_file_name: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+async fn has_case_insensitive_entry(dir: &std::path::Path, target_file_name: &str) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return false;
     };
-    entries.flatten().any(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(target_file_name))
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(target_file_name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The directory a file must stay inside: the configured directory,
 /// or the parent of the configured file for a single file configuration.
-fn containment_root(path: &str) -> PathBuf {
+async fn containment_root(path: &str) -> PathBuf {
     let path = PathBuf::from(path);
-    if path.is_dir() {
+    if tokio::fs::metadata(&path).await.is_ok_and(|meta| meta.is_dir()) {
         path
     } else {
         path.parent()
@@ -219,8 +224,8 @@ fn containment_root(path: &str) -> PathBuf {
 }
 
 /// True when `entry` resolves (symlinks followed) inside `root`.
-fn resolves_inside(entry: &std::path::Path, root: &std::path::Path) -> bool {
-    match (std::fs::canonicalize(entry), std::fs::canonicalize(root)) {
+async fn resolves_inside(entry: &std::path::Path, root: &std::path::Path) -> bool {
+    match tokio::join!(tokio::fs::canonicalize(entry), tokio::fs::canonicalize(root)) {
         (Ok(file), Ok(root)) => file.starts_with(&root),
         _ => false,
     }
@@ -396,8 +401,8 @@ pub(crate) async fn resolve_entry(
             name,
         )));
     };
-    let root = containment_root(kind.path(ctx));
-    if !resolves_inside(&entry.path, &root) {
+    let root = containment_root(kind.path(ctx)).await;
+    if !resolves_inside(&entry.path, &root).await {
         return Err(Box::new(file_error(
             StatusCode::BAD_REQUEST,
             format!("{} file '{name}' resolves outside the {} directory", kind.label(), kind.label()),
@@ -405,7 +410,7 @@ pub(crate) async fn resolve_entry(
         )));
     }
     // Write through a link inside the directory instead of replacing it with a file.
-    if let Ok(resolved) = std::fs::canonicalize(&entry.path) {
+    if let Ok(resolved) = tokio::fs::canonicalize(&entry.path).await {
         entry.path = resolved;
     }
     Ok((entry, entries))
@@ -437,7 +442,7 @@ pub(crate) async fn read_texts(
                 return Err(Box::new(internal_server_error!()));
             }
         };
-        let same_file = std::fs::canonicalize(&entry.path).is_ok_and(|path| path == replaced.path);
+        let same_file = tokio::fs::canonicalize(&entry.path).await.is_ok_and(|path| path == replaced.path);
         if entry.name == replaced.name || same_file {
             target_bytes = bytes;
             files.push((entry.name.clone(), entry.path.clone(), new_text.to_string()));
@@ -513,14 +518,33 @@ struct ValidationRequest<'a> {
     stored_users: Vec<TargetUser>,
 }
 
-fn collect_redaction_texts(kind: ConfigFileKind, ctx: &ConfigFilesContext, extra: &[String]) -> Vec<String> {
-    let mut texts = related_texts(&ctx.sources_path, &ctx.template_path);
-    if kind == ConfigFileKind::Template {
-        texts.extend(file_texts_at(&ctx.mapping_path));
-        texts.extend(std::fs::read_to_string(&ctx.api_proxy_path));
-    }
-    texts.extend(extra.iter().cloned());
-    texts
+/// Fails closed: without the complete list of texts an error message could quote a secret.
+async fn joined_redaction_texts(task: tokio::task::JoinHandle<Vec<String>>) -> Result<Vec<String>, Box<Response>> {
+    task.await.map_err(|err| {
+        error!("Failed to collect the texts to redact: {err}");
+        Box::new(internal_server_error!())
+    })
+}
+
+async fn collect_redaction_texts(
+    kind: ConfigFileKind,
+    ctx: &ConfigFilesContext,
+    extra: Vec<String>,
+) -> Result<Vec<String>, Box<Response>> {
+    let sources_path = ctx.sources_path.clone();
+    let template_path = ctx.template_path.clone();
+    let mapping_path = ctx.mapping_path.clone();
+    let api_proxy_path = ctx.api_proxy_path.clone();
+    joined_redaction_texts(tokio::task::spawn_blocking(move || {
+        let mut texts = related_texts(&sources_path, &template_path);
+        if kind == ConfigFileKind::Template {
+            texts.extend(file_texts_at(&mapping_path));
+            texts.extend(std::fs::read_to_string(&api_proxy_path));
+        }
+        texts.extend(extra);
+        texts
+    }))
+    .await
 }
 
 async fn run_validation(req: ValidationRequest<'_>) -> Result<(), Box<Response>> {
@@ -603,13 +627,13 @@ pub(crate) fn check_text_size(kind: ConfigFileKind, text: &str) -> Result<(), Bo
 }
 
 #[cfg(unix)]
-fn file_mode(path: &std::path::Path) -> Option<u32> {
+async fn file_mode(path: &std::path::Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
+    tokio::fs::metadata(path).await.ok().map(|metadata| metadata.permissions().mode() & 0o777)
 }
 
 #[cfg(not(unix))]
-fn file_mode(_path: &std::path::Path) -> Option<u32> { None }
+async fn file_mode(_path: &std::path::Path) -> Option<u32> { None }
 
 /// Writes the previous file content back after a failed change or reload.
 /// The atomic write replaces the file, so its former mode is restored on Unix.
@@ -619,7 +643,7 @@ async fn restore_previous_file(path: &std::path::Path, bytes: &[u8], former_mode
     #[cfg(unix)]
     if let Some(mode) = former_mode {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
     }
     #[cfg(not(unix))]
     let _ = former_mode;
@@ -698,10 +722,13 @@ async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>, only_name: 
         Err(response) => return *response,
     };
     let mut files = Vec::with_capacity(entries.len());
-    let root = containment_root(kind.path(&ctx));
+    let root = containment_root(kind.path(&ctx)).await;
     // A link that leaves the directory is loaded by the config, but its content is not served.
     let wanted = |entry: &&ConfigFileEntry| only_name.is_none_or(|name| entry.name == name);
-    for entry in entries.iter().filter(wanted).filter(|entry| resolves_inside(&entry.path, &root)) {
+    for entry in entries.iter().filter(wanted) {
+        if !resolves_inside(&entry.path, &root).await {
+            continue;
+        }
         let bytes = match tokio::fs::read(&entry.path).await {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -807,7 +834,7 @@ enum PlannedOp {
     Delete { name: String, path: PathBuf, hash: String },
 }
 
-fn check_new_target_path(
+async fn check_new_target_path(
     kind: ConfigFileKind,
     root: &std::path::Path,
     entries: &[ConfigFileEntry],
@@ -821,7 +848,7 @@ fn check_new_target_path(
             target_name,
         )));
     };
-    if !std::fs::metadata(parent).is_ok_and(|meta| meta.is_dir()) {
+    if !tokio::fs::metadata(parent).await.is_ok_and(|meta| meta.is_dir()) {
         return Err(Box::new(file_error(
             StatusCode::BAD_REQUEST,
             format!("parent directory for {} file '{target_name}' does not exist", kind.label()),
@@ -829,14 +856,16 @@ fn check_new_target_path(
         )));
     }
     // The loader does not follow links to directories.
-    if parent.ancestors().take_while(|dir| *dir != root).any(is_symlink) {
-        return Err(Box::new(file_error(
-            StatusCode::BAD_REQUEST,
-            format!("the directory of {} file '{target_name}' is a symlink", kind.label()),
-            target_name,
-        )));
+    for dir in parent.ancestors().take_while(|dir| *dir != root) {
+        if is_symlink(dir).await {
+            return Err(Box::new(file_error(
+                StatusCode::BAD_REQUEST,
+                format!("the directory of {} file '{target_name}' is a symlink", kind.label()),
+                target_name,
+            )));
+        }
     }
-    if !resolves_inside(parent, root) {
+    if !resolves_inside(parent, root).await {
         return Err(Box::new(file_error(
             StatusCode::BAD_REQUEST,
             format!("{} file '{target_name}' resolves outside the {} directory", kind.label(), kind.label()),
@@ -845,8 +874,8 @@ fn check_new_target_path(
     }
     let file_name = target_path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
     if entries.iter().any(|entry| entry.name.eq_ignore_ascii_case(target_name))
-        || std::fs::symlink_metadata(&target_path).is_ok()
-        || has_case_insensitive_entry(parent, file_name)
+        || tokio::fs::symlink_metadata(&target_path).await.is_ok()
+        || has_case_insensitive_entry(parent, file_name).await
     {
         return Err(Box::new(file_error(
             StatusCode::CONFLICT,
@@ -857,7 +886,7 @@ fn check_new_target_path(
     Ok(target_path)
 }
 
-fn check_existing_entry(
+async fn check_existing_entry(
     kind: ConfigFileKind,
     root: &std::path::Path,
     entries: &[ConfigFileEntry],
@@ -872,7 +901,7 @@ fn check_existing_entry(
         )));
     };
     if let Some(action) = symlink_action {
-        if is_symlink(&entry.path) {
+        if is_symlink(&entry.path).await {
             return Err(Box::new(file_error(
                 StatusCode::BAD_REQUEST,
                 format!("{} file '{name}' is a symlink and cannot be {action}", kind.label()),
@@ -880,7 +909,7 @@ fn check_existing_entry(
             )));
         }
     }
-    if !resolves_inside(&entry.path, root) {
+    if !resolves_inside(&entry.path, root).await {
         return Err(Box::new(file_error(
             StatusCode::BAD_REQUEST,
             format!("{} file '{name}' resolves outside the {} directory", kind.label(), kind.label()),
@@ -897,14 +926,14 @@ async fn resolve_change_plan(
 ) -> Result<(Vec<ConfigFileEntry>, Vec<PlannedOp>, PathBuf), Box<Response>> {
     let configured_path = kind.path(ctx);
     let has_dir_only_op = changes.iter().any(|change| !matches!(change, ConfigFileChangeDto::Save { .. }));
-    if has_dir_only_op && !std::path::Path::new(configured_path).is_dir() {
+    if has_dir_only_op && !tokio::fs::metadata(configured_path).await.is_ok_and(|meta| meta.is_dir()) {
         return Err(Box::new(plain_error(
             StatusCode::BAD_REQUEST,
             format!("{} configuration must be a directory to create, rename, or delete files", kind.label()),
         )));
     }
     let entries = list_entries(kind, configured_path).await?;
-    let root = containment_root(configured_path);
+    let root = containment_root(configured_path).await;
     let mut ops = Vec::with_capacity(changes.len());
     let mut touched_canonical: HashSet<PathBuf> = HashSet::new();
     let mut deleted_names: HashSet<String> = HashSet::new();
@@ -912,13 +941,13 @@ async fn resolve_change_plan(
     for change in changes {
         match change {
             ConfigFileChangeDto::Create { name, text } => {
-                let logical_path = check_new_target_path(kind, &root, &entries, name)?;
+                let logical_path = check_new_target_path(kind, &root, &entries, name).await?;
                 created_count += 1;
                 ops.push(PlannedOp::Create { name: name.clone(), logical_path, text: text.clone() });
             }
             ConfigFileChangeDto::Save { name, text, hash } => {
-                let entry = check_existing_entry(kind, &root, &entries, name, None)?;
-                let write_path = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                let entry = check_existing_entry(kind, &root, &entries, name, None).await?;
+                let write_path = tokio::fs::canonicalize(&entry.path).await.unwrap_or_else(|_| entry.path.clone());
                 if !touched_canonical.insert(write_path.clone()) {
                     return Err(Box::new(file_error(
                         StatusCode::BAD_REQUEST,
@@ -929,8 +958,8 @@ async fn resolve_change_plan(
                 ops.push(PlannedOp::Save { name: name.clone(), write_path, text: text.clone(), hash: hash.clone() });
             }
             ConfigFileChangeDto::Rename { name, to, hash } => {
-                let entry = check_existing_entry(kind, &root, &entries, name, Some("renamed"))?;
-                let canonical = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                let entry = check_existing_entry(kind, &root, &entries, name, Some("renamed")).await?;
+                let canonical = tokio::fs::canonicalize(&entry.path).await.unwrap_or_else(|_| entry.path.clone());
                 if !touched_canonical.insert(canonical) {
                     return Err(Box::new(file_error(
                         StatusCode::BAD_REQUEST,
@@ -938,7 +967,7 @@ async fn resolve_change_plan(
                         name,
                     )));
                 }
-                let to_path = check_new_target_path(kind, &root, &entries, to)?;
+                let to_path = check_new_target_path(kind, &root, &entries, to).await?;
                 ops.push(PlannedOp::Rename {
                     name: name.clone(),
                     from_path: entry.path,
@@ -948,8 +977,8 @@ async fn resolve_change_plan(
                 });
             }
             ConfigFileChangeDto::Delete { name, hash } => {
-                let entry = check_existing_entry(kind, &root, &entries, name, Some("deleted"))?;
-                let canonical = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                let entry = check_existing_entry(kind, &root, &entries, name, Some("deleted")).await?;
+                let canonical = tokio::fs::canonicalize(&entry.path).await.unwrap_or_else(|_| entry.path.clone());
                 if !touched_canonical.insert(canonical) {
                     return Err(Box::new(file_error(
                         StatusCode::BAD_REQUEST,
@@ -963,10 +992,12 @@ async fn resolve_change_plan(
         }
     }
     if !deleted_names.is_empty() {
-        let surviving = entries
-            .iter()
-            .filter(|entry| resolves_inside(&entry.path, &root) && !deleted_names.contains(&entry.name))
-            .count();
+        let mut surviving = 0usize;
+        for entry in &entries {
+            if !deleted_names.contains(&entry.name) && resolves_inside(&entry.path, &root).await {
+                surviving += 1;
+            }
+        }
         if surviving + created_count == 0 {
             return Err(Box::new(plain_error(
                 StatusCode::BAD_REQUEST,
@@ -977,12 +1008,12 @@ async fn resolve_change_plan(
     Ok((entries, ops, root))
 }
 
-fn lock_sort_key(path: &std::path::Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
+async fn lock_sort_key(path: &std::path::Path) -> PathBuf {
+    if let Ok(canonical) = tokio::fs::canonicalize(path).await {
         return canonical;
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+        if let Ok(canonical_parent) = tokio::fs::canonicalize(parent).await {
             return canonical_parent.join(name);
         }
     }
@@ -993,13 +1024,15 @@ async fn acquire_write_locks(app_state: &AppState, ops: &[PlannedOp]) -> Vec<tul
     let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
     for op in ops {
         match op {
-            PlannedOp::Create { logical_path, .. } => paths.push((lock_sort_key(logical_path), logical_path.clone())),
-            PlannedOp::Save { write_path, .. } => paths.push((lock_sort_key(write_path), write_path.clone())),
-            PlannedOp::Rename { from_path, to_path, .. } => {
-                paths.push((lock_sort_key(from_path), from_path.clone()));
-                paths.push((lock_sort_key(to_path), to_path.clone()));
+            PlannedOp::Create { logical_path, .. } => {
+                paths.push((lock_sort_key(logical_path).await, logical_path.clone()));
             }
-            PlannedOp::Delete { path, .. } => paths.push((lock_sort_key(path), path.clone())),
+            PlannedOp::Save { write_path, .. } => paths.push((lock_sort_key(write_path).await, write_path.clone())),
+            PlannedOp::Rename { from_path, to_path, .. } => {
+                paths.push((lock_sort_key(from_path).await, from_path.clone()));
+                paths.push((lock_sort_key(to_path).await, to_path.clone()));
+            }
+            PlannedOp::Delete { path, .. } => paths.push((lock_sort_key(path).await, path.clone())),
         }
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1065,7 +1098,7 @@ fn verify_change_hashes(
     Ok(())
 }
 
-fn prepare_changes(
+async fn prepare_changes(
     kind: ConfigFileKind,
     entries: &[ConfigFileEntry],
     entry_bytes: Vec<Vec<u8>>,
@@ -1095,13 +1128,14 @@ fn prepare_changes(
     }
 
     // A link to a removed file would be listed here, but the loader could not open it.
-    let removed_targets: HashSet<PathBuf> = entries
-        .iter()
-        .filter(|entry| {
-            rename_by_name.contains_key(entry.name.as_str()) || delete_by_name.contains_key(entry.name.as_str())
-        })
-        .filter_map(|entry| std::fs::canonicalize(&entry.path).ok())
-        .collect();
+    let mut removed_targets: HashSet<PathBuf> = HashSet::new();
+    for entry in entries {
+        if rename_by_name.contains_key(entry.name.as_str()) || delete_by_name.contains_key(entry.name.as_str()) {
+            if let Ok(canonical) = tokio::fs::canonicalize(&entry.path).await {
+                removed_targets.insert(canonical);
+            }
+        }
+    }
 
     let decode_utf8 = |name: &str, bytes: Vec<u8>| -> Result<String, Box<Response>> {
         String::from_utf8(bytes).map_err(|_| {
@@ -1119,9 +1153,9 @@ fn prepare_changes(
     let mut mutations = Vec::new();
 
     for (entry, bytes) in entries.iter().zip(entry_bytes) {
-        let inside_root = resolves_inside(&entry.path, root);
+        let inside_root = resolves_inside(&entry.path, root).await;
         if let Some(PlannedOp::Save { write_path, text, .. }) = save_by_name.get(entry.name.as_str()) {
-            let previous_mode = file_mode(write_path);
+            let previous_mode = file_mode(write_path).await;
             replaced_names.push(entry.name.clone());
             replaced_previous_texts.push(String::from_utf8(bytes.clone()).ok());
             mutations.push(FileMutation::Save {
@@ -1137,25 +1171,28 @@ fn prepare_changes(
             mutations.push(FileMutation::Rename { from_path: entry.path.clone(), to_path: to_path.clone(), bytes });
             new_entries.push((to.clone(), to_path.clone(), text, true));
         } else if let Some(PlannedOp::Delete { path, .. }) = delete_by_name.get(entry.name.as_str()) {
-            let previous_mode = file_mode(path);
+            let previous_mode = file_mode(path).await;
             replaced_previous_texts.push(String::from_utf8(bytes.clone()).ok());
             mutations.push(FileMutation::Delete { path: path.clone(), previous_bytes: bytes, previous_mode });
-        } else if let Some(alias_text) =
-            std::fs::canonicalize(&entry.path).ok().and_then(|canonical| save_by_canonical.get(&canonical).copied())
-        {
-            replaced_names.push(entry.name.clone());
-            new_entries.push((entry.name.clone(), entry.path.clone(), alias_text.to_string(), inside_root));
-        } else if is_symlink(&entry.path)
-            && std::fs::canonicalize(&entry.path).is_ok_and(|target| removed_targets.contains(&target))
-        {
-            return Err(Box::new(file_error(
-                StatusCode::BAD_REQUEST,
-                format!("{} file '{}' is a link to a file that this change removes", kind.label(), entry.name),
-                &entry.name,
-            )));
         } else {
-            let text = decode_utf8(&entry.name, bytes)?;
-            new_entries.push((entry.name.clone(), entry.path.clone(), text, inside_root));
+            let canonical_entry = tokio::fs::canonicalize(&entry.path).await.ok();
+            if let Some(alias_text) =
+                canonical_entry.as_ref().and_then(|canonical| save_by_canonical.get(canonical).copied())
+            {
+                replaced_names.push(entry.name.clone());
+                new_entries.push((entry.name.clone(), entry.path.clone(), alias_text.to_string(), inside_root));
+            } else if is_symlink(&entry.path).await
+                && canonical_entry.as_ref().is_some_and(|target| removed_targets.contains(target))
+            {
+                return Err(Box::new(file_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("{} file '{}' is a link to a file that this change removes", kind.label(), entry.name),
+                    &entry.name,
+                )));
+            } else {
+                let text = decode_utf8(&entry.name, bytes)?;
+                new_entries.push((entry.name.clone(), entry.path.clone(), text, inside_root));
+            }
         }
     }
 
@@ -1335,7 +1372,7 @@ async fn apply_mutation(mutation: &FileMutation) -> Result<bool, ApplyError> {
                 let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
                 return if current == *previous_bytes { Ok(false) } else { Err(changed_elsewhere(write_path)) };
             }
-            replace_checked(write_path, previous_bytes, text.as_bytes(), file_mode(write_path)).await?;
+            replace_checked(write_path, previous_bytes, text.as_bytes(), file_mode(write_path).await).await?;
         }
         FileMutation::Rename { from_path, to_path, bytes } => move_checked(from_path, to_path, bytes).await?,
         FileMutation::Delete { path, previous_bytes, .. } => remove_checked(path, previous_bytes).await?,
@@ -1647,7 +1684,7 @@ async fn run_changes(
         Ok(bytes) => bytes,
         Err(response) => return *response,
     };
-    let prepared = match prepare_changes(kind, &entries, entry_bytes, &root, &ops) {
+    let prepared = match prepare_changes(kind, &entries, entry_bytes, &root, &ops).await {
         Ok(prepared) => prepared,
         Err(response) => return *response,
     };
@@ -1680,7 +1717,10 @@ async fn run_changes(
 
     let mut redaction_extra = prepared.all_texts;
     redaction_extra.extend(prepared.replaced_previous_texts.into_iter().flatten());
-    let redaction_texts = collect_redaction_texts(kind, &ctx, &redaction_extra);
+    let redaction_texts = match collect_redaction_texts(kind, &ctx, redaction_extra).await {
+        Ok(texts) => texts,
+        Err(response) => return *response,
+    };
 
     if let Err(err) = backup_mutations(&ctx, &prepared.mutations).await {
         let message = redact_env_values(&err, &redaction_texts);
@@ -1877,6 +1917,13 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn a_failed_redaction_text_task_is_an_error() {
+        let task = tokio::task::spawn_blocking(|| -> Vec<String> { panic!("reading the texts failed") });
+        let status = super::joined_redaction_texts(task).await.map_err(|response| response.status());
+        assert_eq!(status, Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     #[tokio::test]
@@ -2117,11 +2164,12 @@ mod tests {
         let path = dir.path().join("a.yml");
         std::fs::write(&path, "old").expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        let mode = file_mode(&path).await;
         let save = |checked: &[u8]| FileMutation::Save {
             write_path: path.clone(),
             text: "new".to_string(),
             previous_bytes: checked.to_vec(),
-            previous_mode: file_mode(&path),
+            previous_mode: mode,
         };
         assert!(conflict(&apply_mutation(&save(b"other")).await));
         assert_eq!(std::fs::read(&path).expect("read"), b"old");

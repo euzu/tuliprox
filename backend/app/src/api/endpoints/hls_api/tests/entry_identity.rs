@@ -1069,6 +1069,103 @@ async fn hls_proxy_manifest_invalid_token_starts_no_origin_work() {
 }
 
 #[tokio::test]
+async fn head_on_shared_manifest_has_no_side_effects_and_returns_405_without_state() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    configure_default_test_server(&app_state);
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    let input = test_hls_input();
+    let target = test_hls_share_target(true);
+    store_test_sources_with_target(&app_state, input.clone(), target.clone());
+
+    let origin_source = super::super::build_hls_origin_source(&input, "80510");
+    let expected_proxy_session_id =
+        build_proxy_session_id(&origin_source.session_key(), &app_state.get_encrypt_secret());
+
+    let entry_resp = super::super::create_hls_cache_entry_master_playlist_response(
+        &app_state,
+        &test_fingerprint(),
+        &user,
+        origin_source,
+        80510,
+        None,
+        None,
+        None,
+        "http://127.0.0.1:9/live/u/p/80510.m3u8",
+        &input,
+        UserConnectionPermission::Allowed,
+        Some(ConnectionKind::Normal),
+        None,
+    )
+    .await;
+    assert_eq!(entry_resp.status(), StatusCode::OK);
+    let variant_uri = single_variant_uri(entry_resp).await;
+    assert!(variant_uri.starts_with(&format!("/hls/shared/live/{}/", expected_proxy_session_id.0)));
+
+    // Cold HEAD before any GET/session exists: must return 405 and create no session or origin work.
+    let cold_head = super::request_response(Arc::clone(&app_state), axum::http::Method::HEAD, &variant_uri, None).await;
+    assert_eq!(cold_head.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(app_state.hls.proxy.sessions().is_empty().await);
+    assert_eq!(app_state.hls.proxy.metrics().snapshot().refresh_started, 0);
+
+    // Seed an existing session with a rendered manifest: HEAD answers 200 without side effects.
+    let mut cfg = (*app_state.app_config.api_proxy.load_full().unwrap_or_default()).clone();
+    let cred = shared::model::ProxyUserCredentialsDto {
+        username: "hls-user".to_string(),
+        password: "hls-pass".to_string(),
+        ..Default::default()
+    };
+    let target_user = shared::model::TargetUserDto { target: target.name.clone(), credentials: vec![cred] };
+    cfg.user.push(crate::model::TargetUser::from(&target_user));
+    let _ = app_state.app_config.set_api_proxy(cfg);
+    configure_default_test_server(&app_state);
+
+    let origin_source = super::super::build_hls_origin_source(&input, "80510");
+    let (session, _) = app_state
+        .hls
+        .proxy
+        .get_or_create_session_with_source_and_outcome(
+            origin_source.session_key(),
+            origin_source,
+            &app_state.get_encrypt_secret(),
+            app_state.hls.proxy.now_ms(),
+        )
+        .await;
+    {
+        let mut guard = session.write().await;
+        guard.store_rendered_manifest(tuliprox_hls::api::RenderedManifest {
+            body: "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n".to_string(),
+            first_proxy_seq: 1,
+            last_proxy_seq: 1,
+            discontinuity_sequence: 0,
+            target_duration_ms: 4_000,
+            playlist_duration_ms: 4_000,
+            valid_until_ms: app_state.hls.proxy.now_ms().saturating_add(10_000),
+            render_gap_segments: 0,
+            rendered_at_ms: app_state.hls.proxy.now_ms(),
+            segment_proxy_seqs: vec![1],
+        });
+    }
+    let commits_before = session.read().await.origin_manifest_commits();
+    let warm_head = super::request_response(Arc::clone(&app_state), axum::http::Method::HEAD, &variant_uri, None).await;
+    assert_eq!(warm_head.status(), StatusCode::OK);
+    assert_eq!(warm_head.headers().get(header::CONTENT_TYPE).unwrap(), "application/vnd.apple.mpegurl");
+    let content_len: usize = warm_head
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert!(content_len > 0);
+    let body_bytes = axum::body::to_bytes(warm_head.into_body(), 4096).await.expect("body");
+    assert!(body_bytes.is_empty());
+    assert_eq!(session.read().await.origin_manifest_commits(), commits_before);
+    assert_eq!(app_state.hls.proxy.metrics().snapshot().refresh_started, 0);
+}
+
+#[tokio::test]
 async fn hls_entry_for_input_in_maintenance_opens_no_session() {
     // Same setup as `hls_cache_entry_master_playlist_uses_cache_when_target_hls_share_enabled`,
     // which answers 200 with one access lease when the input is not in maintenance.

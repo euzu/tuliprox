@@ -2049,9 +2049,17 @@ async fn persist_single_template(
         return Ok(template.to_string());
     }
 
-    // Treat existing file paths as file URLs
+    // Only coerce existing files strictly inside `templates_dir` to file:// URLs;
+    // any other existing path stays a literal template string.
     if tokio::fs::metadata(template).await.is_ok() {
-        if let Ok(canonical_path) = tokio::fs::canonicalize(template).await {
+        let candidate = PathBuf::from(template);
+        let dir = templates_dir.to_path_buf();
+        if let Some(canonical_path) =
+            tokio::task::spawn_blocking(move || tuliprox_core::utils::resolve_contained_existing_file(&candidate, &dir))
+                .await
+                .ok()
+                .flatten()
+        {
             if let Ok(url) = Url::from_file_path(&canonical_path) {
                 return Ok(url.to_string());
             }
@@ -6280,5 +6288,41 @@ sources:
             "{text}"
         );
         std::env::remove_var("APIPROXY_CC_REF");
+    }
+
+    #[tokio::test]
+    async fn persist_single_template_keeps_outside_files_literal_and_loads_inside_templates_dir() {
+        let dir = tempdir().expect("temp dir");
+        let templates_dir = dir.path().join("messaging_templates");
+        tokio::fs::create_dir_all(&templates_dir).await.expect("mkdir templates");
+        let outside_file = dir.path().join("outside_secret.txt");
+        tokio::fs::write(&outside_file, "SECRET_CONTENT").await.expect("write outside");
+        let inside_file = templates_dir.join("custom.templ");
+        tokio::fs::write(&inside_file, "INSIDE_BODY").await.expect("write inside");
+
+        let outside_res = super::persist_single_template(
+            "discord",
+            Some("system.info"),
+            outside_file.to_string_lossy().as_ref(),
+            &templates_dir,
+        )
+        .await
+        .expect("persist outside");
+        let outside_url =
+            url::Url::from_file_path(tokio::fs::canonicalize(&outside_file).await.unwrap()).unwrap().to_string();
+        assert_ne!(outside_res, outside_url, "outside file must not be coerced to file:// URL");
+        assert_eq!(outside_res, outside_file.to_string_lossy().as_ref());
+
+        let inside_res = super::persist_single_template(
+            "discord",
+            Some("system.info"),
+            inside_file.to_string_lossy().as_ref(),
+            &templates_dir,
+        )
+        .await
+        .expect("persist inside");
+        let inside_url =
+            url::Url::from_file_path(tokio::fs::canonicalize(&inside_file).await.unwrap()).unwrap().to_string();
+        assert_eq!(inside_res, inside_url);
     }
 }

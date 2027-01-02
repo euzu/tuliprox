@@ -507,21 +507,16 @@ pub(in crate::api::endpoints) async fn get_playlist_for_custom_provider(
         Some(input) => {
             let (result, errors, partial) = match input.persistence_with_plugins(&app_state.plugins) {
                 InputPersistence::M3u => {
-                    let (playlist, errors) = m3u::download_m3u_playlist_with_clients(
-                        &app_state.app_config,
-                        client,
-                        Some(&app_state.http_clients),
-                        &cfg,
-                        input,
-                    )
-                    .await;
+                    // No route clients: every request has to go through the guarded `client`.
+                    let (playlist, errors) =
+                        m3u::download_m3u_playlist_with_clients(&app_state.app_config, client, None, &cfg, input).await;
                     (playlist, errors, false)
                 }
                 InputPersistence::Xtream => {
                     let fetch = xtream::download_xtream_playlist_direct_with_clients(
                         &app_state.app_config,
                         client,
-                        Some(&app_state.http_clients),
+                        None,
                         &app_state.event_manager,
                         input,
                         Some(&[cluster]),

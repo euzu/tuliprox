@@ -13,7 +13,10 @@ use super::{
     },
 };
 use crate::{
-    api::{auth_middleware::validator_authenticated, endpoints::v1_api::API_V1_PATH, model::AppState},
+    api::{
+        auth_middleware::validator_authenticated, endpoints::v1_api::API_V1_PATH, http_layers::origin_allowed,
+        model::AppState,
+    },
     model::McpConfig,
     VERSION,
 };
@@ -210,29 +213,6 @@ async fn mcp_post(
         Some(reply) => axum::Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
-}
-
-/// DNS-rebinding guard required by the Streamable HTTP transport: a request
-/// that carries an `Origin` must come from the host it was sent to or from an
-/// explicitly allowed origin.
-///
-/// A reverse proxy that rewrites the `Host` header makes a legitimate browser
-/// origin differ from the `Host` this server sees; list such origins in
-/// `mcp.allowed_origins`.
-fn origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    let origin = origin.trim().trim_end_matches('/');
-    if allowed_origins.iter().any(|allowed| allowed.eq_ignore_ascii_case(origin)) {
-        return true;
-    }
-    let origin_authority = origin.split_once("://").map(|(_, authority)| authority).filter(|a| !a.is_empty());
-    let host = headers.get(header::HOST).and_then(|host| host.to_str().ok()).map(str::trim);
-    matches!((origin_authority, host), (Some(authority), Some(host)) if authority.eq_ignore_ascii_case(host))
 }
 
 fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {

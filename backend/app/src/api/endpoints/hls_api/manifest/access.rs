@@ -13,16 +13,19 @@ use crate::{
     },
     auth::Fingerprint,
     model::{ConfigInput, ConfigTarget, ProxyUserCredentials},
+    processing::parser::hls::origin_manifest::HlsManifestWindowPolicy,
 };
 use axum::{
-    http::{header, HeaderMap, StatusCode},
+    body::Body,
+    http::{header, HeaderMap, Method, StatusCode},
     response::IntoResponse,
 };
 use shared::model::VirtualId;
 use std::sync::Arc;
 use tuliprox_hls::api::{
-    build_proxy_session_id, HlsAccessContext, HlsAccessLease, HlsAccessLeaseId, HlsLeasePlaybackMode, HlsOriginSource,
-    HlsRuntimeCustomTailReason, HlsSessionHandle, HlsSessionKey, HlsTerminalFailedClosedReason, ProxySessionId,
+    build_proxy_session_id, HlsAccessContext, HlsAccessLease, HlsAccessLeaseId, HlsAccessLeaseState,
+    HlsLeasePlaybackMode, HlsOriginSource, HlsRuntimeCustomTailReason, HlsSessionHandle, HlsSessionKey,
+    HlsTerminalFailedClosedReason, ProxySessionId,
 };
 use tuliprox_repository::{failover_group_repository::GroupMember, target_stream_item::classify_virtual_id};
 
@@ -390,7 +393,43 @@ pub(in crate::api::endpoints::hls_api) async fn hls_manifest_preflight_refresh_o
     }
 }
 
+fn hls_head_manifest_response(
+    app_state: &Arc<AppState>,
+    lease: &HlsAccessLease,
+    access_lease_id: &HlsAccessLeaseId,
+    rendered_content: &str,
+) -> axum::response::Response {
+    if matches!(lease.state, HlsAccessLeaseState::PolicyRevoking | HlsAccessLeaseState::Denied) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let Some((user, target)) = app_state.app_config.get_target_for_username(&lease.username) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !hls_cache_enabled_for_target(app_state, &target) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let server_path = app_state.app_config.get_user_server_info(&user).and_then(|info| info.path);
+    let strip = app_state.hls.proxy.strip();
+    let materialized = super::materialize_shared_hls_access_manifest(
+        rendered_content,
+        access_lease_id,
+        lease.state,
+        &strip,
+        HlsManifestWindowPolicy::default(),
+        "head",
+        server_path.as_deref(),
+    );
+    let content_length = materialized.body.len();
+    crate::api::api_utils::try_unwrap_body!(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .header(header::CACHE_CONTROL, "private, no-store, no-cache, must-revalidate")
+        .header(header::CONTENT_LENGTH, content_length)
+        .body(Body::empty()))
+}
+
 pub(in crate::api::endpoints::hls_api) async fn hls_proxy_manifest(
+    method: Method,
     fingerprint: Fingerprint,
     axum::extract::Path(params): axum::extract::Path<HlsProxyManifestPathParams>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -414,6 +453,14 @@ pub(in crate::api::endpoints::hls_api) async fn hls_proxy_manifest(
         }
     }
     let session = app_state.hls.proxy.sessions().get_by_proxy_session_id(&proxy_session_id).await;
+    if method == Method::HEAD {
+        if let (Some(lease), Some(session)) = (access_lease_snapshot.as_ref(), session.as_ref()) {
+            if let Some(rendered) = session.read().await.last_rendered_manifest.as_ref() {
+                return hls_head_manifest_response(&app_state, lease, &access_lease_id, &rendered.body);
+            }
+        }
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     if let Some(session) = session.as_ref() {
         app_state
             .hls

@@ -19,12 +19,16 @@ use shared::{
 };
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, RwLock},
     time::{Duration, Instant},
 };
 use tuliprox_core::{
     model::{AppConfig, InputSource, NotificationEvent},
-    utils::request::download_text_content,
+    utils::{
+        request::{download_text_content, get_local_file_content},
+        resolve_contained_existing_file,
+    },
 };
 
 /// How long a resolved remote template is trusted before revalidating.
@@ -39,24 +43,41 @@ pub enum TemplateSource {
     File(String),
     /// A remote document, revalidated on a TTL.
     Url,
+    /// A local path that is not loaded, so the value is sent as text.
+    RefusedFile,
 }
 
 impl TemplateSource {
-    /// Classify without touching the network or the disk.
-    ///
-    /// The old code could not do this, so an inline template paid for a
-    /// download attempt on every single send.
+    /// Classify without touching the network; local `file://` templates are
+    /// accepted only when they resolve inside `templates_dir`. A bare path of
+    /// an existing file is reported as refused, it was never a template body.
     #[must_use]
-    pub fn classify(template: &str) -> Self {
+    pub fn classify(template: &str, templates_dir: &Path) -> Self {
         let trimmed = template.trim_start();
-        if let Some(path) = trimmed.strip_prefix("file://") {
-            return Self::File(path.to_string());
+        if trimmed.starts_with("file://") {
+            if let Some(canonical_path) = resolve_allowed_template_file(trimmed, templates_dir) {
+                return Self::File(canonical_path.to_string_lossy().into_owned());
+            }
+            return Self::RefusedFile;
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             return Self::Url;
         }
+        let path = Path::new(trimmed);
+        if path.is_absolute() && path.is_file() {
+            return Self::RefusedFile;
+        }
         Self::Inline
     }
+}
+
+fn resolve_allowed_template_file(file_url: &str, templates_dir: &Path) -> Option<PathBuf> {
+    let parsed = url::Url::parse(file_url).ok()?;
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    let candidate = parsed.to_file_path().ok()?;
+    resolve_contained_existing_file(&candidate, templates_dir)
 }
 
 #[derive(Debug)]
@@ -143,16 +164,24 @@ fn file_mtime(path: &str) -> Option<std::time::SystemTime> { std::fs::metadata(p
 
 /// Resolve a template value to its body, using the cache where possible.
 async fn resolve(app_config: &Arc<AppConfig>, client: &reqwest::Client, template: &str) -> Arc<str> {
-    let source = TemplateSource::classify(template);
-    if source == TemplateSource::Inline {
+    let templates_dir = {
+        let paths = app_config.paths.load();
+        PathBuf::from(&paths.config_path).join("messaging_templates")
+    };
+    let source = TemplateSource::classify(template, &templates_dir);
+    let current_mtime = match &source {
         // Nothing to fetch. This is the case the old code paid a download
         // attempt for.
-        return Arc::from(template);
-    }
-
-    let current_mtime = match &source {
+        TemplateSource::Inline => return Arc::from(template),
+        TemplateSource::RefusedFile => {
+            warn!(
+                "Messaging template '{template}' is sent as text: only file:// URLs of files in {} are loaded",
+                templates_dir.display()
+            );
+            return Arc::from(template);
+        }
         TemplateSource::File(path) => file_mtime(path),
-        _ => None,
+        TemplateSource::Url => None,
     };
 
     if let Ok(cache) = CACHE.read() {
@@ -168,18 +197,23 @@ async fn resolve(app_config: &Arc<AppConfig>, client: &reqwest::Client, template
         }
     }
 
-    let input_source = InputSource {
-        name: "Template".intern(),
-        url: template.to_string(),
-        provider: None,
-        username: None,
-        password: None,
-        method: InputFetchMethod::GET,
-        headers: HashMap::default(),
-        route: tuliprox_core::model::InputRoute::default(),
+    let fetched = if let TemplateSource::File(path) = &source {
+        get_local_file_content(Path::new(path)).await
+    } else {
+        let input_source = InputSource {
+            name: "Template".intern(),
+            url: template.to_string(),
+            provider: None,
+            username: None,
+            password: None,
+            method: InputFetchMethod::GET,
+            headers: HashMap::default(),
+            route: tuliprox_core::model::InputRoute::default(),
+        };
+        download_text_content(app_config, client, &input_source, None, None, false).await.map(|(content, _)| content)
     };
-    match download_text_content(app_config, client, &input_source, None, None, false).await {
-        Ok((content, _)) => {
+    match fetched {
+        Ok(content) => {
             let body: Arc<str> = Arc::from(content.as_str());
             if let Ok(mut cache) = CACHE.write() {
                 cache.insert(
@@ -393,15 +427,32 @@ mod tests {
     fn inline_templates_are_not_fetched() {
         // The old code pushed every inline template through
         // `download_text_content` on every send.
-        assert_eq!(TemplateSource::classify("Message: {{message}}"), TemplateSource::Inline);
-        assert_eq!(TemplateSource::classify("  {\"content\": \"x\"}"), TemplateSource::Inline);
+        let dir = std::path::Path::new("messaging_templates");
+        assert_eq!(TemplateSource::classify("Message: {{message}}", dir), TemplateSource::Inline);
+        assert_eq!(TemplateSource::classify("  {\"content\": \"x\"}", dir), TemplateSource::Inline);
     }
 
     #[test]
     fn file_and_url_templates_are_classified() {
-        assert_eq!(TemplateSource::classify("file:///tmp/a.templ"), TemplateSource::File("/tmp/a.templ".to_string()));
-        assert_eq!(TemplateSource::classify("https://example.test/a.templ"), TemplateSource::Url);
-        assert_eq!(TemplateSource::classify("http://example.test/a.templ"), TemplateSource::Url);
+        let unique = format!("tuliprox-classify-{}", std::process::id());
+        let root = std::env::temp_dir().join(unique);
+        let templates_dir = root.join("messaging_templates");
+        std::fs::create_dir_all(&templates_dir).expect("mkdir");
+        let inside = templates_dir.join("a.templ");
+        std::fs::write(&inside, "hi").expect("write");
+        let outside = root.join("outside.templ");
+        std::fs::write(&outside, "secret").expect("write");
+
+        let inside_url = url::Url::from_file_path(&inside).expect("url").to_string();
+        let outside_url = url::Url::from_file_path(&outside).expect("url").to_string();
+        let canonical_inside = std::fs::canonicalize(&inside).expect("canon").to_string_lossy().into_owned();
+
+        assert_eq!(TemplateSource::classify(&inside_url, &templates_dir), TemplateSource::File(canonical_inside));
+        assert_eq!(TemplateSource::classify(&outside_url, &templates_dir), TemplateSource::RefusedFile);
+        assert_eq!(TemplateSource::classify("https://example.test/a.templ", &templates_dir), TemplateSource::Url);
+        assert_eq!(TemplateSource::classify("http://example.test/a.templ", &templates_dir), TemplateSource::Url);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -562,5 +613,126 @@ mod tests {
         // Unclosed block - this is exactly what used to fail silently at
         // send time and fall back to the built-in text.
         assert!(validate("{{#each stats}}oops").is_err());
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn temp_config_dir(label: &str) -> TempDirGuard {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tuliprox-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("messaging_templates")).expect("mkdir templates");
+        TempDirGuard(dir)
+    }
+
+    fn app_config_in(dir: &std::path::Path) -> std::sync::Arc<tuliprox_core::model::AppConfig> {
+        use arc_swap::{ArcSwap, ArcSwapOption};
+        use shared::model::ConfigPaths;
+        use std::sync::Arc;
+        use tuliprox_core::{
+            model::{AppConfig, MediaToolCapabilities},
+            utils::FileLockManager,
+        };
+
+        Arc::new(AppConfig {
+            config: Arc::new(ArcSwap::default()),
+            sources: Arc::new(ArcSwap::default()),
+            hdhomerun: Arc::new(ArcSwapOption::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: dir.to_string_lossy().into_owned(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::default()),
+            access_token_secret: [1; 32],
+            encrypt_secret: [1; 16],
+            media_tools: Arc::new(MediaToolCapabilities::new()),
+            failover: Arc::default(),
+        })
+    }
+
+    struct Warnings(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool { metadata.level() <= log::Level::Warn }
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Warn {
+                self.0.lock().expect("warnings").push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+
+    #[tokio::test]
+    async fn a_template_path_that_is_not_loaded_is_warned_about() {
+        log::set_logger(&WARNINGS).expect("logger");
+        log::set_max_level(log::LevelFilter::Warn);
+        let dir = temp_config_dir("msg-warn");
+        let outside_file = dir.0.join("outside_secret.txt");
+        std::fs::write(&outside_file, "SECRET_LEAK").expect("write outside");
+        let app_config = app_config_in(&dir.0);
+        let client = reqwest::Client::new();
+        let event = NotificationEvent::from_content(&MessageContent::Info("hello".to_string()));
+        let templates_dir = dir.0.join("messaging_templates");
+
+        let url = url::Url::from_file_path(&outside_file).expect("outside file url").to_string();
+        let bare = outside_file.to_string_lossy().into_owned();
+        for template in [url, bare] {
+            assert_eq!(super::render(&app_config, &client, &template, &event).await, Some(template.clone()));
+            let warnings: Vec<String> = WARNINGS
+                .0
+                .lock()
+                .expect("warnings")
+                .iter()
+                .filter(|warning| warning.contains(&format!("'{template}'")))
+                .cloned()
+                .collect();
+            assert_eq!(
+                warnings,
+                [format!(
+                    "Messaging template '{template}' is sent as text: only file:// URLs of files in {} are loaded",
+                    templates_dir.display()
+                )]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn outside_file_template_is_sent_literally_and_templates_dir_file_is_loaded() {
+        let dir = temp_config_dir("msg-test");
+        let templates_dir = dir.0.join("messaging_templates");
+        let outside_file = dir.0.join("outside_secret.txt");
+        std::fs::write(&outside_file, "SECRET_LEAK").expect("write outside");
+        let inside_file = templates_dir.join("discord_info.templ");
+        std::fs::write(&inside_file, "Alert: {{message}}").expect("write inside");
+
+        let app_config = app_config_in(&dir.0);
+        let client = reqwest::Client::new();
+        let event = NotificationEvent::from_content(&MessageContent::Info("hello".to_string()));
+
+        assert_eq!(super::render(&app_config, &client, "/etc/passwd", &event).await, Some("/etc/passwd".to_string()));
+
+        let outside_url = url::Url::from_file_path(&outside_file).expect("outside file url").to_string();
+        assert_eq!(super::render(&app_config, &client, &outside_url, &event).await, Some(outside_url));
+
+        let inside_url = url::Url::from_file_path(&inside_file).expect("inside file url").to_string();
+        assert_eq!(super::render(&app_config, &client, &inside_url, &event).await, Some("Alert: hello".to_string()));
     }
 }

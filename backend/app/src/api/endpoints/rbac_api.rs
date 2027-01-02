@@ -849,4 +849,52 @@ mod tests {
 
         assert_eq!(groupfile_path, std::path::PathBuf::from(utils::get_default_user_group_file_path(config_path)));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_user_edit_preserves_0600_userfile_mode() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::api::model::create_test_app_state;
+        use axum::{extract::State, response::IntoResponse, Json};
+        use shared::model::{WebAuthConfigDto, WebUiConfigDto};
+        use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+        let dir = tempfile::tempdir()?;
+        let userfile = dir.path().join("user.txt");
+        let groupfile = dir.path().join("groups.txt");
+        tokio::fs::write(&userfile, "Admin:hash:admin\n").await?;
+        std::fs::set_permissions(&userfile, std::fs::Permissions::from_mode(0o600))?;
+        tokio::fs::write(&groupfile, "viewer:config.read\n").await?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "rbac-mode-test".into(),
+                secret: "0123456789abcdef0123456789abcdef".into(),
+                userfile: Some(userfile.to_string_lossy().into_owned()),
+                groupfile: Some(groupfile.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut config = crate::model::Config { web_ui: Some((&web_ui).into()), ..Default::default() };
+        let auth = config.web_ui.as_mut().and_then(|ui| ui.auth.as_mut()).ok_or("missing auth")?;
+        auth.prepare(dir.path().to_str().ok_or("invalid dir")?)?;
+        let state = create_test_app_state(config);
+        let mut paths = (**state.app_config.paths.load()).clone();
+        paths.config_path = dir.path().to_string_lossy().into_owned();
+        state.app_config.paths.store(Arc::new(paths));
+
+        let resp = super::create_user(
+            State(state),
+            Json(super::CreateUserRequest {
+                username: "bob".into(),
+                password: "password123".into(),
+                groups: vec!["viewer".into()],
+            }),
+        )
+        .await;
+        assert_eq!(resp.into_response().status(), StatusCode::CREATED);
+        let mode = std::fs::metadata(&userfile)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "user.txt mode must remain 0600 after edit, got {mode:o}");
+        Ok(())
+    }
 }
