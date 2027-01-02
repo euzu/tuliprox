@@ -2040,6 +2040,7 @@ pub(crate) fn inject_managed_epg_for_slice(
         children: children.into_iter().map(Arc::new).collect(),
         channel_sources,
         input_name: Some(Arc::clone(&fp.input.name)),
+        generated: Arc::default(),
     });
 }
 
@@ -2922,6 +2923,7 @@ mod tests {
             children: vec![Arc::new(shared::model::EpgChannel::new("USA4K.us".intern()))],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }];
 
         super::adopt_guide_live_epg_id_case(&mut playlist, &epg);
@@ -3676,6 +3678,7 @@ mod tests {
             children,
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }
     }
 

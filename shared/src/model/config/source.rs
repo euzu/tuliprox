@@ -4,7 +4,7 @@ use crate::{
     foundation::prepare_templates,
     model::{
         config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto, EpgSourceDto,
-        HdHomeRunDeviceOverview, InputType, NamedEpgSourceDto, OutputMediaViolation, PatternTemplate,
+        EpgSourceTypeDto, HdHomeRunDeviceOverview, InputType, NamedEpgSourceDto, OutputMediaViolation, PatternTemplate,
     },
     utils::{
         arc_str_vec_serde, is_sanitize_sensitive_info_enabled, parse_provider_scheme_url_parts,
@@ -135,7 +135,7 @@ impl SourcesConfigDto {
             if prepared_templates.is_none() { self.prepare_local_templates()? } else { None };
         let templates_to_use = prepared_templates.or(local_prepared_templates.as_deref());
         let provider_names = self.prepare_providers()?;
-        self.prepare_epg_sources(&provider_names)?;
+        self.prepare_epg_sources(&provider_names, templates_to_use)?;
         self.prepare_sources(include_computed, hdhr_config, &provider_names, templates_to_use)?;
         self.check_unique_target_names()?;
         Ok(())
@@ -159,10 +159,14 @@ impl SourcesConfigDto {
     }
 
     /// Checks the named EPG sources and every link to them, so that a bad reference is refused before a save.
-    fn prepare_epg_sources(&mut self, provider_names: &HashSet<String>) -> Result<(), TuliproxError> {
+    fn prepare_epg_sources(
+        &mut self,
+        provider_names: &HashSet<String>,
+        templates: Option<&[PatternTemplate]>,
+    ) -> Result<(), TuliproxError> {
         let mut names = HashSet::new();
         for source in self.epg_sources.iter_mut().flatten() {
-            source.prepare()?;
+            source.prepare(templates)?;
             if let Some(account) = source.input.as_deref() {
                 let reason = match self.inputs.iter().find(|input| input.name.trim() == account) {
                     None => "is not defined",
@@ -181,11 +185,22 @@ impl SourcesConfigDto {
             }
         }
         let named = self.epg_sources.as_deref().unwrap_or_default();
-        for input in &self.inputs {
+        for input in &mut self.inputs {
             for source in input.epg.iter().flat_map(|epg| epg.sources.iter().flatten()) {
-                source
-                    .resolve_link(named)
-                    .map_err(|err| TuliproxError::ConfigInput(format!("Input '{}': {err}", input.name)))?;
+                let refused = |reason: &str| TuliproxError::ConfigInput(format!("Input '{}': {reason}", input.name));
+                let linked = source.resolve_link(named).map_err(|err| refused(&err.to_string()))?;
+                match linked {
+                    None if source.source_type == EpgSourceTypeDto::Generated => {
+                        return Err(refused("type: generated is only possible in epg_sources, link it with 'source'"));
+                    }
+                    Some(linked) if source.logo_override && linked.source_type == EpgSourceTypeDto::Generated => {
+                        warn!("Input '{}': logo_override has no effect on a generated EPG source", input.name);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(epg) = input.epg.as_mut() {
+                epg.adopt_generated(named);
             }
         }
         Ok(())

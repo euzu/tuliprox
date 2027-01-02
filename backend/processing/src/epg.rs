@@ -65,6 +65,7 @@ pub async fn get_input_raw_xmltv_file_path(
         match_names: Vec::new(),
         ics: None,
         cache_duration_seconds: None,
+        generated: None,
     };
     get_input_raw_epg_file_path(&source, input, storage_dir).await
 }
@@ -75,6 +76,7 @@ fn epg_cache_key(epg_source: &EpgSource) -> String {
         EpgSourceType::Ics => {
             format!("ics|{}|{}", epg_source.url, epg_source.channel_id.as_deref().unwrap_or_default())
         }
+        EpgSourceType::Generated => format!("generated|{}", epg_source.name.as_deref().unwrap_or_default()),
     }
 }
 
@@ -82,6 +84,8 @@ fn epg_source_cache_suffix(source_type: EpgSourceType) -> &'static str {
     match source_type {
         EpgSourceType::Xmltv => "_epg.xml",
         EpgSourceType::Ics => "_epg.ics",
+        // Generated sources have no file.
+        EpgSourceType::Generated => "_epg.gen",
     }
 }
 
@@ -89,6 +93,7 @@ fn epg_source_cache_extension(source_type: EpgSourceType) -> &'static str {
     match source_type {
         EpgSourceType::Xmltv => "xml",
         EpgSourceType::Ics => "ics",
+        EpgSourceType::Generated => "gen",
     }
 }
 
@@ -326,6 +331,7 @@ fn epg_download_key<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Pl
     key_bytes.push(match epg_source.source_type {
         EpgSourceType::Xmltv => 0,
         EpgSourceType::Ics => 1,
+        EpgSourceType::Generated => 2,
     });
     key_bytes.push(match input.method {
         InputFetchMethod::GET => 0,
@@ -456,7 +462,7 @@ async fn link_or_copy_epg_file(
 
 fn epg_download_limit(epg_source: &EpgSource) -> Option<u64> {
     match epg_source.source_type {
-        EpgSourceType::Xmltv => None,
+        EpgSourceType::Xmltv | EpgSourceType::Generated => None,
         EpgSourceType::Ics => epg_source.ics.as_ref().map(|config| config.max_download_bytes),
     }
 }
@@ -546,6 +552,10 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             let mut fetch_outcomes = Vec::with_capacity(epg_config.sources.len());
 
             for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
+                // A generated guide is built from the playlist, there is nothing to download.
+                if epg_source.source_type == EpgSourceType::Generated {
+                    continue;
+                }
                 let label = epg_source_label(&epg_source.url);
                 let now = shared::utils::current_time_secs();
                 let is_paused = is_epg_account_paused(epg_source, ctx, input);
@@ -650,6 +660,9 @@ async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: Metada
     let mut errors = vec![];
     let mut file_paths = vec![];
     for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
+        if epg_source.source_type == EpgSourceType::Generated {
+            continue;
+        }
         if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
             match persisted_source_from_config(epg_source, source_idx, path) {
                 Ok(persisted) => file_paths.push(persisted),
@@ -683,6 +696,9 @@ fn persisted_source_from_config(
                 config: Box::new(epg_source.ics.clone().unwrap_or_default()),
             }
         }
+        EpgSourceType::Generated => {
+            return Err(TuliproxError::ConfigEpg("a generated EPG source has no file".to_string()));
+        }
     };
 
     Ok(PersistedEpgSource {
@@ -714,6 +730,7 @@ mod tests {
             match_names: Vec::new(),
             ics: None,
             cache_duration_seconds: None,
+            generated: None,
         }
     }
 

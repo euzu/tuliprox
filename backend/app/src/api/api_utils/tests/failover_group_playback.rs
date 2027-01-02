@@ -318,6 +318,7 @@ async fn failover_group_short_epg_emits_has_archive_when_second_member_has_archi
         })],
         channel_sources: None,
         input_name: None,
+        generated: std::sync::Arc::default(),
     };
 
     let env = GroupPlaybackEnv::builder(&["solis", "korath"])

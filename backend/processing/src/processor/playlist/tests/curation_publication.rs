@@ -274,6 +274,7 @@ impl Publication {
                 children: vec![Arc::new(channel)],
                 channel_sources: None,
                 input_name: None,
+                generated: std::sync::Arc::default(),
             }],
             processing: PipelineStats::default(),
             accepted_empty_clusters: ClusterFlags::empty(),

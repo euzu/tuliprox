@@ -1319,6 +1319,7 @@ mod tests {
                 children: vec![Arc::new(channel)],
                 channel_sources: None,
                 input_name: None,
+                generated: std::sync::Arc::default(),
             },
             &epg_path,
             &HashMap::<Arc<str>, Arc<str>>::new(),
@@ -2565,6 +2566,7 @@ mod tests {
             ],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         };
 
         // In playlist order: "a.channel" is ordinal 1, "Z.Channel" is ordinal 2

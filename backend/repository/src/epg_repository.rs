@@ -587,6 +587,7 @@ mod tests {
                 .collect(),
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }
     }
 
@@ -1067,6 +1068,7 @@ mod tests {
             children: vec![Arc::new(channel)],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         };
 
         let config = Config { storage_dir: tmp.path().to_string_lossy().into_owned(), ..Config::default() };
@@ -1253,6 +1255,7 @@ mod tests {
             })],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }
     }
 
@@ -1360,6 +1363,7 @@ mod tests {
             ],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         };
 
         epg_write_file("target", &epg, &path, &HashMap::new(), None, &EpgOutputOptions::default())
@@ -1409,6 +1413,7 @@ mod tests {
             ],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         };
 
         let mut playlist = rename_playlist(&[

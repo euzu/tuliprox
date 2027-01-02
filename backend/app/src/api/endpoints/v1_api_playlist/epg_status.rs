@@ -294,6 +294,7 @@ async fn parse_input_epg_source_file(
             });
             Ok(EpgStatusIndex::new(max_stop, EpgIdOutputCase::LowercaseAscii))
         }
+        EpgSourceType::Generated => Ok(EpgStatusIndex::new(HashMap::new(), EpgIdOutputCase::LowercaseAscii)),
     }
 }
 

@@ -48,6 +48,7 @@ const fn type_name(source_type: EpgSourceTypeDto) -> &'static str {
     match source_type {
         EpgSourceTypeDto::Xmltv => TYPE_XMLTV,
         EpgSourceTypeDto::Ics => TYPE_ICS,
+        EpgSourceTypeDto::Generated => "Generated",
     }
 }
 
@@ -84,6 +85,8 @@ fn checked_source(form: &NamedEpgSourceDto, taken: &[String]) -> Result<NamedEpg
             source.match_names = Vec::new();
             source.ics = None;
         }
+        // Configured in the source file, the editor has no fields for it yet.
+        EpgSourceTypeDto::Generated => {}
         EpgSourceTypeDto::Ics => {
             if source.channel_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
                 return Err("MESSAGES.EPG_SOURCE_CHANNEL_ID_REQUIRED");

@@ -2,17 +2,33 @@ use super::{
     ics::{strip_prefix_ignore_ascii_case, validate_ics_config, validate_ics_url_scheme},
     EpgConfigDto, EpgSourceDto, EpgSourceTypeDto, IcsEpgSourceConfigDto, NamedEpgSourceDto, AUTO_URL,
 };
-use crate::{error::TuliproxError, utils::parse_duration_seconds};
+use crate::{error::TuliproxError, model::PatternTemplate, utils::parse_duration_seconds};
 
 impl NamedEpgSourceDto {
     /// Checks the settings and trims the names. `auto` and `input` only exist together.
-    pub(in crate::model::config) fn prepare(&mut self) -> Result<(), TuliproxError> {
+    pub(in crate::model::config) fn prepare(
+        &mut self,
+        templates: Option<&[PatternTemplate]>,
+    ) -> Result<(), TuliproxError> {
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
             return Err(TuliproxError::ConfigEpg("An entry in epg_sources has no name".to_string()));
         }
         let refused = |reason: &str| TuliproxError::ConfigEpg(format!("EPG source '{}': {reason}", self.name));
         self.input = self.input.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+        match (self.source_type, self.generated.as_mut()) {
+            (EpgSourceTypeDto::Generated, Some(generated)) => {
+                if self.input.is_some() || !self.url.trim().is_empty() {
+                    return Err(refused("'url' and 'input' are not possible with type: generated"));
+                }
+                generated.prepare(templates).map_err(|err| refused(err.message()))?;
+            }
+            (EpgSourceTypeDto::Generated, None) => {
+                return Err(refused("type: generated needs a 'generated' block"));
+            }
+            (_, Some(_)) => return Err(refused("'generated' is only possible with type: generated")),
+            (_, None) => {}
+        }
         match (self.is_auto(), self.input.is_some()) {
             (true, false) => return Err(refused("url: auto needs the name of an input in 'input'")),
             (false, true) => return Err(refused("'input' is only possible with url: auto")),
@@ -35,6 +51,7 @@ impl NamedEpgSourceDto {
             cache_duration: self.cache_duration.clone(),
             t_name: Some(self.name.trim().to_string()),
             t_input: self.input.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_string),
+            t_generated: self.generated.clone(),
             ..EpgSourceDto::default()
         }
     }
@@ -64,7 +81,10 @@ impl EpgSourceDto {
         let Some(found) = named.iter().find(|source| source.name.trim() == name) else {
             return Err(TuliproxError::ConfigEpg(format!("EPG source '{name}' is not defined in epg_sources")));
         };
-        Ok(Some(Self { priority: self.priority, logo_override: self.logo_override, ..found.settings() }))
+        let mut linked = Self { priority: self.priority, logo_override: self.logo_override, ..found.settings() };
+        // A generated guide has no channel logos of its own.
+        linked.logo_override &= linked.source_type != EpgSourceTypeDto::Generated;
+        Ok(Some(linked))
     }
 
     /// The cache duration in seconds, `None` when it is not set.
@@ -96,6 +116,7 @@ impl EpgSourceDto {
         match self.source_type {
             EpgSourceTypeDto::Xmltv => self.prepare_xmltv(),
             EpgSourceTypeDto::Ics => self.prepare_ics(),
+            EpgSourceTypeDto::Generated => self.prepare_generated(),
         }
     }
 
@@ -136,7 +157,34 @@ impl EpgSourceDto {
         validate_ics_url_scheme(&self.url)
     }
 
-    pub fn is_valid(&self) -> bool { !self.url.is_empty() }
+    /// A generated source comes from `epg_sources`, where its settings are checked and compiled.
+    fn prepare_generated(&self) -> Result<(), TuliproxError> {
+        if self.t_name.is_none() {
+            return Err(TuliproxError::ConfigEpg(
+                "type: generated is only possible in epg_sources, link it with 'source'".to_string(),
+            ));
+        }
+        if !self.url.is_empty()
+            || self.t_input.is_some()
+            || self.cache_duration.is_some()
+            || self.channel_id.is_some()
+            || self.channel_title.is_some()
+            || !self.match_names.is_empty()
+            || self.ics.is_some()
+        {
+            return Err(TuliproxError::ConfigEpg(
+                "url, input, cache_duration, channel_id, channel_title, match_names, and ics are not possible for a \
+                 generated EPG source"
+                    .to_string(),
+            ));
+        }
+        if self.t_generated.is_none() {
+            return Err(TuliproxError::ConfigEpg("type: generated needs a 'generated' block".to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn is_valid(&self) -> bool { self.source_type == EpgSourceTypeDto::Generated || !self.url.is_empty() }
 
     /// Whether the address is built from the account of an input.
     pub fn is_auto(&self) -> bool {
@@ -149,11 +197,26 @@ impl EpgSourceDto {
             EpgSourceTypeDto::Ics => {
                 format!("ics|{}|{}", self.url, self.channel_id.as_deref().unwrap_or_default())
             }
+            EpgSourceTypeDto::Generated => format!("generated|{}", self.t_name.as_deref().unwrap_or_default()),
         }
     }
 }
 
 impl EpgConfigDto {
+    /// Replaces the settings of linked generated sources with the compiled ones of `named`. The links of an input
+    /// can be resolved before the named sources are compiled.
+    pub(in crate::model::config) fn adopt_generated(&mut self, named: &[NamedEpgSourceDto]) {
+        for source in self.t_declared.iter_mut().chain(&mut self.t_sources) {
+            let Some(name) = source.t_name.as_deref().filter(|_| source.source_type == EpgSourceTypeDto::Generated)
+            else {
+                continue;
+            };
+            if let Some(found) = named.iter().find(|other| other.name.trim() == name) {
+                source.t_generated.clone_from(&found.generated);
+            }
+        }
+    }
+
     /// Prepares the EPG configuration by resolving all source URLs into `t_sources`.
     ///
     /// - `named` are the `epg_sources` that a source can link.

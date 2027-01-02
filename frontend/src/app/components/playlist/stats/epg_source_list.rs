@@ -14,6 +14,7 @@ pub fn epg_source_list(sources: &[EpgSourceAnalytics], now: u64, translate: &Yew
                 let kind = match src.kind {
                     shared::model::EpgSourceTypeDto::Xmltv => "XMLTV",
                     shared::model::EpgSourceTypeDto::Ics => "ICS",
+                    shared::model::EpgSourceTypeDto::Generated => "Generated",
                 };
 
                 let meta_text = if let Some(failed_ts) = src.failed_at {

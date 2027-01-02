@@ -1,5 +1,5 @@
 use crate::{
-    model::{xmltv::XmlTagIcon::Undefined, AppConfig, IcsEpgSourceConfig, InputSource},
+    model::{xmltv::XmlTagIcon::Undefined, AppConfig, GeneratedGuide, IcsEpgSourceConfig, InputSource},
     utils::{async_file_reader, parse_xmltv_time, request::get_remote_content_as_stream},
 };
 use chrono::{Datelike, TimeZone, Utc};
@@ -88,6 +88,8 @@ pub struct Epg {
     pub children: Vec<Arc<EpgChannel>>,
     pub channel_sources: Option<Vec<u16>>,
     pub input_name: Option<Arc<str>>,
+    /// Plans of generated guides, expanded when the guide is written.
+    pub generated: Arc<GeneratedGuide>,
 }
 
 impl Epg {

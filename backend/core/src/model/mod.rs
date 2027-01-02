@@ -1,4 +1,5 @@
 mod config;
+mod generated_epg;
 pub mod guide_identity;
 mod guide_movie;
 mod healthcheck;
@@ -39,10 +40,10 @@ pub mod vod_replay;
 pub mod xtream_response;
 
 pub use self::{
-    auth_rejection::*, batch_result_collector::*, config::*, custom_stream_flags::*, fingerprint::*, guide_movie::*,
-    healthcheck::*, http_clients::*, input_source::*, maintenance::*, mapping::*, messaging::*, notification::*,
-    overrides::*, playback::*, playlist_filter::*, playlist_key::*, provider::*, proxy_redirect::*, stalker_record::*,
-    stream_error::*, stream_history::*, target_bouquet::*, update_guard::*, update_quality::*, update_task::*,
-    vod_catalogue::VodCatalogueSources, xmltv::*, xtream::*,
+    auth_rejection::*, batch_result_collector::*, config::*, custom_stream_flags::*, fingerprint::*, generated_epg::*,
+    guide_movie::*, healthcheck::*, http_clients::*, input_source::*, maintenance::*, mapping::*, messaging::*,
+    notification::*, overrides::*, playback::*, playlist_filter::*, playlist_key::*, provider::*, proxy_redirect::*,
+    stalker_record::*, stream_error::*, stream_history::*, target_bouquet::*, update_guard::*, update_quality::*,
+    update_task::*, vod_catalogue::VodCatalogueSources, xmltv::*, xtream::*,
 };
 pub use shared::model::xtream_const::*;

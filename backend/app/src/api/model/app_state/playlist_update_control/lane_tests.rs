@@ -254,6 +254,7 @@ fn with_guide(input: &ConfigInput, provider: &SlowProvider) -> Arc<ConfigInput> 
             match_names: Vec::new(),
             ics: None,
             cache_duration_seconds: None,
+            generated: None,
         }],
         configured_sources: None,
         smart_match: None,

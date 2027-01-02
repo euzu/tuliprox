@@ -251,6 +251,7 @@ impl EpgMergeAccumulator {
             children: channels.into_iter().map(Arc::new).collect(),
             channel_sources: None,
             input_name: None,
+            generated: Arc::default(),
         })
     }
 
@@ -287,6 +288,7 @@ impl EpgMergeAccumulator {
                 children,
                 channel_sources: Some(channel_sources),
                 input_name: None,
+                generated: Arc::default(),
             },
             icon_override_channels,
         ))

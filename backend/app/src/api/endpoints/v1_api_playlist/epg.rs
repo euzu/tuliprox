@@ -173,6 +173,7 @@ pub(super) async fn load_cached_epg_channels_for_input(
                         .ok()
                         .map(|channel| vec![channel])
                 }
+                EpgSourceType::Generated => continue,
             }
         };
         let Some(channels) = channels else {
@@ -224,6 +225,8 @@ pub(super) async fn load_epg_channels_for_input(
             EpgSourceType::Ics => {
                 load_ics_epg_source_channels(app_state, input, epg_source, &raw_epg_path, &storage_dir).await
             }
+            // Built from the playlist when a target is updated, there is nothing to preview.
+            EpgSourceType::Generated => continue,
         };
 
         let source_channels = match source_result {

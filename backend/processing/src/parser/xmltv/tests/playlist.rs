@@ -137,6 +137,7 @@ fn epg_priority_merge_flatten_uses_same_backfill_rules() {
                 ))],
                 channel_sources: None,
                 input_name: None,
+                generated: std::sync::Arc::default(),
             },
             Epg {
                 logo_override: false,
@@ -150,6 +151,7 @@ fn epg_priority_merge_flatten_uses_same_backfill_rules() {
                 ))],
                 channel_sources: None,
                 input_name: None,
+                generated: std::sync::Arc::default(),
             },
         ],
         None,
@@ -179,6 +181,7 @@ fn epg_priority_merge_flatten_keeps_shared_arc_channels() {
             children: vec![Arc::clone(&shared_channel)],
             channel_sources: None,
             input_name: None,
+            generated: std::sync::Arc::default(),
         }],
         None,
     )

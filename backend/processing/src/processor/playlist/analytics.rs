@@ -1041,6 +1041,7 @@ mod tests {
             children: vec![Arc::new(ch_a1), Arc::new(ch_a2)],
             channel_sources: Some(vec![0, 1]), // channel 0 -> source 0, channel 1 -> source 1
             input_name: Some("test_input".intern()),
+            generated: std::sync::Arc::default(),
         };
 
         let epg_dto = EpgConfigDto {
@@ -1469,6 +1470,7 @@ mod tests {
             children: vec![Arc::new(ch)],
             channel_sources: Some(vec![0]),
             input_name: Some("test_input".intern()),
+            generated: std::sync::Arc::default(),
         };
 
         let items = vec![
