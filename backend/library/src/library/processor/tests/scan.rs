@@ -1074,3 +1074,69 @@ async fn non_utf8_media_file_is_counted_as_skipped_without_catalog_row() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].file_path, valid_movie.to_string_lossy().into_owned());
 }
+
+#[tokio::test]
+async fn failed_fingerprint_store_counts_as_scan_error() {
+    let storage = tempfile::tempdir().unwrap();
+    let media_root = tempfile::tempdir().unwrap();
+    let movie = media_root.path().join("Pinned.Movie.2024.mkv");
+    tokio::fs::write(&movie, b"video").await.unwrap();
+    // Creating a directory at the fingerprint file path makes the atomic rename fail.
+    let storage_path = resolve_metadata_storage_path(None, storage.path().to_str().unwrap());
+    tokio::fs::create_dir_all(storage_path.join("scan_fingerprints.json")).await.unwrap();
+
+    let config = LibraryConfig::from(&LibraryConfigDto {
+        enabled: true,
+        supported_vod_extensions: vec!["mkv".to_string()],
+        scan_directories: vec![LibraryScanDirectoryDto {
+            path: media_root.path().to_string_lossy().into_owned(),
+            name: "movies".to_string(),
+            content_type: LibraryContentType::Movie,
+            ..LibraryScanDirectoryDto::default()
+        }],
+        metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+        ..LibraryConfigDto::default()
+    });
+    let processor = LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+    let result = processor.scan(false).await.expect("scan completes even when fingerprint store fails");
+    assert_eq!(result.files_added, 1);
+    assert_eq!(result.errors, 1);
+}
+
+#[tokio::test]
+async fn series_entry_without_episodes_prunes_by_primary_path() {
+    let storage = tempfile::tempdir().unwrap();
+    let media_root = tempfile::tempdir().unwrap();
+    let missing_show = media_root.path().join("Missing Show").join("S01E01.mkv");
+
+    let config = LibraryConfig::from(&LibraryConfigDto {
+        enabled: true,
+        supported_vod_extensions: vec!["mkv".to_string()],
+        scan_directories: vec![LibraryScanDirectoryDto {
+            path: media_root.path().to_string_lossy().into_owned(),
+            name: "series".to_string(),
+            content_type: LibraryContentType::Series,
+            ..LibraryScanDirectoryDto::default()
+        }],
+        metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+        ..LibraryConfigDto::default()
+    });
+    let processor = LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+    processor.storage.initialize().await.unwrap();
+    let empty_series = MetadataCacheEntry::new(
+        missing_show.to_string_lossy().into_owned(),
+        0,
+        0,
+        MediaMetadata::Series(SeriesMetadata {
+            title: "Missing Show".to_string(),
+            episodes: None,
+            ..SeriesMetadata::default()
+        }),
+    );
+    processor.storage.store(&empty_series).await.unwrap();
+
+    let result = processor.scan(false).await.expect("scan prunes series row without episodes");
+    assert_eq!(result.files_removed, 1);
+    assert_eq!(result.errors, 0);
+    assert!(processor.get_all_entries().await.unwrap().is_empty());
+}

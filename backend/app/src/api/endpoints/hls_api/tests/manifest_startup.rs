@@ -1616,3 +1616,233 @@ async fn terminate_failed_hls_manifest_session_clears_identified_reservation_wit
         "lease should be cleared via binding tag when no request ID is available"
     );
 }
+
+#[tokio::test]
+async fn hls_cache_canonical_returns_none_when_cache_disabled() {
+    let app_state = test_app_state();
+    let input = ConfigInput { id: 1, name: Arc::from("test-input"), ..Default::default() };
+    let origin_source = super::super::build_hls_origin_source(&input, "12345");
+    let proxy_session_id = build_proxy_session_id(&origin_source.session_key(), &app_state.get_encrypt_secret());
+    let access_lease_id = HlsAccessLeaseId("access-lease".to_string());
+    let access_context = test_hls_access_context(proxy_session_id.clone(), access_lease_id.clone());
+
+    let response = super::super::try_hls_cache_canonical_manifest_response(
+        &app_state,
+        &test_fingerprint(),
+        &access_context,
+        &proxy_session_id,
+        &access_lease_id,
+        HlsAccessLeaseState::Pending,
+        super::super::HlsCacheManifestOrigin {
+            raw_request_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+            session_entry_url: super::super::HlsOriginEntryUrl::direct_http(
+                "http://origin.example.com/live/user/pass/12345.m3u8",
+            ),
+            input: &input,
+            origin_source,
+        },
+        HeaderMap::new(),
+        None,
+        "/live/hls-user/hls-pass/12345.m3u8",
+        super::super::HlsManifestRefreshOrdering::Background,
+    )
+    .await;
+
+    assert!(response.is_none());
+}
+
+#[tokio::test]
+async fn hls_cache_canonical_rejects_mismatched_proxy_session_id_and_non_group_source() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    let input = ConfigInput { id: 1, name: Arc::from("test-input"), ..Default::default() };
+    let origin_source = super::super::build_hls_origin_source(&input, "12345");
+    let expected_proxy_session_id =
+        build_proxy_session_id(&origin_source.session_key(), &app_state.get_encrypt_secret());
+    let access_lease_id = HlsAccessLeaseId("access-lease".to_string());
+    let access_context = test_hls_access_context(expected_proxy_session_id.clone(), access_lease_id.clone());
+
+    let mismatched_proxy = super::super::try_hls_cache_canonical_manifest_response(
+        &app_state,
+        &test_fingerprint(),
+        &access_context,
+        &ProxySessionId("wrong-proxy-session".to_string()),
+        &access_lease_id,
+        HlsAccessLeaseState::Pending,
+        super::super::HlsCacheManifestOrigin {
+            raw_request_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+            session_entry_url: super::super::HlsOriginEntryUrl::direct_http(
+                "http://origin.example.com/live/user/pass/12345.m3u8",
+            ),
+            input: &input,
+            origin_source: origin_source.clone(),
+        },
+        HeaderMap::new(),
+        None,
+        "/live/hls-user/hls-pass/12345.m3u8",
+        super::super::HlsManifestRefreshOrdering::Background,
+    )
+    .await
+    .expect("mismatched proxy session returns 404");
+    assert_eq!(mismatched_proxy.status(), StatusCode::NOT_FOUND);
+
+    let mut wrong_context = access_context;
+    wrong_context.stream_ref = "99999".to_string();
+    let mismatched_source = super::super::try_hls_cache_canonical_manifest_response(
+        &app_state,
+        &test_fingerprint(),
+        &wrong_context,
+        &expected_proxy_session_id,
+        &access_lease_id,
+        HlsAccessLeaseState::Pending,
+        super::super::HlsCacheManifestOrigin {
+            raw_request_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+            session_entry_url: super::super::HlsOriginEntryUrl::direct_http(
+                "http://origin.example.com/live/user/pass/12345.m3u8",
+            ),
+            input: &input,
+            origin_source,
+        },
+        HeaderMap::new(),
+        None,
+        "/live/hls-user/hls-pass/12345.m3u8",
+        super::super::HlsManifestRefreshOrdering::Background,
+    )
+    .await
+    .expect("mismatched non-group origin source returns 404");
+    assert_eq!(mismatched_source.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn hls_cache_canonical_activated_lease_touch_handles_unknown_and_denied() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    app_state.app_config.custom_stream_response.store(None);
+    let mut config = app_state.app_config.config.load_full().as_ref().clone();
+    config.custom_stream_response_enabled = false;
+    app_state.app_config.config.store(Arc::new(config));
+    let input = ConfigInput { id: 1, name: Arc::from("test-input"), ..Default::default() };
+    let origin_source = super::super::build_hls_origin_source(&input, "12345");
+    let proxy_session_id = build_proxy_session_id(&origin_source.session_key(), &app_state.get_encrypt_secret());
+    let access_lease_id = HlsAccessLeaseId("activated-touch-lease".to_string());
+    let access_context = test_hls_access_context(proxy_session_id.clone(), access_lease_id.clone());
+
+    let unknown_response = super::super::try_hls_cache_canonical_manifest_response(
+        &app_state,
+        &test_fingerprint(),
+        &access_context,
+        &proxy_session_id,
+        &access_lease_id,
+        HlsAccessLeaseState::Activated,
+        super::super::HlsCacheManifestOrigin {
+            raw_request_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+            session_entry_url: super::super::HlsOriginEntryUrl::direct_http(
+                "http://origin.example.com/live/user/pass/12345.m3u8",
+            ),
+            input: &input,
+            origin_source: origin_source.clone(),
+        },
+        HeaderMap::new(),
+        None,
+        "/live/hls-user/hls-pass/12345.m3u8",
+        super::super::HlsManifestRefreshOrdering::Background,
+    )
+    .await
+    .expect("unknown activated lease returns 404");
+    assert_eq!(unknown_response.status(), StatusCode::NOT_FOUND);
+
+    prepare_pending_test_hls_access_lease(&app_state, &proxy_session_id, &access_lease_id).await;
+    let mut denied_lease = app_state
+        .hls
+        .proxy
+        .access_lease_response_snapshot(&access_lease_id, &proxy_session_id, super::super::current_time_millis())
+        .await
+        .unwrap();
+    denied_lease.state = HlsAccessLeaseState::Denied;
+    app_state.hls.proxy.prepare_access_lease(denied_lease).await;
+
+    let denied_response = super::super::try_hls_cache_canonical_manifest_response(
+        &app_state,
+        &test_fingerprint(),
+        &access_context,
+        &proxy_session_id,
+        &access_lease_id,
+        HlsAccessLeaseState::Activated,
+        super::super::HlsCacheManifestOrigin {
+            raw_request_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+            session_entry_url: super::super::HlsOriginEntryUrl::direct_http(
+                "http://origin.example.com/live/user/pass/12345.m3u8",
+            ),
+            input: &input,
+            origin_source,
+        },
+        HeaderMap::new(),
+        None,
+        "/live/hls-user/hls-pass/12345.m3u8",
+        super::super::HlsManifestRefreshOrdering::Background,
+    )
+    .await
+    .expect("denied activated lease returns 403");
+    assert_eq!(denied_response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn hls_cache_canonical_gc_marked_session_returns_retry_after() {
+    let input = ConfigInput {
+        id: 1,
+        name: Arc::from("test-input"),
+        input_type: InputType::Xtream,
+        url: "http://origin.example.com".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        max_connections: 1,
+        enabled: true,
+        ..ConfigInput::default()
+    };
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    enable_hls_cache(&app_state);
+    create_active_hls_user_session(&app_state).await;
+    let origin_source = super::super::build_hls_origin_source(&input, "12345");
+    let session = app_state
+        .hls
+        .proxy
+        .get_or_create_session_with_source_and_outcome(
+            origin_source.session_key(),
+            origin_source.clone(),
+            &app_state.get_encrypt_secret(),
+            app_state.hls.proxy.now_ms(),
+        )
+        .await
+        .0;
+    let proxy_session_id = session.read().await.proxy_session_id.clone();
+    session.write().await.mark_for_gc_removal();
+
+    let access_lease_id = HlsAccessLeaseId("gc-marked-lease".to_string());
+    let access_context = test_hls_access_context(proxy_session_id.clone(), access_lease_id.clone());
+    prepare_pending_test_hls_access_lease(&app_state, &proxy_session_id, &access_lease_id).await;
+
+    let response = super::super::try_hls_cache_canonical_manifest_response(
+        &app_state,
+        &test_fingerprint(),
+        &access_context,
+        &proxy_session_id,
+        &access_lease_id,
+        HlsAccessLeaseState::Pending,
+        super::super::HlsCacheManifestOrigin {
+            raw_request_url: "http://origin.example.com/live/user/pass/12345.m3u8",
+            session_entry_url: super::super::HlsOriginEntryUrl::direct_http(
+                "http://origin.example.com/live/user/pass/12345.m3u8",
+            ),
+            input: &input,
+            origin_source,
+        },
+        HeaderMap::new(),
+        None,
+        "/live/hls-user/hls-pass/12345.m3u8",
+        super::super::HlsManifestRefreshOrdering::Background,
+    )
+    .await
+    .expect("gc-marked session returns 503 retry-after");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+}
